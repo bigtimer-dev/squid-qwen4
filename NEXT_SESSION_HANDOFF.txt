@@ -1,0 +1,132 @@
+================================================================================
+squid-qwen4 — Next Session Handoff (2026-12-04)
+Where It Stops, Known Limitations, Ranked Next Levers & System State
+================================================================================
+
+1. CURRENT STATE & VERIFIED NUMBERS (RTX 4060 Laptop 8 GB + Ryzen 9 8945HS)
+--------------------------------------------------------------------------------
+Working point:
+  ~/Work/squid-qwen4/zig-out/bin/squid-qwen4 serve ~/Work/models/qwen4-35b-a3b-squid \
+    --mode nvfp4 --kv q4 --ctx 131072 --effort high \
+    --prior ~/Work/models/qwen4-35b-a3b-routing-prior.bin \
+    --host 127.0.0.1 --port 8080
+  Env: SQUID_CPU_MOE=1 SQUID_CPU_MOE_KEEPALIVE=20 SQUID_QWEN4_VRAM_LAYERS=0
+
+Measured baseline (commit 2ead8a9) -> Now (exp9_final) -> Ceiling:
+  - Short-ctx decode (6-prompt median): 58.95 -> 70.75 tok/s (+20.0%, peak 73.50; ceiling ~109-114 no-spec BW floor)
+  - Short-ctx prefill (6-prompt median): 256.8 -> 245.4 ms (-4.4%)
+  - Long-ctx prefill (1K / 8K / 32K / 64K):
+      277.5 / 312.7 / 299.2 / 292.3 -> 569.0 / 717.1 / 642.1 / 602.4 tok/s (2.05x-2.29x; 64K 224.2s -> 108.8s)
+  - Long-ctx decode (1K / 8K / 32K / 64K):
+      54.40 / 51.38 / 49.80 / 48.14 -> 60.78 / 58.63 / 58.33 / 58.80 tok/s (+11.7% to +22.1%)
+  - 64,793-token dual-needle gate (35% & 80% depth): 3/3 exact verbatim PASS (559.9 tok/s prefill, 56.71 tok/s decode)
+  - 124,946-token (95.3% of 128K ctx) stress run: clean PASS (516.6 tok/s prefill, 50.85 tok/s decode, 0 OOM/NaN)
+  - Cached VRAM experts: 3,077 -> 3,255 (416 dynamic Bank-A + 2,839 persistent Bank-B) | Free VRAM: 125 MiB
+  - Cold startup time: 17.76 s -> 17.02 s
+  - Live API via run-squid.sh (MODEL=qwen4) & SquidCtl telemetry regexes: ALL PASS.
+
+
+2. WHERE IT STOPS (NO-SPEC DECODE & PREFILL PLATEAU)
+--------------------------------------------------------------------------------
+Decode (~14.1 ms/tok at 70.75 tok/s, ~63-65% of no-spec hardware bandwidth floor):
+  - ~5.5 ms/tok: VRAM-bandwidth-bound dense NVFP4 GEMV (RTX 4060 ~218-251 GB/s read, 226 GB/s D2D)
+  - ~3.0 ms/tok: Host RAM-bandwidth-bound CPU MoE expert misses (Ryzen 9 8945HS 58.7 GB/s 8-thread THP)
+  - ~3.5 ms/tok: VRAM MoE GEMV (cached experts) + 30L GDN recurrence + 10L QSA sparse attention
+  - ~2.1 ms/tok: CUDA Graph launch / synchronization overhead across 40 layers
+
+Prefill (569-717 tok/s at B=1024, ~85-90% of PCIe + compute ceiling):
+  - Pinned by PCIe 4.0 x8 host->device expert streaming (13.4 GB/s, ~1.1 s per 1024-token chunk)
+    overlapped with cuBLAS FP16 Tensor Core GEMM.
+
+What was ALREADY tried and REJECTED (do not repeat):
+  - EXP-1: CPU MoE 4-row dot + static Phase-2 direct write (-2.5% decode; 8 concurrent DRAM streams/core
+    without software prefetch + lockstep barrier on same expert).
+  - EXP-4: Fusing GDN in_proj_a/b+gates + fusing Shared Expert 6->2 kernels (neutral/noise; shared
+    expert hides behind moe_cpu_wait_add_k).
+  - EXP-5 / EXP-5b: ld.global.nc.L1::no_allocate.L2::256B streaming loads (+11% short-prompt prefill
+    regression due to killing L2 reuse across B=8 tokens on RTX 4060's 32 MiB L2). Note: pure
+    dot_half2x8_hfma2 WITHOUT L2::256B succeeded in EXP-9 (+1.04% decode, -3.1% short prefill).
+
+
+3. RANKED NEXT LEVERS FOR THE NEXT SESSION
+--------------------------------------------------------------------------------
+Priority 1 — OpenAI `tools` / `tool_calls` + Native Vision (COMPLETED 2026-12-04):
+  - OpenAI `tools` / `tool_calls` parsing & replay implemented in server.zig / tokenizer.zig.
+  - Native 27-layer `qwen4_moe_vision` ViT (`cuda/qwen4/kernels_vision.cu`, `src/qwen4/vision.zig`,
+    `cpu/image_decode.c`) + exact 3D interleaved M-RoPE (`mrope_section=[11,11,10]`) in QSA &
+    indexer + OpenAI `image_url` + `--image` / `vision-test` CLI implemented & verified
+    (min_row_cos=0.99983 vs float64 ref, 107-184 ms encode, 0 permanent VRAM, 71-72 tok/s decode).
+
+Priority 2 — Speculative Decoding (MTP or Prompt Lookup / N-gram Drafting):
+  - Breaks the 1-token-per-weight-pass decode wall (expected +30-60% effective tok/s on coding/edits).
+  - Note: squid-qwen4 already has a `--mtp` flag for Qwen4's native 1-layer MTP head, or Prompt Lookup
+    (zero extra VRAM!) can draft multi-token spans for code editing. Verify B=2..8 verification passes
+    reusing cached experts once per batch (just like squid5090's MTP=7 path).
+
+Priority 3 — Multi-Turn Prefix KV + GDN State Caching in server.zig / engine.zig:
+  - Currently Engine keeps only a single linear prefix cache. Agentic multi-turn loops with diverging
+    branches or system prompts benefit heavily from RAM/disk prefix snapshots (similar to squid5090's
+    SQUID_PREFIX_STORE).
+
+Priority 4 — Disk-Cached Pre-Quantized NVFP4 Dense Weights:
+  - Cuts cold startup from ~17.0 s down to ~3-5 s (most load time is dense BF16->NVFP4 quantization).
+
+
+4. KNOWN LIMITATIONS & WHAT WAS NOT VERIFIED
+--------------------------------------------------------------------------------
+- Concurrency: server.zig is a single-connection sequential POSIX socket loop; multi-user concurrent
+  serving was not benchmarked.
+- BasinQSA 256K+ mode (`--kv-basin`) and `--mode fp8` / `--kv bf16` were not re-benchmarked after
+  EXP-2..EXP-9 (only the default Daily Driver `--mode nvfp4 --kv q4 --ctx 131072` working point was
+  qualified end-to-end).
+- Greedy determinism: cpu_moe_qwen4.c uses atomic work-stealing across 8 threads, so floating-point
+  addition order can vary by ~1e-6 between runs of the exact same binary, occasionally flipping a
+  top-2 argmax tie at temperature=0.0.
+
+
+5. SYSTEM STATE & EXACT COMMANDS TO RESUME
+--------------------------------------------------------------------------------
+- GPU: Idle (0 compute processes).
+- Power profile: performance (AC power required for benchmarks).
+- Installed binaries (all updated & tested):
+    ~/Work/squid-qwen4/zig-out/bin/squid-qwen4  (EXP-9 winning release build, passes zig build test)
+    ~/.local/bin/squidctl                       (rebuilt & installed, passes 10/10 SquidCtlTests)
+- Current ~/.config/squidctl/env:
+    Still points to MODEL=caveling-hermes (squid5090). Switch to Qwen4-35B-A3B -> Daily Driver in
+    SquidCtl (Space / Ctrl+R) or launch `MODEL=qwen4 CTX=131072 ~/Work/models/run-squid.sh`.
+
+Uncommitted modified files (ready to review/commit):
+  1) ~/Work/squid-qwen4 (base commit 2ead8a9):
+     - cuda/qwen4/kernels.hpp
+     - cuda/qwen4/kernels_common.cuh
+     - cuda/qwen4/kernels_hc_ple.cu
+     - cuda/qwen4/kernels_linear.cu
+     - cuda/qwen4/kernels_moe.cu
+     - src/qwen4/cuda.zig
+     - src/qwen4/decode_cache.zig
+     - src/qwen4/engine.zig
+     - README.md
+     - USAGE_AND_RECOMMENDATIONS.txt
+     - NEXT_SESSION_HANDOFF.txt (this file)
+  2) ~/Work/squidctl:
+     - src/backend.cpp
+     - src/Main.qml
+  3) ~/Work/models/run-qwen4.sh (line 19 comment updated)
+
+Hill-climb artifacts & snapshots:
+  - ~/Work/squid-qwen4-hillclimb/THEORY.md
+  - ~/Work/squid-qwen4-hillclimb/PLAN.md
+  - ~/Work/squid-qwen4-hillclimb/best-config.json
+  - ~/Work/squid-qwen4-hillclimb/ledger.jsonl
+  - ~/Work/squid-qwen4-hillclimb/tools/bench_suite.py
+  - ~/Work/squid-qwen4-hillclimb/bin-{baseline,exp1..exp9}
+
+Build, test & benchmark commands (note Zig must be run via mise):
+  Build:
+    cd ~/Work/squid-qwen4 && mise x zig@0.17.1 -- zig build -Doptimize=ReleaseFast -Dcuda-arch=89 -Dcuda-path=/opt/cuda
+  Unit tests:
+    cd ~/Work/squid-qwen4 && mise x zig@0.17.1 -- zig build test
+  Controlled 6-prompt benchmark (+ optional --longctx):
+    python3 ~/Work/squid-qwen4-hillclimb/tools/bench_suite.py --tag <name> --binary ~/Work/squid-qwen4/zig-out/bin/squid-qwen4 [--longctx]
+  SquidCtl rebuild, test & install:
+    cd ~/Work/squidctl && ./bin/build && ./bin/test && install -m 755 build/squidctl ~/.local/bin/squidctl

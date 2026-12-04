@@ -9,17 +9,21 @@
 namespace qwen4 {
 namespace {
 
-// Apply partial RoPE (first 64 dims out of head_dim, half-split rotate_half style)
-// matching apply_rotary_pos_emb in modeling_qwen4_moe.py:
+// Apply partial interleaved 3D M-RoPE (first 64 dims out of head_dim, half-split rotate_half style)
+// matching Qwen4 config `mrope_interleaved: true, mrope_section: [11, 11, 10]`:
+//   tid % 3 == 0 -> pos_t (11 freqs: 0,3,...,30)
+//   tid % 3 == 1 -> pos_h (11 freqs: 1,4,...,31)
+//   tid % 3 == 2 -> pos_w (10 freqs: 2,5,...,29)
 //   x_rot[i]      = x[i] * cos - x[i + 32] * sin   for i in 0..31
 //   x_rot[i + 32] = x[i + 32] * cos + x[i] * sin
 //   x_rot[64..]   = x[64..] unchanged!
-// Note: for text, all 3 M-RoPE sections [11, 11, 10] share the scalar position `pos`,
-// so inv_freq[i] = 1.0 / (theta ^ (2*i / 64)) for i in 0..31.
-__device__ __forceinline__ void apply_partial_rope_64_smem(float* vec, int pos, int tid) {
+// When pos_t == pos_h == pos_w (text tokens), this collapses identically to 1D RoPE.
+__device__ __forceinline__ void apply_partial_mrope_64_smem(float* vec, int pos_t, int pos_h, int pos_w, int tid) {
     if (tid < 32) {
+        const int m = tid % 3;
+        const int p = (m == 0) ? pos_t : ((m == 1) ? pos_h : pos_w);
         float freq = __powf(QSA_ROPE_THETA, -((float)(2 * tid) / (float)QSA_ROPE_DIM));
-        float angle = (float)pos * freq;
+        float angle = (float)p * freq;
         float s, c;
         __sincosf(angle, &s, &c);
         float x0 = vec[tid];
@@ -97,7 +101,7 @@ __device__ __forceinline__ void store_kv_head(
     }
 }
 
-// Deinterleave [Q | gate], apply zero-centered q_norm + partial RoPE(64), output q_out and gate_out.
+// Deinterleave [Q | gate], apply zero-centered q_norm + partial M-RoPE(64), output q_out and gate_out.
 // Grid: (QSA_NUM_Q_HEADS = 16, B), Block: 256 threads
 __global__ void qsa_prep_q_k(
     const float* __restrict__ q_gate_in, // [B, 16, 512]
@@ -105,7 +109,8 @@ __global__ void qsa_prep_q_k(
     float* __restrict__ q_out,           // [B, 16, 256]
     float* __restrict__ gate_out,        // [B, 16, 256]
     const int32_t* pos_dev,
-    int pos_host,
+    int rope_pos_host,
+    const int32_t* __restrict__ mrope_pos_dev, // optional [B, 3] (t, h, w)
     int B
 ) {
     int h = blockIdx.x;
@@ -113,7 +118,14 @@ __global__ void qsa_prep_q_k(
     int d = threadIdx.x;
     if (h >= QSA_NUM_Q_HEADS || b >= B) return;
 
-    const int pos = ((pos_host >= 0) ? pos_host : *pos_dev) + b;
+    int pt, ph, pw;
+    if (mrope_pos_dev != nullptr) {
+        pt = mrope_pos_dev[b * 3 + 0];
+        ph = mrope_pos_dev[b * 3 + 1];
+        pw = mrope_pos_dev[b * 3 + 2];
+    } else {
+        pt = ph = pw = ((rope_pos_host >= 0) ? rope_pos_host : pos_dev[1]) + b;
+    }
     const float* src = q_gate_in + (size_t)b * QSA_QGATE_DIM + (size_t)h * (2 * QSA_HEAD_DIM);
     float qv = src[d];
     float gv = src[QSA_HEAD_DIM + d];
@@ -136,13 +148,13 @@ __global__ void qsa_prep_q_k(
     __shared__ float sq_vec[QSA_HEAD_DIM];
     sq_vec[d] = qv * inv_rms * (1.0f + __bfloat162float(q_norm_w[d]));
     __syncthreads();
-    apply_partial_rope_64_smem(sq_vec, pos, d);
+    apply_partial_mrope_64_smem(sq_vec, pt, ph, pw, d);
     __syncthreads();
 
     q_out[(size_t)b * QSA_Q_DIM + (size_t)h * QSA_HEAD_DIM + d] = sq_vec[d];
 }
 
-// Prep K (k_norm + partial RoPE) and V, store both into KV cache at `pos + b`.
+// Prep K (k_norm + partial M-RoPE) and V, store both into KV cache at `kv_pos + b`.
 // Grid: (QSA_NUM_KV_HEADS = 2, B), Block: 256 threads
 __global__ void qsa_prep_store_kv_k(
     const float* __restrict__ k_in,
@@ -152,6 +164,8 @@ __global__ void qsa_prep_store_kv_k(
     void* k_scales, void* v_scales,
     const int32_t* pos_dev,
     int pos_host,
+    int rope_pos_host,
+    const int32_t* __restrict__ mrope_pos_dev,
     int B,
     int kv_format
 ) {
@@ -160,7 +174,15 @@ __global__ void qsa_prep_store_kv_k(
     int d = threadIdx.x;
     if (kv_h >= QSA_NUM_KV_HEADS || b >= B) return;
 
-    const int pos = ((pos_host >= 0) ? pos_host : *pos_dev) + b;
+    const int kv_pos = ((pos_host >= 0) ? pos_host : pos_dev[0]) + b;
+    int pt, ph, pw;
+    if (mrope_pos_dev != nullptr) {
+        pt = mrope_pos_dev[b * 3 + 0];
+        ph = mrope_pos_dev[b * 3 + 1];
+        pw = mrope_pos_dev[b * 3 + 2];
+    } else {
+        pt = ph = pw = ((rope_pos_host >= 0) ? rope_pos_host : pos_dev[1]) + b;
+    }
     float kv = k_in[(size_t)b * QSA_KV_DIM + (size_t)kv_h * QSA_HEAD_DIM + d];
     float vv = v_in[(size_t)b * QSA_KV_DIM + (size_t)kv_h * QSA_HEAD_DIM + d];
 
@@ -183,34 +205,37 @@ __global__ void qsa_prep_store_kv_k(
     sk_vec[d] = kv * inv_rms * (1.0f + __bfloat162float(k_norm_w[d]));
     sv_vec[d] = vv;
     __syncthreads();
-    apply_partial_rope_64_smem(sk_vec, pos, d);
+    apply_partial_mrope_64_smem(sk_vec, pt, ph, pw, d);
     __syncthreads();
 
-    store_kv_head(sk_vec, k_cache, k_scales, pos, kv_h, kv_format, d);
+    store_kv_head(sk_vec, k_cache, k_scales, kv_pos, kv_h, kv_format, d);
     __syncthreads();
-    store_kv_head(sv_vec, v_cache, v_scales, pos, kv_h, kv_format, d);
+    store_kv_head(sv_vec, v_cache, v_scales, kv_pos, kv_h, kv_format, d);
 }
 
 // ---- QSA Indexer: Update compressed K-pool (compress_ratio=4) & Score/Select Top-512 Blocks ----
 
 // Step 1: Sequentially push B tokens' raw K_idx [128] into the 4-token tail buffer;
-// whenever slot 3 fills (i.e. (pos + b) % 4 == 3), mean-pool 4 keys -> k_layernorm (1+w)
-// -> partial RoPE(64) at block_start_pos = pos_block*4 -> quantize to FP8 + F32 scale in idx_k_pool.
+// whenever slot 3 fills (i.e. (kv_pos + b) % 4 == 3), mean-pool 4 keys -> k_layernorm (1+w)
+// -> partial M-RoPE(64) at slot 0's (t, h, w) -> quantize to FP8 + F32 scale in idx_k_pool.
 // Single CTA of 128 threads (super cheap: 128 dims!).
 __global__ void qsa_indexer_update_kpool_k(
     const float* __restrict__ idx_qk_in,        // [B, 640] (K starts at offset 512)
     const __nv_bfloat16* __restrict__ k_norm_w, // [128]
     float* __restrict__ tail_k,                 // [4, 128]
-    int32_t* __restrict__ tail_pos,             // [4]
+    int32_t* __restrict__ tail_pos,             // [4, 3] (t, h, w) per tail slot
     uint8_t* __restrict__ k_pool_fp8,           // [max_blocks, 128]
     float* __restrict__ k_pool_scales,          // [max_blocks]
     const int32_t* pos_dev,
     int pos_host,
+    int rope_pos_host,
+    const int32_t* __restrict__ mrope_pos_dev,
     int B,
     int max_blocks
 ) {
     int d = threadIdx.x;
-    const int base_pos = (pos_host >= 0) ? pos_host : *pos_dev;
+    const int base_kv_pos = (pos_host >= 0) ? pos_host : pos_dev[0];
+    const int base_rope_pos = (rope_pos_host >= 0) ? rope_pos_host : pos_dev[1];
 
     __shared__ float s_mean[IDX_HEAD_DIM];
     __shared__ float sm[4];
@@ -218,15 +243,26 @@ __global__ void qsa_indexer_update_kpool_k(
     __shared__ float block_sc;
 
     for (int b = 0; b < B; ++b) {
-        int pos = base_pos + b;
-        int slot = pos & 3; // pos % 4
+        int kv_pos = base_kv_pos + b;
+        int slot = kv_pos & 3; // kv_pos % 4
         float kv = idx_qk_in[(size_t)b * IDX_QK_DIM + (IDX_NUM_Q_HEADS * IDX_HEAD_DIM) + d];
         tail_k[slot * IDX_HEAD_DIM + d] = kv;
-        if (d == 0) tail_pos[slot] = pos;
+        if (d == 0) {
+            if (mrope_pos_dev != nullptr) {
+                tail_pos[slot * 3 + 0] = mrope_pos_dev[b * 3 + 0];
+                tail_pos[slot * 3 + 1] = mrope_pos_dev[b * 3 + 1];
+                tail_pos[slot * 3 + 2] = mrope_pos_dev[b * 3 + 2];
+            } else {
+                int rp = base_rope_pos + b;
+                tail_pos[slot * 3 + 0] = rp;
+                tail_pos[slot * 3 + 1] = rp;
+                tail_pos[slot * 3 + 2] = rp;
+            }
+        }
         __syncthreads();
 
         if (slot == 3) {
-            int blk = pos >> 2;
+            int blk = kv_pos >> 2;
             if (blk < max_blocks) {
                 float m = 0.25f * (tail_k[0 * IDX_HEAD_DIM + d] +
                                    tail_k[1 * IDX_HEAD_DIM + d] +
@@ -244,8 +280,7 @@ __global__ void qsa_indexer_update_kpool_k(
 
                 s_mean[d] = m * inv_rms * (1.0f + __bfloat162float(k_norm_w[d]));
                 __syncthreads();
-                int blk_start_pos = tail_pos[0];
-                apply_partial_rope_64_smem(s_mean, blk_start_pos, d);
+                apply_partial_mrope_64_smem(s_mean, tail_pos[0], tail_pos[1], tail_pos[2], d);
                 __syncthreads();
 
                 // Quantize compressed block key to FP8 E4M3 + per-block F32 scale
@@ -279,11 +314,22 @@ qsa_indexer_score_b1_k(
     const float* __restrict__ k_pool_scales,    // [max_blocks]
     float* __restrict__ scores_buf,             // [max_blocks]
     const int32_t* pos_dev,
-    int pos_host
+    int pos_host,
+    int rope_pos_host,
+    const int32_t* __restrict__ mrope_pos_dev
 ) {
-    const int pos = (pos_host >= 0) ? pos_host : *pos_dev;
-    const int complete_groups = (pos + 1) >> 2;
+    const int kv_pos = (pos_host >= 0) ? pos_host : pos_dev[0];
+    const int complete_groups = (kv_pos + 1) >> 2;
     if (complete_groups <= IDX_BUDGET_BLOCKS) return;
+
+    int pt, ph, pw;
+    if (mrope_pos_dev != nullptr) {
+        pt = mrope_pos_dev[0];
+        ph = mrope_pos_dev[1];
+        pw = mrope_pos_dev[2];
+    } else {
+        pt = ph = pw = (rope_pos_host >= 0) ? rope_pos_host : pos_dev[1];
+    }
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -304,7 +350,7 @@ qsa_indexer_score_b1_k(
             sq[h][tid] = sq[h][tid] * ir * (1.0f + __bfloat162float(q_norm_w[tid]));
         }
         __syncthreads();
-        apply_partial_rope_64_smem(sq[h], pos, tid);
+        apply_partial_mrope_64_smem(sq[h], pt, ph, pw, tid);
         __syncthreads();
     }
 
@@ -469,6 +515,8 @@ qsa_indexer_score_select_k(
     int32_t* __restrict__ topk_blocks_out,      // [B, 512]
     const int32_t* pos_dev,
     int pos_host,
+    int rope_pos_host,
+    const int32_t* __restrict__ mrope_pos_dev,
     int B,
     int max_blocks
 ) {
@@ -477,8 +525,8 @@ qsa_indexer_score_select_k(
     int tid = threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
-    const int pos = ((pos_host >= 0) ? pos_host : *pos_dev) + b;
-    const int complete_groups = (pos + 1) >> 2;
+    const int kv_pos = ((pos_host >= 0) ? pos_host : pos_dev[0]) + b;
+    const int complete_groups = (kv_pos + 1) >> 2;
 
     int32_t* out = topk_blocks_out + (size_t)b * IDX_BUDGET_BLOCKS;
     if (complete_groups <= IDX_BUDGET_BLOCKS) {
@@ -486,6 +534,15 @@ qsa_indexer_score_select_k(
             out[i] = (i < complete_groups) ? i : -1;
         }
         return;
+    }
+
+    int pt, ph, pw;
+    if (mrope_pos_dev != nullptr) {
+        pt = mrope_pos_dev[b * 3 + 0];
+        ph = mrope_pos_dev[b * 3 + 1];
+        pw = mrope_pos_dev[b * 3 + 2];
+    } else {
+        pt = ph = pw = ((rope_pos_host >= 0) ? rope_pos_host : pos_dev[1]) + b;
     }
 
     __shared__ float sq[IDX_NUM_Q_HEADS][IDX_HEAD_DIM];
@@ -503,7 +560,7 @@ qsa_indexer_score_select_k(
             sq[h][tid] = sq[h][tid] * ir * (1.0f + __bfloat162float(q_norm_w[tid]));
         }
         __syncthreads();
-        apply_partial_rope_64_smem(sq[h], pos, tid);
+        apply_partial_mrope_64_smem(sq[h], pt, ph, pw, tid);
         __syncthreads();
     }
 
@@ -848,18 +905,19 @@ void q4_qsa_prep_store_kv(
     const void* q_norm_bf16, const void* k_norm_bf16,
     float* q_out, float* gate_out,
     void* k_cache, void* v_cache, void* k_scales, void* v_scales,
-    const int32_t* pos_dev, int pos_host, int B, int kv_format, void* stream
+    const int32_t* pos_dev, int pos_host, int rope_pos_host, const int32_t* mrope_pos_dev,
+    int B, int kv_format, void* stream
 ) {
     cudaStream_t s = (cudaStream_t)stream;
     dim3 gq(qwen4::QSA_NUM_Q_HEADS, B);
     qwen4::qsa_prep_q_k<<<gq, qwen4::QSA_HEAD_DIM, 0, s>>>(
         q_gate_in, reinterpret_cast<const __nv_bfloat16*>(q_norm_bf16),
-        q_out, gate_out, pos_dev, pos_host, B);
+        q_out, gate_out, pos_dev, rope_pos_host, mrope_pos_dev, B);
 
     dim3 gkv(qwen4::QSA_NUM_KV_HEADS, B);
     qwen4::qsa_prep_store_kv_k<<<gkv, qwen4::QSA_HEAD_DIM, 0, s>>>(
         k_in, v_in, reinterpret_cast<const __nv_bfloat16*>(k_norm_bf16),
-        k_cache, v_cache, k_scales, v_scales, pos_dev, pos_host, B, kv_format);
+        k_cache, v_cache, k_scales, v_scales, pos_dev, pos_host, rope_pos_host, mrope_pos_dev, B, kv_format);
 }
 
 void q4_qsa_indexer_and_select(
@@ -867,27 +925,28 @@ void q4_qsa_indexer_and_select(
     float* idx_tail_k, int32_t* idx_tail_pos,
     void* idx_k_pool_fp8, float* idx_k_pool_scales,
     float* scores_scratch, int32_t* topk_blocks_out,
-    const int32_t* pos_dev, int pos_host, int B, int max_blocks, void* stream
+    const int32_t* pos_dev, int pos_host, int rope_pos_host, const int32_t* mrope_pos_dev,
+    int B, int max_blocks, void* stream
 ) {
     cudaStream_t s = (cudaStream_t)stream;
     qwen4::qsa_indexer_update_kpool_k<<<1, qwen4::IDX_HEAD_DIM, 0, s>>>(
         idx_qk_in, reinterpret_cast<const __nv_bfloat16*>(k_norm_bf16),
         idx_tail_k, idx_tail_pos,
         reinterpret_cast<uint8_t*>(idx_k_pool_fp8), idx_k_pool_scales,
-        pos_dev, pos_host, B, max_blocks);
+        pos_dev, pos_host, rope_pos_host, mrope_pos_dev, B, max_blocks);
 
     if (B == 1) {
         qwen4::qsa_indexer_score_b1_k<<<qwen4::IDX_B1_CTAS, 256, 0, s>>>(
             idx_qk_in, reinterpret_cast<const __nv_bfloat16*>(q_norm_bf16),
             reinterpret_cast<const uint8_t*>(idx_k_pool_fp8), idx_k_pool_scales,
-            scores_scratch, pos_dev, pos_host);
+            scores_scratch, pos_dev, pos_host, rope_pos_host, mrope_pos_dev);
         qwen4::qsa_indexer_select_b1_k<<<1, 256, 0, s>>>(
             scores_scratch, topk_blocks_out, pos_dev, pos_host);
     } else {
         qwen4::qsa_indexer_score_select_k<<<B, 256, 0, s>>>(
             idx_qk_in, reinterpret_cast<const __nv_bfloat16*>(q_norm_bf16),
             reinterpret_cast<const uint8_t*>(idx_k_pool_fp8), idx_k_pool_scales,
-            scores_scratch, topk_blocks_out, pos_dev, pos_host, B, max_blocks);
+            scores_scratch, topk_blocks_out, pos_dev, pos_host, rope_pos_host, mrope_pos_dev, B, max_blocks);
     }
 }
 

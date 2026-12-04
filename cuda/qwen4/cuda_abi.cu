@@ -8,7 +8,10 @@
 
 namespace {
 __global__ void advance_pos_k(int32_t* pos, int delta) {
-    if (threadIdx.x == 0) *pos += delta;
+    if (threadIdx.x == 0) {
+        pos[0] += delta; // kv_pos
+        pos[1] += delta; // rope_pos (equals kv_pos - rope_delta after multimodal prompts)
+    }
 }
 } // namespace
 

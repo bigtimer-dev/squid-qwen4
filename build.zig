@@ -62,6 +62,7 @@ pub fn build(b: *std.Build) void {
         .{ .src = "cuda/qwen4/kernels_gdn.cu", .obj = "q4_kernels_gdn.o" },
         .{ .src = "cuda/qwen4/kernels_qsa.cu", .obj = "q4_kernels_qsa.o" },
         .{ .src = "cuda/qwen4/kernels_moe.cu", .obj = "q4_kernels_moe.o" },
+        .{ .src = "cuda/qwen4/kernels_vision.cu", .obj = "q4_kernels_vision.o" },
         .{ .src = "cuda/qwen4/cuda_abi.cu", .obj = "q4_cuda_abi.o" },
     };
     for (q4_cuda_sources) |cu| {
@@ -86,10 +87,14 @@ pub fn build(b: *std.Build) void {
     }
     qwen4_module.addCSourceFile(.{ .file = b.path("cpu/cpu_moe_qwen4.c"), .flags = &.{ "-O3", "-std=gnu11", "-fno-strict-aliasing" } });
     qwen4_module.addCSourceFile(.{ .file = b.path("cpu/ple_reader.c"), .flags = &.{ "-O3", "-std=gnu11" } });
+    qwen4_module.addCSourceFile(.{ .file = b.path("cpu/image_decode.c"), .flags = &.{ "-O3", "-std=gnu11" } });
     qwen4_module.addIncludePath(b.path("cpu"));
     qwen4_module.addLibraryPath(.{ .cwd_relative = cuda_lib });
     qwen4_module.linkSystemLibrary("cudart", .{});
     qwen4_module.linkSystemLibrary("cublas", .{});
+    qwen4_module.linkSystemLibrary("png16", .{});
+    qwen4_module.linkSystemLibrary("turbojpeg", .{});
+    qwen4_module.linkSystemLibrary("webp", .{});
     qwen4_module.linkSystemLibrary("stdc++", .{});
     qwen4_module.linkSystemLibrary("m", .{});
     qwen4_module.linkSystemLibrary("pthread", .{});
@@ -131,7 +136,11 @@ pub fn build(b: *std.Build) void {
     });
     q4_test_mod.addCSourceFile(.{ .file = b.path("cpu/ple_reader.c"), .flags = &.{ "-O2", "-std=gnu11" } });
     q4_test_mod.addCSourceFile(.{ .file = b.path("cpu/cpu_moe_qwen4.c"), .flags = &.{ "-O3", "-std=gnu11", "-fno-strict-aliasing" } });
+    q4_test_mod.addCSourceFile(.{ .file = b.path("cpu/image_decode.c"), .flags = &.{ "-O2", "-std=gnu11" } });
     q4_test_mod.addIncludePath(b.path("cpu"));
+    q4_test_mod.linkSystemLibrary("png16", .{});
+    q4_test_mod.linkSystemLibrary("turbojpeg", .{});
+    q4_test_mod.linkSystemLibrary("webp", .{});
     q4_test_mod.linkSystemLibrary("pthread", .{});
     q4_test_mod.linkSystemLibrary("m", .{});
     const q4_unit_tests = b.addTest(.{ .root_module = q4_test_mod });

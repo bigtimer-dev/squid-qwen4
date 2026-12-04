@@ -8,6 +8,7 @@
 const std = @import("std");
 const constants = @import("constants.zig");
 const tiger = @import("../tiger.zig");
+const vision_mod = @import("vision.zig");
 
 pub const vocab_id_capacity: u32 = 262_144; // > 248,320
 pub const vocab_hash_slots: u32 = 524_288;
@@ -75,6 +76,7 @@ pub const TokenizerScratch = struct {
     bpe_prev: []u32,
     bpe_next: []u32,
     bpe_heap: []BpeHeapEntry,
+    tc_buf: []u8,
 
     pub fn init() TokenizerScratch {
         return .{
@@ -82,6 +84,7 @@ pub const TokenizerScratch = struct {
             .bpe_prev = tiger.alloc_host_zeroed(u32, encode_piece_max_bytes),
             .bpe_next = tiger.alloc_host_zeroed(u32, encode_piece_max_bytes),
             .bpe_heap = tiger.alloc_host_zeroed(BpeHeapEntry, encode_piece_max_bytes * 3),
+            .tc_buf = tiger.alloc_host_zeroed(u8, 1024 * 1024),
         };
     }
 
@@ -90,6 +93,7 @@ pub const TokenizerScratch = struct {
         tiger.free_host_slice(u32, self.bpe_prev);
         tiger.free_host_slice(u32, self.bpe_next);
         tiger.free_host_slice(BpeHeapEntry, self.bpe_heap);
+        tiger.free_host_slice(u8, self.tc_buf);
     }
 };
 
@@ -109,6 +113,9 @@ pub const Tokenizer = struct {
     id_eos: i32 = constants.eos_token_id,
     id_im_start: i32 = constants.im_start_token_id,
     id_im_end: i32 = constants.im_end_token_id,
+    id_vision_start: i32 = constants.vision_start_token_id,
+    id_vision_end: i32 = constants.vision_end_token_id,
+    id_image_pad: i32 = constants.image_token_id,
     id_tool_open: i32 = constants.tool_call_open_id,
     id_tool_close: i32 = constants.tool_call_close_id,
     id_think_open: i32 = constants.think_open_id,
@@ -146,6 +153,9 @@ pub const Tokenizer = struct {
         if (self.lookup_special("<|endoftext|>")) |id| self.id_eos = id;
         if (self.lookup_special("<|im_start|>")) |id| self.id_im_start = id;
         if (self.lookup_special("<|im_end|>")) |id| self.id_im_end = id;
+        if (self.lookup_special("<|vision_start|>")) |id| self.id_vision_start = id;
+        if (self.lookup_special("<|vision_end|>")) |id| self.id_vision_end = id;
+        if (self.lookup_special("<|image_pad|>")) |id| self.id_image_pad = id;
         if (self.lookup_special("<tool_call>")) |id| self.id_tool_open = id;
         if (self.lookup_special("</tool_call>")) |id| self.id_tool_close = id;
         if (self.lookup_special("<think>")) |id| self.id_think_open = id;
@@ -291,7 +301,113 @@ pub const Tokenizer = struct {
         }
     }
 
-    // Qwen4 / Qwen3.5 / cl100k-style pre-tokenization pieces (splits whitespace, contractions, words, single digits, punctuation)
+    /// Qwen4 / cl100k pre-tokenizer matching `tokenization_qwen4.py`:
+    ///   (?i:'s|'t|'re|'ve|'m|'ll|'d)
+    ///   |[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+    ///   |\p{N}
+    ///   | ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+    ///   |\s*[\r\n]+
+    ///   |\s+(?!\S)
+    ///   |\s+
+    pub fn next_pretok_piece(text: []const u8, start: usize) usize {
+        if (start >= text.len) return text.len;
+
+        // Branch 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if (text[start] == '\'') {
+            if (start + 2 < text.len) {
+                const a = to_ascii_lower(text[start + 1]);
+                const b = to_ascii_lower(text[start + 2]);
+                if ((a == 'r' and b == 'e') or (a == 'v' and b == 'e') or (a == 'l' and b == 'l')) {
+                    return start + 3;
+                }
+            }
+            if (start + 1 < text.len) {
+                const a = to_ascii_lower(text[start + 1]);
+                if (a == 's' or a == 't' or a == 'm' or a == 'd') {
+                    return start + 2;
+                }
+            }
+        }
+
+        const first = decode_utf8_cp(text, start);
+
+        // Branch 2: [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+        if (is_letter_or_mark(first.cp)) {
+            var i = start + first.len;
+            while (i < text.len) {
+                const nxt = decode_utf8_cp(text, i);
+                if (!is_letter_or_mark(nxt.cp)) break;
+                i += nxt.len;
+            }
+            return i;
+        }
+        if (!is_newline(first.cp) and !is_digit(first.cp) and start + first.len < text.len) {
+            const second = decode_utf8_cp(text, start + first.len);
+            if (is_letter_or_mark(second.cp)) {
+                var i = start + first.len + second.len;
+                while (i < text.len) {
+                    const nxt = decode_utf8_cp(text, i);
+                    if (!is_letter_or_mark(nxt.cp)) break;
+                    i += nxt.len;
+                }
+                return i;
+            }
+        }
+
+        // Branch 3: \p{N} (Qwen3.5 / Qwen4 splits digits individually)
+        if (is_digit(first.cp)) {
+            return start + first.len;
+        }
+
+        // Branch 4: ` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*`
+        if (first.cp == ' ' and start + 1 < text.len) {
+            const second = decode_utf8_cp(text, start + 1);
+            if (is_punct_or_symbol(second.cp)) {
+                var i = start + 1 + second.len;
+                while (i < text.len) {
+                    const nxt = decode_utf8_cp(text, i);
+                    if (!is_punct_or_symbol(nxt.cp)) break;
+                    i += nxt.len;
+                }
+                while (i < text.len and (text[i] == '\r' or text[i] == '\n')) i += 1;
+                return i;
+            }
+        }
+        if (is_punct_or_symbol(first.cp)) {
+            var i = start + first.len;
+            while (i < text.len) {
+                const nxt = decode_utf8_cp(text, i);
+                if (!is_punct_or_symbol(nxt.cp)) break;
+                i += nxt.len;
+            }
+            while (i < text.len and (text[i] == '\r' or text[i] == '\n')) i += 1;
+            return i;
+        }
+
+        // Branches 5, 6, 7: \s*[\r\n]+ | \s+(?!\S) | \s+
+        if (is_ws(first.cp)) {
+            var i = start;
+            var last_nl_end: usize = start;
+            var prev_ws_start: usize = start;
+            while (i < text.len) {
+                const nxt = decode_utf8_cp(text, i);
+                if (!is_ws(nxt.cp)) break;
+                prev_ws_start = i;
+                i += nxt.len;
+                if (is_newline(nxt.cp)) last_nl_end = i;
+            }
+            // Branch 5: \s*[\r\n]+
+            if (last_nl_end > start) return last_nl_end;
+            // Branch 6: \s+(?!\S)
+            if (i == text.len) return i;
+            if (prev_ws_start > start) return prev_ws_start;
+            // Branch 7: \s+
+            return i;
+        }
+
+        return start + first.len;
+    }
+
     fn encode_ordinary_cl100k(
         self: *const Tokenizer,
         text: []const u8,
@@ -301,34 +417,10 @@ pub const Tokenizer = struct {
     ) void {
         var i: usize = 0;
         while (i < text.len) {
-            const start = i;
-            const c = text[i];
-            if (c == '\r' or c == '\n') {
-                while (i < text.len and (text[i] == '\r' or text[i] == '\n')) i += 1;
-            } else if (c >= '0' and c <= '9') {
-                // Qwen3.5 / Qwen4 splits digits individually (\p{N})!
-                i += 1;
-            } else if (c == ' ' or c == '\t') {
-                i += 1;
-                if (i < text.len and is_ascii_letter(text[i])) {
-                    while (i < text.len and is_ascii_letter(text[i])) i += 1;
-                } else if (i < text.len and (text[i] == ' ' or text[i] == '\t')) {
-                    while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
-                } else if (i < text.len and !(text[i] >= '0' and text[i] <= '9') and text[i] != '\n' and text[i] != '\r') {
-                    // space + punctuation run
-                    while (i < text.len and !is_ascii_letter(text[i]) and !(text[i] >= '0' and text[i] <= '9') and text[i] != ' ' and text[i] != '\t' and text[i] != '\n' and text[i] != '\r') i += 1;
-                }
-            } else if (is_ascii_letter(c)) {
-                while (i < text.len and is_ascii_letter(text[i])) i += 1;
-            } else if (c >= 0x80) {
-                // UTF-8 multibyte sequence run
-                while (i < text.len and text[i] >= 0x80) i += 1;
-            } else {
-                // Punctuation/symbol run
-                while (i < text.len and !is_ascii_letter(text[i]) and !(text[i] >= '0' and text[i] <= '9') and text[i] != ' ' and text[i] != '\t' and text[i] != '\n' and text[i] != '\r' and text[i] < 0x80) i += 1;
-            }
-            if (i == start) i += 1;
-            self.encode_bpe_piece(text[start..i], scratch, out, out_len);
+            const end = next_pretok_piece(text, i);
+            const next_i = if (end > i) end else i + 1;
+            self.encode_bpe_piece(text[i..next_i], scratch, out, out_len);
+            i = next_i;
         }
     }
 
@@ -420,11 +512,67 @@ pub const Tokenizer = struct {
         }
     }
 
+    pub const ContentPart = struct {
+        is_image: bool = false,
+        text: []const u8 = "",
+        image_idx: u32 = 0,
+    };
+
+    pub const ToolCall = struct {
+        id: []const u8 = "",
+        name: []const u8 = "",
+        arguments_json: []const u8 = "",
+    };
+
     pub const ChatMessage = struct {
         role: []const u8,
         content: []const u8,
+        parts: []const ContentPart = &.{},
         reasoning: []const u8 = "",
+        tool_calls: []const ToolCall = &.{},
+        tool_call_id: []const u8 = "",
     };
+
+    fn emit_one(out: []i32, out_len: *usize, tok: i32) void {
+        if (out_len.* < out.len) {
+            out[out_len.*] = tok;
+            out_len.* += 1;
+        }
+    }
+
+    fn encode_message_content(
+        self: *const Tokenizer,
+        m: ChatMessage,
+        images: []vision_mod.ImageRef,
+        scratch: *TokenizerScratch,
+        out: []i32,
+        out_len: *usize,
+    ) void {
+        if (m.parts.len == 0) {
+            self.encode_segment(m.content, false, scratch, out, out_len);
+            return;
+        }
+        for (m.parts) |part| {
+            if (!part.is_image) {
+                if (part.text.len > 0) self.encode_segment(part.text, false, scratch, out, out_len);
+            } else if (part.image_idx < images.len) {
+                emit_one(out, out_len, self.id_vision_start);
+                images[part.image_idx].start = @intCast(out_len.*);
+                var k: u32 = 0;
+                while (k < images[part.image_idx].tokens) : (k += 1) {
+                    emit_one(out, out_len, self.id_image_pad);
+                }
+                emit_one(out, out_len, self.id_vision_end);
+            }
+        }
+    }
+
+    pub fn normalize_reasoning_effort(effort: []const u8) []const u8 {
+        if (std.mem.eql(u8, effort, "off") or std.mem.eql(u8, effort, "none")) return "off";
+        if (std.mem.eql(u8, effort, "low")) return "low";
+        if (std.mem.eql(u8, effort, "xhigh") or std.mem.eql(u8, effort, "max")) return "xhigh";
+        return "high";
+    }
 
     /// Render a conversation into exact Qwen4 token IDs (matching `encoding_qwen4.py`).
     pub fn render_chat_tokens(
@@ -435,10 +583,40 @@ pub const Tokenizer = struct {
         scratch: *TokenizerScratch,
         out: []i32,
     ) usize {
-        var out_len: usize = 0;
-        const eff = if (reasoning_effort.len == 0) "high" else reasoning_effort;
+        return self.render_chat_tokens_with_tools_and_images(messages, &.{}, &.{}, reasoning_effort, preserve_thinking, scratch, out);
+    }
 
-        // Leading system turn with reasoning effort instruction (matches Qwen4ChatEncoder.encode)
+    /// Render a conversation + optional OpenAI tool definitions into exact Qwen4 token IDs.
+    pub fn render_chat_tokens_with_tools(
+        self: *const Tokenizer,
+        messages: []const ChatMessage,
+        tools_json_items: []const []const u8,
+        reasoning_effort: []const u8, // "xhigh", "high", "low", "off"
+        preserve_thinking: bool,
+        scratch: *TokenizerScratch,
+        out: []i32,
+    ) usize {
+        return self.render_chat_tokens_with_tools_and_images(messages, tools_json_items, &.{}, reasoning_effort, preserve_thinking, scratch, out);
+    }
+
+    /// Render a multimodal conversation + optional OpenAI tool definitions into exact Qwen4 token IDs
+    /// (matching `encoding_qwen4.py` + `processing_qwen4.py`: expands each image part to
+    /// `<|vision_start|> + N * <|image_pad|> + <|vision_end|>` in token space and records `img.start`).
+    pub fn render_chat_tokens_with_tools_and_images(
+        self: *const Tokenizer,
+        messages: []const ChatMessage,
+        tools_json_items: []const []const u8,
+        images: []vision_mod.ImageRef,
+        reasoning_effort: []const u8, // "xhigh", "high", "low", "off"
+        preserve_thinking: bool,
+        scratch: *TokenizerScratch,
+        out: []i32,
+    ) usize {
+        var out_len: usize = 0;
+        const eff = normalize_reasoning_effort(reasoning_effort);
+
+        // Leading system turn with reasoning effort instruction + optional # Tools block
+        // (matches Qwen4ChatEncoder.encode in encoding_qwen4.py)
         self.encode_segment("<|im_start|>system\n", true, scratch, out, &out_len);
         if (std.mem.eql(u8, eff, "xhigh")) {
             self.encode_segment("Reasoning effort is set to xhigh.", false, scratch, out, &out_len);
@@ -449,19 +627,126 @@ pub const Tokenizer = struct {
         } else {
             self.encode_segment("Reasoning effort is set to high.", false, scratch, out, &out_len);
         }
+        if (tools_json_items.len > 0) {
+            self.encode_segment("\n\n", true, scratch, out, &out_len);
+            self.encode_segment(
+                "# Tools\n\n" ++
+                    "You may call one or more functions to assist with the user query.\n\n" ++
+                    "You are provided with function signatures within <tools></tools> XML tags:\n" ++
+                    "<tools>\n",
+                true,
+                scratch,
+                out,
+                &out_len,
+            );
+            for (tools_json_items) |tool_json| {
+                self.encode_segment(tool_json, false, scratch, out, &out_len);
+                self.encode_segment("\n", true, scratch, out, &out_len);
+            }
+            self.encode_segment(
+                "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+                true,
+                scratch,
+                out,
+                &out_len,
+            );
+            self.encode_segment("<tool_call>\n", true, scratch, out, &out_len);
+            self.encode_segment(
+                "<function={function-name}>\n" ++
+                    "<parameter={parameter-name}>\n" ++
+                    "{parameter-value}\n" ++
+                    "</parameter>\n" ++
+                    "</function>\n",
+                false,
+                scratch,
+                out,
+                &out_len,
+            );
+            self.encode_segment("</tool_call>", true, scratch, out, &out_len);
+        }
         self.encode_segment("<|im_end|>\n", true, scratch, out, &out_len);
+
+        // Compute message order with consecutive tool-result reordering by tool_call_id
+        var order_buf: [1024]usize = undefined;
+        const use_order = messages.len <= order_buf.len;
+        if (use_order) {
+            for (0..messages.len) |i| order_buf[i] = i;
+            var prev_tcs: []const ToolCall = &.{};
+            var i: usize = 0;
+            while (i < messages.len) {
+                const role = messages[i].role;
+                if (std.mem.eql(u8, role, "assistant")) {
+                    prev_tcs = messages[i].tool_calls;
+                    i += 1;
+                    continue;
+                }
+                if (!std.mem.eql(u8, role, "tool")) {
+                    i += 1;
+                    continue;
+                }
+                const run_start = i;
+                while (i < messages.len and std.mem.eql(u8, messages[i].role, "tool")) : (i += 1) {}
+                const run_len = i - run_start;
+                if (run_len > 1 and prev_tcs.len > 0) {
+                    var pos_buf: [1024]usize = undefined;
+                    var unresolved = false;
+                    var r: usize = 0;
+                    while (r < run_len) : (r += 1) {
+                        const tm = messages[run_start + r];
+                        // Do not reorder media runs (keeps image indices strictly monotonic!).
+                        if (tm.parts.len > 0) {
+                            unresolved = true;
+                            break;
+                        }
+                        const cid = tm.tool_call_id;
+                        var matched: ?usize = null;
+                        if (cid.len > 0) {
+                            for (prev_tcs, 0..) |tc, ti| {
+                                if (tc.id.len > 0 and std.mem.eql(u8, tc.id, cid)) {
+                                    matched = ti;
+                                    break;
+                                }
+                            }
+                        }
+                        if (matched) |mp| {
+                            pos_buf[r] = mp;
+                        } else {
+                            unresolved = true;
+                            break;
+                        }
+                    }
+                    if (!unresolved) {
+                        // Stable insertion sort on (matched_pos, original_offset)
+                        var a: usize = 1;
+                        while (a < run_len) : (a += 1) {
+                            const key_pos = pos_buf[a];
+                            const key_ord = order_buf[run_start + a];
+                            var b: usize = a;
+                            while (b > 0 and pos_buf[b - 1] > key_pos) : (b -= 1) {
+                                pos_buf[b] = pos_buf[b - 1];
+                                order_buf[run_start + b] = order_buf[run_start + b - 1];
+                            }
+                            pos_buf[b] = key_pos;
+                            order_buf[run_start + b] = key_ord;
+                        }
+                    }
+                }
+            }
+        }
 
         // Find last user message for preserve_thinking=false stripping
         var last_user: usize = 0;
         var has_user = false;
-        for (messages, 0..) |m, idx| {
+        for (0..messages.len) |idx| {
+            const m = messages[if (use_order) order_buf[idx] else idx];
             if (std.mem.eql(u8, m.role, "user")) {
                 last_user = idx;
                 has_user = true;
             }
         }
 
-        for (messages, 0..) |m, idx| {
+        for (0..messages.len) |idx| {
+            const m = messages[if (use_order) order_buf[idx] else idx];
             const role = if (std.mem.eql(u8, m.role, "developer")) "system" else m.role;
             if (std.mem.eql(u8, role, "system")) {
                 self.encode_segment("<|im_start|>system\n", true, scratch, out, &out_len);
@@ -469,23 +754,33 @@ pub const Tokenizer = struct {
                 self.encode_segment("<|im_end|>\n", true, scratch, out, &out_len);
             } else if (std.mem.eql(u8, role, "user")) {
                 self.encode_segment("<|im_start|>user\n", true, scratch, out, &out_len);
-                self.encode_segment(m.content, false, scratch, out, &out_len);
+                self.encode_message_content(m, images, scratch, out, &out_len);
                 self.encode_segment("<|im_end|>\n", true, scratch, out, &out_len);
             } else if (std.mem.eql(u8, role, "tool")) {
                 self.encode_segment("<|im_start|>tool\n", true, scratch, out, &out_len);
-                self.encode_segment(m.content, false, scratch, out, &out_len);
+                self.encode_message_content(m, images, scratch, out, &out_len);
                 self.encode_segment("\n<|im_end|>\n", true, scratch, out, &out_len);
             } else if (std.mem.eql(u8, role, "assistant")) {
                 self.encode_segment("<|im_start|>assistant\n", true, scratch, out, &out_len);
                 const keep_r = preserve_thinking or !has_user or idx >= last_user;
-                if (keep_r and m.reasoning.len > 0 and !std.mem.eql(u8, eff, "off")) {
+                const trimmed_r = std.mem.trim(u8, m.reasoning, " \t\r\n");
+                if (keep_r and trimmed_r.len > 0 and !std.mem.eql(u8, eff, "off")) {
                     self.encode_segment("<think>", true, scratch, out, &out_len);
-                    self.encode_segment(m.reasoning, false, scratch, out, &out_len);
+                    self.encode_segment(trimmed_r, false, scratch, out, &out_len);
                     self.encode_segment("</think>", true, scratch, out, &out_len);
                 } else {
                     self.encode_segment("<think></think>", true, scratch, out, &out_len);
                 }
-                self.encode_segment(m.content, false, scratch, out, &out_len);
+                const trimmed_c = std.mem.trim(u8, m.content, " \t\r\n");
+                if (trimmed_c.len > 0) {
+                    self.encode_segment(trimmed_c, false, scratch, out, &out_len);
+                }
+                for (m.tool_calls) |tc| {
+                    self.encode_segment("<tool_call>\n", true, scratch, out, &out_len);
+                    const tc_body = format_tool_call_body(tc, scratch.tc_buf);
+                    self.encode_segment(tc_body, false, scratch, out, &out_len);
+                    self.encode_segment("</tool_call>", true, scratch, out, &out_len);
+                }
                 self.encode_segment("<|im_end|>\n", true, scratch, out, &out_len);
             }
         }
@@ -496,6 +791,81 @@ pub const Tokenizer = struct {
             self.encode_segment("</think>", true, scratch, out, &out_len);
         }
         return out_len;
+    }
+
+    fn format_tool_call_body(tc: ToolCall, buf: []u8) []const u8 {
+        var bw = tiger.ByteWriter.init(buf);
+        _ = bw.try_append_slice("<function=");
+        _ = bw.try_append_slice(tc.name);
+        _ = bw.try_append_slice(">\n");
+        append_tool_call_args_xml(tc.arguments_json, &bw);
+        _ = bw.try_append_slice("</function>\n");
+        return bw.slice();
+    }
+
+    fn append_tool_call_args_xml(args_json: []const u8, bw: *tiger.ByteWriter) void {
+        var pos: usize = 0;
+        skip_ws(args_json, &pos);
+        if (pos >= args_json.len) return;
+        if (args_json[pos] == '{') {
+            append_json_obj_params(args_json, &pos, bw);
+        } else if (args_json[pos] == '[') {
+            pos += 1;
+            while (pos < args_json.len) {
+                skip_ws(args_json, &pos);
+                if (pos >= args_json.len or args_json[pos] == ']') break;
+                if (args_json[pos] == ',') {
+                    pos += 1;
+                    continue;
+                }
+                if (args_json[pos] == '{') {
+                    append_json_obj_params(args_json, &pos, bw);
+                } else {
+                    skip_json_val(args_json, &pos);
+                }
+            }
+        }
+    }
+
+    fn append_json_obj_params(s: []const u8, pos: *usize, bw: *tiger.ByteWriter) void {
+        if (pos.* >= s.len or s[pos.*] != '{') return;
+        pos.* += 1;
+        var kbuf: [256]u8 = undefined;
+        while (pos.* < s.len) {
+            skip_ws(s, pos);
+            if (pos.* >= s.len) break;
+            if (s[pos.*] == '}') {
+                pos.* += 1;
+                break;
+            }
+            if (s[pos.*] == ',') {
+                pos.* += 1;
+                continue;
+            }
+            if (s[pos.*] != '"') break;
+            const klen = parse_json_str(s, pos, &kbuf);
+            skip_ws(s, pos);
+            if (pos.* >= s.len or s[pos.*] != ':') break;
+            pos.* += 1;
+            skip_ws(s, pos);
+            if (pos.* >= s.len) break;
+
+            _ = bw.try_append_slice("<parameter=");
+            _ = bw.try_append_slice(kbuf[0..klen]);
+            _ = bw.try_append_slice(">\n");
+            if (s[pos.*] == '"') {
+                // String parameter value -> unescaped text directly (matches encoding_qwen4.py._as_text)
+                const n = parse_json_str(s, pos, bw.buffer[bw.length..]);
+                bw.length += n;
+            } else {
+                // Non-string JSON value (number, bool, null, object, array) -> raw JSON
+                const vstart = pos.*;
+                skip_json_val(s, pos);
+                const raw = std.mem.trim(u8, s[vstart..pos.*], " \t\r\n");
+                _ = bw.try_append_slice(raw);
+            }
+            _ = bw.try_append_slice("\n</parameter>\n");
+        }
     }
 
     // ---- JSON Parsers for HF tokenizer.json ----
@@ -626,8 +996,55 @@ pub const Tokenizer = struct {
     }
 };
 
-fn is_ascii_letter(c: u8) bool {
-    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_';
+const Utf8Cp = struct {
+    cp: u21,
+    len: usize,
+};
+
+fn decode_utf8_cp(text: []const u8, pos: usize) Utf8Cp {
+    const b0 = text[pos];
+    if (b0 < 0x80) return .{ .cp = b0, .len = 1 };
+    const seq_len = std.unicode.utf8ByteSequenceLength(b0) catch return .{ .cp = b0, .len = 1 };
+    if (pos + seq_len > text.len) return .{ .cp = b0, .len = 1 };
+    const cp = std.unicode.utf8Decode(text[pos .. pos + seq_len]) catch return .{ .cp = b0, .len = 1 };
+    return .{ .cp = cp, .len = seq_len };
+}
+
+fn to_ascii_lower(c: u8) u8 {
+    return if (c >= 'A' and c <= 'Z') c + ('a' - 'A') else c;
+}
+
+fn is_newline(cp: u21) bool {
+    return cp == '\r' or cp == '\n';
+}
+
+fn is_ws(cp: u21) bool {
+    return cp == ' ' or cp == '\t' or cp == '\n' or cp == '\r' or cp == 0x0B or cp == 0x0C or
+        cp == 0xA0 or cp == 0x3000 or (cp >= 0x2000 and cp <= 0x200A);
+}
+
+fn is_digit(cp: u21) bool {
+    return (cp >= '0' and cp <= '9') or (cp >= 0xFF10 and cp <= 0xFF19);
+}
+
+fn is_letter_or_mark(cp: u21) bool {
+    if (cp < 0x80) {
+        return (cp >= 'a' and cp <= 'z') or (cp >= 'A' and cp <= 'Z');
+    }
+    if (is_ws(cp) or is_digit(cp)) return false;
+    // Exclude common non-ASCII punctuation, symbols, box-drawing, arrows, and emoji.
+    if (cp <= 0x00BF or cp == 0x00D7 or cp == 0x00F7) return false;
+    if (cp >= 0x2000 and cp <= 0x2BFF) return false;
+    if (cp >= 0x3000 and cp <= 0x303F) return false;
+    if (cp >= 0xFE30 and cp <= 0xFE6F) return false;
+    if ((cp >= 0xFF00 and cp <= 0xFF0F) or (cp >= 0xFF1A and cp <= 0xFF20) or
+        (cp >= 0xFF3B and cp <= 0xFF40) or (cp >= 0xFF5B and cp <= 0xFF65)) return false;
+    if (cp >= 0x1F000 and cp <= 0x1FFFF) return false;
+    return true;
+}
+
+fn is_punct_or_symbol(cp: u21) bool {
+    return !is_ws(cp) and !is_letter_or_mark(cp) and !is_digit(cp);
 }
 
 fn decode_byte_level(utf8: []const u8, out: []u8) usize {
@@ -686,14 +1103,14 @@ fn heap_pop(heap: []BpeHeapEntry, len: *usize) BpeHeapEntry {
     return top;
 }
 
-fn skip_ws(s: []const u8, pos: *usize) void {
+pub fn skip_ws(s: []const u8, pos: *usize) void {
     while (pos.* < s.len) {
         const c = s[pos.*];
         if (c == ' ' or c == '\t' or c == '\n' or c == '\r') pos.* += 1 else break;
     }
 }
 
-fn parse_i64(s: []const u8, pos: *usize) i64 {
+pub fn parse_i64(s: []const u8, pos: *usize) i64 {
     var neg = false;
     if (pos.* < s.len and s[pos.*] == '-') { neg = true; pos.* += 1; }
     var v: i64 = 0;
@@ -711,7 +1128,7 @@ fn hex_val(c: u8) u21 {
     return 0;
 }
 
-fn parse_json_str(s: []const u8, pos: *usize, out: []u8) usize {
+pub fn parse_json_str(s: []const u8, pos: *usize, out: []u8) usize {
     if (pos.* >= s.len or s[pos.*] != '"') return 0;
     pos.* += 1;
     var o: usize = 0;
@@ -756,7 +1173,7 @@ fn parse_json_str(s: []const u8, pos: *usize, out: []u8) usize {
     return o;
 }
 
-fn skip_json_val(s: []const u8, pos: *usize) void {
+pub fn skip_json_val(s: []const u8, pos: *usize) void {
     skip_ws(s, pos);
     if (pos.* >= s.len) return;
     if (s[pos.*] == '"') {

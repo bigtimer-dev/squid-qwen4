@@ -119,6 +119,23 @@ __device__ __forceinline__ __half f32_to_f16_safe(float v) {
     return __float2half(fmaxf(-65504.0f, fminf(65504.0f, v)));
 }
 
+// Fast FP16 __hfma2 dot product of 16 decoded half2 weights against 16 half2 activations,
+// converting ONCE per micro-block to FP32 before block scaling (16x fewer F2F instructions!).
+__device__ __forceinline__ float dot_half2x8_hfma2(
+    const __half2* wh, const __half2* xb0, const __half2* xb1
+) {
+    __half2 h0 = __hmul2(wh[0], xb0[0]);
+    __half2 h1 = __hmul2(wh[1], xb0[1]);
+    h0 = __hfma2(wh[2], xb0[2], h0);
+    h1 = __hfma2(wh[3], xb0[3], h1);
+    h0 = __hfma2(wh[4], xb1[0], h0);
+    h1 = __hfma2(wh[5], xb1[1], h1);
+    h0 = __hfma2(wh[6], xb1[2], h0);
+    h1 = __hfma2(wh[7], xb1[3], h1);
+    float2 f = __half22float2(__hadd2(h0, h1));
+    return f.x + f.y;
+}
+
 // Overflow-free FP32 dot product of 16 decoded half2 weights against 16 half2 activations.
 __device__ __forceinline__ float dot_half2x8_f32(
     const __half2* wh, const __half2* xb0, const __half2* xb1

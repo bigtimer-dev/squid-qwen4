@@ -8,10 +8,11 @@
 namespace qwen4 {
 namespace {
 
-// Zero-centered Grouped RMSNorm over HC_COUNT=4 streams of HIDDEN=2048 each:
+// Zero-centered Grouped RMSNorm over HC_COUNT=4 streams of HIDDEN=2048 each (vectorized float4/half2!):
 //   y[b, s, d] = (x[b, s, d] / sqrt(mean_d(x^2) + eps)) * (1.0 + w[s, d])
-// Grid: (HC_COUNT, B), Block: 256 threads
-__global__ void grouped_rms_norm_f32_to_f16_k(
+// Grid: (HC_COUNT, B), Block: 256 threads (each thread handles 2 float4s = 8 elements)
+__global__ void __launch_bounds__(256)
+grouped_rms_norm_f32_to_f16_k(
     const float* __restrict__ x,      // [B, 8192]
     const __nv_bfloat16* __restrict__ w, // [8192]
     __half* __restrict__ out_f16,     // [B, 8192]
@@ -22,13 +23,12 @@ __global__ void grouped_rms_norm_f32_to_f16_k(
     int b = blockIdx.y;
     if (s >= HC_COUNT || b >= B) return;
 
-    const float* xr = x + (size_t)b * HC_DIM + (size_t)s * HIDDEN;
-    const __nv_bfloat16* wr = w + (size_t)s * HIDDEN;
-    float sum_sq = 0.0f;
-    for (int d = threadIdx.x; d < HIDDEN; d += blockDim.x) {
-        float v = xr[d];
-        sum_sq = fmaf(v, v, sum_sq);
-    }
+    const float4* xr4 = reinterpret_cast<const float4*>(x + (size_t)b * HC_DIM + (size_t)s * HIDDEN);
+    const uint2* wr4 = reinterpret_cast<const uint2*>(w + (size_t)s * HIDDEN); // 4x bf16 = 8 bytes
+    float4 v0 = xr4[threadIdx.x];
+    float4 v1 = xr4[threadIdx.x + 256];
+    float sum_sq = fmaf(v0.x, v0.x, fmaf(v0.y, v0.y, fmaf(v0.z, v0.z, v0.w * v0.w)))
+                 + fmaf(v1.x, v1.x, fmaf(v1.y, v1.y, fmaf(v1.z, v1.z, v1.w * v1.w)));
     sum_sq = warp_sum(sum_sq);
     __shared__ float sm[8];
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -36,18 +36,143 @@ __global__ void grouped_rms_norm_f32_to_f16_k(
     __syncthreads();
     __shared__ float inv_rms;
     if (warp == 0) {
-        float tot = warp_sum((lane < 8) ? sm[lane] : 0.0f);
+        float tot = (lane < 8) ? sm[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, off);
         if (lane == 0) inv_rms = rsqrtf(tot * (1.0f / (float)HIDDEN) + RMS_EPS);
     }
     __syncthreads();
     const float ir = inv_rms;
 
-    __half* oh = out_f16 + (size_t)b * HC_DIM + (size_t)s * HIDDEN;
-    float* of = out_f32 ? (out_f32 + (size_t)b * HC_DIM + (size_t)s * HIDDEN) : nullptr;
-    for (int d = threadIdx.x; d < HIDDEN; d += blockDim.x) {
-        float y = xr[d] * ir * (1.0f + __bfloat162float(wr[d]));
-        oh[d] = f32_to_f16_safe(y);
-        if (of) of[d] = y;
+    uint2* oh4 = reinterpret_cast<uint2*>(out_f16 + (size_t)b * HC_DIM + (size_t)s * HIDDEN);
+    float4* of4 = out_f32 ? reinterpret_cast<float4*>(out_f32 + (size_t)b * HC_DIM + (size_t)s * HIDDEN) : nullptr;
+
+    auto emit4 = [&](int idx, float4 v) {
+        uint2 wb = wr4[idx];
+        const __nv_bfloat162* bw = reinterpret_cast<const __nv_bfloat162*>(&wb);
+        float2 w01 = __bfloat1622float2(bw[0]);
+        float2 w23 = __bfloat1622float2(bw[1]);
+        float y0 = v.x * ir * (1.0f + w01.x);
+        float y1 = v.y * ir * (1.0f + w01.y);
+        float y2 = v.z * ir * (1.0f + w23.x);
+        float y3 = v.w * ir * (1.0f + w23.y);
+        __half2 h01 = __floats2half2_rn(fmaxf(-65504.0f, fminf(65504.0f, y0)), fmaxf(-65504.0f, fminf(65504.0f, y1)));
+        __half2 h23 = __floats2half2_rn(fmaxf(-65504.0f, fminf(65504.0f, y2)), fmaxf(-65504.0f, fminf(65504.0f, y3)));
+        uint2 ho;
+        ho.x = *reinterpret_cast<uint32_t*>(&h01);
+        ho.y = *reinterpret_cast<uint32_t*>(&h23);
+        oh4[idx] = ho;
+        if (of4) of4[idx] = make_float4(y0, y1, y2, y3);
+    };
+    emit4(threadIdx.x, v0);
+    emit4(threadIdx.x + 256, v1);
+}
+
+// Fused B=1 HC Down [256, 8192] NVFP4 + silu(./4)->f16 AND HC Inject [4, 8192] BF16 + 2*sigmoid(./4)!
+// Grid: 64 + (inject ? 1 : 0) CTAs, Block: 128 threads (4 warps).
+// CTAs 0..63 compute 4 rows each of hc->down -> mid_f16; CTA 64 computes all 4 rows of hc->inject -> inj_f32!
+__global__ void __launch_bounds__(128)
+hc_down_and_inject_nvfp4_b1_k(
+    const uint8_t* __restrict__ wd_data,
+    const uint8_t* __restrict__ wd_scales,
+    float wd_gscale,
+    const __nv_bfloat16* __restrict__ w_inj, // nullable
+    const __half* __restrict__ h_norm,       // [8192]
+    __half* __restrict__ mid_f16_out,        // [256]
+    float* __restrict__ inj_f32_out          // [4], nullable
+) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+
+    if (blockIdx.x == (HC_LOWRANK / 4)) {
+        // CTA 64: compute all 4 rows of hc->inject [4, 8192] BF16 in parallel (1 warp per row)!
+        if (!w_inj || !inj_f32_out) return;
+        const uint4* w_row = reinterpret_cast<const uint4*>(w_inj + (size_t)warp * HC_DIM);
+        const uint4* x_row = reinterpret_cast<const uint4*>(h_norm);
+        float acc = 0.0f;
+        for (int v = lane; v < (HC_DIM >> 3); v += 32) {
+            uint4 wv = __ldg(w_row + v);
+            uint4 xv = __ldg(x_row + v);
+            const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            const __half2* xb = reinterpret_cast<const __half2*>(&xv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 wf = __bfloat1622float2(wb[j]);
+                float2 xf = __half22float2(xb[j]);
+                acc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, acc));
+            }
+        }
+        float s = warp_sum(acc);
+        if (lane == 0) {
+            inj_f32_out[warp] = 2.0f * sigmoid_f32(s * 0.25f);
+        }
+        return;
+    }
+
+    int row = blockIdx.x * 4 + warp;
+    const uint2* w_row = reinterpret_cast<const uint2*>(wd_data + (size_t)row * (HC_DIM >> 1));
+    const uint8_t* s_row = wd_scales + (size_t)row * (HC_DIM >> 4);
+    float acc = 0.0f;
+    for (int blk = lane; blk < (HC_DIM >> 4); blk += 32) {
+        uint2 w8 = __ldg(w_row + blk);
+        float sc = cvt_e4m3_to_float(__ldg(s_row + blk));
+        __half2 wh[8];
+        cvt_e2m1x8_to_half2x4(w8.x, wh[0], wh[1], wh[2], wh[3]);
+        cvt_e2m1x8_to_half2x4(w8.y, wh[4], wh[5], wh[6], wh[7]);
+        const uint4* x4 = reinterpret_cast<const uint4*>(h_norm + (blk << 4));
+        uint4 xv0 = __ldg(x4);
+        uint4 xv1 = __ldg(x4 + 1);
+        const __half2* xb0 = reinterpret_cast<const __half2*>(&xv0);
+        const __half2* xb1 = reinterpret_cast<const __half2*>(&xv1);
+        acc = fmaf(dot_half2x8_hfma2(wh, xb0, xb1), sc, acc);
+    }
+    float s = warp_sum(acc) * wd_gscale;
+    if (lane == 0) {
+        mid_f16_out[row] = f32_to_f16_safe(silu_f32(s * 0.25f));
+    }
+}
+
+// Fused B=1 HC Up [8192, 256] NVFP4 + sigmoid(up) * h_norm mean across 4 streams -> x_out_f16 [2048]!
+// Grid: 256 CTAs (2048 / 8 dims), Block: 128 threads (8 half-warps of 16 lanes; 16 lanes * 16 = 256 K!).
+// Loads mid_f16[256] ONCE into registers and reuses across all 4 streams (4x less mid_f16 traffic, 0 up_f32 traffic!).
+__global__ void __launch_bounds__(128)
+hc_up_stream_mix_nvfp4_b1_k(
+    const uint8_t* __restrict__ wu_data,
+    const uint8_t* __restrict__ wu_scales,
+    float wu_gscale,
+    const __half* __restrict__ mid_f16,  // [256]
+    const __half* __restrict__ h_norm,   // [4, 2048]
+    __half* __restrict__ x_out_f16       // [2048]
+) {
+    int hw = threadIdx.x >> 4;   // 0..7 -> dim within CTA
+    int lane = threadIdx.x & 15; // 0..15 -> 16 blocks of 16 = 256
+    int d = blockIdx.x * 8 + hw;
+    if (d >= HIDDEN) return;
+
+    const uint4* x4 = reinterpret_cast<const uint4*>(mid_f16 + (lane << 4));
+    uint4 xv0 = __ldg(x4);
+    uint4 xv1 = __ldg(x4 + 1);
+    const __half2* xb0 = reinterpret_cast<const __half2*>(&xv0);
+    const __half2* xb1 = reinterpret_cast<const __half2*>(&xv1);
+
+    float mix_acc = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < HC_COUNT; ++s) {
+        int row = s * HIDDEN + d;
+        const uint2* w_row = reinterpret_cast<const uint2*>(wu_data + (size_t)row * (HC_LOWRANK >> 1));
+        const uint8_t* s_row = wu_scales + (size_t)row * (HC_LOWRANK >> 4);
+        uint2 w8 = __ldg(w_row + lane);
+        float sc = cvt_e4m3_to_float(__ldg(s_row + lane));
+        __half2 wh[8];
+        cvt_e2m1x8_to_half2x4(w8.x, wh[0], wh[1], wh[2], wh[3]);
+        cvt_e2m1x8_to_half2x4(w8.y, wh[4], wh[5], wh[6], wh[7]);
+        float u = half_warp_sum(dot_half2x8_hfma2(wh, xb0, xb1) * sc) * wu_gscale;
+        if (lane == 0) {
+            mix_acc = fmaf(sigmoid_f32(u), __half2float(h_norm[row]), mix_acc);
+        }
+    }
+    if (lane == 0) {
+        x_out_f16[d] = f32_to_f16_safe(mix_acc * 0.25f);
     }
 }
 
@@ -283,6 +408,26 @@ void q4_hc_pre_mix(
     qwen4::grouped_rms_norm_f32_to_f16_k<<<g_norm, 256, 0, s>>>(
         H_in, reinterpret_cast<const __nv_bfloat16*>(hc->hc_norm),
         reinterpret_cast<__half*>(h_norm_f16), nullptr, B);
+
+    // Fused B=1 NVFP4 fast path: cuts 6 remaining launches down to 2 launches (-322 launches/tok!)
+    if (B == 1 &&
+        hc->down.kind == (uint8_t)qwen4::WeightKind::NVFP4 &&
+        hc->up.kind == (uint8_t)qwen4::WeightKind::NVFP4) {
+        const bool has_inj = (hc->inject != nullptr && inj_out_f32 != nullptr);
+        const int g_down = (qwen4::HC_LOWRANK / 4) + (has_inj ? 1 : 0);
+        qwen4::hc_down_and_inject_nvfp4_b1_k<<<g_down, 128, 0, s>>>(
+            reinterpret_cast<const uint8_t*>(hc->down.data), hc->down.scales, hc->down.global_scale,
+            has_inj ? reinterpret_cast<const __nv_bfloat16*>(hc->inject) : nullptr,
+            reinterpret_cast<const __half*>(h_norm_f16),
+            reinterpret_cast<__half*>(mid_f16),
+            has_inj ? inj_out_f32 : nullptr);
+        qwen4::hc_up_stream_mix_nvfp4_b1_k<<<qwen4::HIDDEN / 8, 128, 0, s>>>(
+            reinterpret_cast<const uint8_t*>(hc->up.data), hc->up.scales, hc->up.global_scale,
+            reinterpret_cast<const __half*>(mid_f16),
+            reinterpret_cast<const __half*>(h_norm_f16),
+            reinterpret_cast<__half*>(x_out_f16));
+        return;
+    }
 
     // 2. down [256, 8192] @ h_norm -> mid_f32 [B, 256]
     q4_linear_forward(&hc->down, h_norm_f16, mid_f32, gemm_scratch, B, 0, stream);
