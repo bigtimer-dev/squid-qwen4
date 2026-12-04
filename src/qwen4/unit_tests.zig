@@ -2,7 +2,10 @@
 // VRAM byte sizing, and Qwen4 chat encoder anti-injection).
 const std = @import("std");
 const constants = @import("constants.zig");
+const server_mod = @import("server.zig");
+const tiger = @import("../tiger.zig");
 const tokenizer_mod = @import("tokenizer.zig");
+const vision_mod = @import("vision.zig");
 
 const Qwen4PleConfig = extern struct {
     layer_multipliers: [3]i64,
@@ -205,4 +208,313 @@ test "qwen4 BPE tokenizer matches README-tokenizer.md golden 36 token IDs (inclu
         13, 361, 26003, 29, 248046, 198, 248045, 74455, 198, 248068,
     };
     try std.testing.expectEqualSlices(i32, &expected, out[0..n]);
+}
+
+test "server extracts multipart content arrays, assistant tool_calls, and tool results" {
+    const messages_json =
+        \\[{"role":"system","content":"You are pi."},
+        \\{"role":"user","content":[{"type":"text","text":"\u201cBuild a pagoda\u201d"},{"type":"text","text":" in index.html"}]},
+        \\{"role":"assistant","content":null,"reasoning_content":"Check cwd first","tool_calls":[{"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls -la\"}"}}]},
+        \\{"role":"tool","tool_call_id":"call_1","content":[{"type":"text","text":"index.html\n"}]}]
+    ;
+
+    var msgs: [16]tokenizer_mod.Tokenizer.ChatMessage = undefined;
+    var tc_pool: [16]tokenizer_mod.Tokenizer.ToolCall = undefined;
+    var tc_off: usize = 0;
+    var store: [4096]u8 = undefined;
+    var store_off: usize = 0;
+
+    const n = server_mod.extract_messages(messages_json, &msgs, &tc_pool, &tc_off, &store, &store_off);
+    try std.testing.expectEqual(@as(usize, 4), n);
+    try std.testing.expectEqualStrings("system", msgs[0].role);
+    try std.testing.expectEqualStrings("You are pi.", msgs[0].content);
+    try std.testing.expectEqualStrings("user", msgs[1].role);
+    try std.testing.expectEqualStrings("“Build a pagoda” in index.html", msgs[1].content);
+    try std.testing.expectEqualStrings("assistant", msgs[2].role);
+    try std.testing.expectEqualStrings("", msgs[2].content);
+    try std.testing.expectEqualStrings("Check cwd first", msgs[2].reasoning);
+    try std.testing.expectEqual(@as(usize, 1), msgs[2].tool_calls.len);
+    try std.testing.expectEqualStrings("call_1", msgs[2].tool_calls[0].id);
+    try std.testing.expectEqualStrings("bash", msgs[2].tool_calls[0].name);
+    try std.testing.expectEqualStrings("{\"command\":\"ls -la\"}", msgs[2].tool_calls[0].arguments_json);
+    try std.testing.expectEqualStrings("tool", msgs[3].role);
+    try std.testing.expectEqualStrings("call_1", msgs[3].tool_call_id);
+    try std.testing.expectEqualStrings("index.html\n", msgs[3].content);
+}
+
+test "server parses Qwen4 XML tool calls with schema-aware JSON typing" {
+    const tools_json =
+        \\[{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}}},
+        \\{"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array"}}}}},
+        \\{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"number"},"limit":{"type":"integer"}}}}},
+        \\{"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}}]
+    ;
+
+    var items: [16][]const u8 = undefined;
+    var schema_store: [4096]u8 = undefined;
+    var schema_off: usize = 0;
+    var param_entries: [64]server_mod.ToolParamEntry = undefined;
+    var table: server_mod.ToolSchemaTable = .{ .entries = &param_entries };
+
+    const n_tools = server_mod.extract_tools(tools_json, &items, &schema_store, &schema_off, &table);
+    try std.testing.expectEqual(@as(usize, 4), n_tools);
+    try std.testing.expectEqual(server_mod.ParamKind.string, table.lookup("write", "content"));
+    try std.testing.expectEqual(server_mod.ParamKind.array, table.lookup("edit", "edits"));
+    try std.testing.expectEqual(server_mod.ParamKind.number, table.lookup("read", "offset"));
+    try std.testing.expectEqual(server_mod.ParamKind.integer, table.lookup("read", "limit"));
+
+    var out_buf: [8192]u8 = undefined;
+    var out_bw = tiger.ByteWriter.init(&out_buf);
+
+    // 1. write(content) with JSON payload must STAY a JSON string!
+    const write_xml = "\n<function=write>\n<parameter=path>\npkg.json\n</parameter>\n<parameter=content>\n{\"a\": 1}\n</parameter>\n</function>\n";
+    const write_tc = server_mod.parse_qwen4_tool_call(write_xml, &table, &out_bw) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("write", write_tc.name);
+    try std.testing.expectEqualStrings("{\"path\":\"pkg.json\",\"content\":\"{\\\"a\\\": 1}\"}", write_tc.arguments_json);
+
+    // 2. edit(edits) array + read(offset, limit) numbers must be emitted as JSON array/numbers!
+    const edit_xml = "\n<function=edit>\n<parameter=path>\nindex.html\n</parameter>\n<parameter=edits>\n[{\"oldText\":\"a\",\"newText\":\"b\"}]\n</parameter>\n</function>\n";
+    const edit_tc = server_mod.parse_qwen4_tool_call(edit_xml, &table, &out_bw) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("edit", edit_tc.name);
+    try std.testing.expectEqualStrings("{\"path\":\"index.html\",\"edits\":[{\"oldText\":\"a\",\"newText\":\"b\"}]}", edit_tc.arguments_json);
+
+    const read_xml = "\n<function=read>\n<parameter=path>\nmain.zig\n</parameter>\n<parameter=offset>\n10\n</parameter>\n<parameter=limit>\n50\n</parameter>\n</function>\n";
+    const read_tc = server_mod.parse_qwen4_tool_call(read_xml, &table, &out_bw) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("read", read_tc.name);
+    try std.testing.expectEqualStrings("{\"path\":\"main.zig\",\"offset\":10,\"limit\":50}", read_tc.arguments_json);
+
+    // 3. Literal </parameter> inside a bash command does not truncate prematurely
+    const bash_xml = "\n<function=bash>\n<parameter=command>\necho '</parameter>' && ls\n</parameter>\n</function>\n";
+    const bash_tc = server_mod.parse_qwen4_tool_call(bash_xml, &table, &out_bw) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("bash", bash_tc.name);
+    try std.testing.expectEqualStrings("{\"command\":\"echo '</parameter>' && ls\"}", bash_tc.arguments_json);
+}
+
+test "qwen4 stream parser and chat renderer round-trip tool calls and reorder tool results" {
+    var tok: tokenizer_mod.Tokenizer = .{};
+    if (!tok.load("/home/bigtimer-dev/Work/models/qwen4-35b-a3b-squid")) {
+        return;
+    }
+    defer tok.deinit();
+
+    var scratch = tokenizer_mod.TokenizerScratch.init();
+    defer scratch.deinit();
+
+    // Render with tools + multi-turn assistant tool_calls + out-of-order tool results
+    const tools = [_][]const u8{
+        "{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}}}",
+    };
+    const tcs = [_]tokenizer_mod.Tokenizer.ToolCall{
+        .{ .id = "c1", .name = "bash", .arguments_json = "{\"command\":\"echo first\"}" },
+        .{ .id = "c2", .name = "bash", .arguments_json = "{\"command\":\"echo second\"}" },
+    };
+    const msgs = [_]tokenizer_mod.Tokenizer.ChatMessage{
+        .{ .role = "user", .content = "Run both." },
+        .{ .role = "assistant", .content = "", .reasoning = "Running two commands.", .tool_calls = &tcs },
+        .{ .role = "tool", .tool_call_id = "c2", .content = "SECOND_OUT" },
+        .{ .role = "tool", .tool_call_id = "c1", .content = "FIRST_OUT" },
+    };
+
+    var out: [2048]i32 = undefined;
+    const n = tok.render_chat_tokens_with_tools(&msgs, &tools, "high", true, &scratch, &out);
+    try std.testing.expect(n > 50);
+
+    // Decode rendered tokens to verify <tools>, <tool_call>, and reordered FIRST_OUT before SECOND_OUT
+    var dec_buf: [16384]u8 = undefined;
+    var dec_bw = tiger.ByteWriter.init(&dec_buf);
+    for (out[0..n]) |tid| {
+        _ = dec_bw.try_append_slice(tok.token_bytes(tid));
+    }
+    const rendered = dec_bw.slice();
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "<tools>\n{\"type\":\"function\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "<tool_call>\n<function=bash>\n<parameter=command>\necho first\n</parameter>\n</function>\n</tool_call>") != null);
+    const first_pos = std.mem.indexOf(u8, rendered, "FIRST_OUT") orelse return error.TestUnexpectedResult;
+    const second_pos = std.mem.indexOf(u8, rendered, "SECOND_OUT") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(first_pos < second_pos);
+
+    // Stream-parse a generated assistant response containing <think>, content, and <tool_call>
+    var gen_ids: [256]i32 = undefined;
+    var gen_len: usize = 0;
+    tok.encode_segment("Checking files.</think>Sure!<tool_call>\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</function>\n</tool_call><|im_end|>", true, &scratch, &gen_ids, &gen_len);
+
+    var param_entries: [8]server_mod.ToolParamEntry = undefined;
+    var table: server_mod.ToolSchemaTable = .{ .entries = &param_entries };
+    table.add("bash", "command", .string);
+
+    var content_buf: [1024]u8 = undefined;
+    var reason_buf: [1024]u8 = undefined;
+    var tool_raw_buf: [1024]u8 = undefined;
+    var tool_store_buf: [1024]u8 = undefined;
+    var prng: u64 = 12345;
+    var parser = server_mod.Qwen4StreamParser.init(&tok, true, &table, &content_buf, &reason_buf, &tool_raw_buf, &tool_store_buf, &prng);
+
+    var stopped = false;
+    var completed_calls: usize = 0;
+    for (gen_ids[0..gen_len]) |tid| {
+        const ev = parser.feed(tid);
+        if (ev.completed_tool_idx != null) completed_calls += 1;
+        if (ev.stop) {
+            stopped = true;
+            break;
+        }
+    }
+    try std.testing.expect(stopped);
+    try std.testing.expectEqual(@as(usize, 1), completed_calls);
+    try std.testing.expectEqual(@as(usize, 1), parser.tool_call_count);
+    try std.testing.expectEqualStrings("Checking files.", parser.reasoning_writer.slice());
+    try std.testing.expectEqualStrings("Sure!", parser.content_writer.slice());
+    try std.testing.expectEqualStrings("bash", parser.tool_calls[0].name);
+    try std.testing.expectEqualStrings("{\"command\":\"ls -la\"}", parser.tool_calls[0].arguments_json);
+}
+
+fn expectPretokPieces(input: []const u8, expected: []const []const u8) !void {
+    var pos: usize = 0;
+    var idx: usize = 0;
+    while (pos < input.len) {
+        const end = tokenizer_mod.Tokenizer.next_pretok_piece(input, pos);
+        try std.testing.expect(end > pos);
+        try std.testing.expect(idx < expected.len);
+        try std.testing.expectEqualStrings(expected[idx], input[pos..end]);
+        pos = end;
+        idx += 1;
+    }
+    try std.testing.expectEqual(expected.len, idx);
+}
+
+test "qwen4 pre-tokenizer matches tokenization_qwen4.py pat_str" {
+    // Paths: leading '/', '-', '.' attach to the following word
+    try expectPretokPieces(
+        "/home/bigtimer-dev/Work/sakura-pagoda-garden/index.html",
+        &.{ "/home", "/bigtimer", "-dev", "/Work", "/sakura", "-pagoda", "-garden", "/index", ".html" },
+    );
+    // Code: '.', '(', '_' attach to following letters; punctuation + trailing newline stay grouped; digits split
+    try expectPretokPieces(
+        "pData.push(p); Math.min(x, 0.05);\n",
+        &.{ "pData", ".push", "(p", ");", " Math", ".min", "(x", ",", " ", "0", ".", "0", "5", ");\n" },
+    );
+    // Contractions (case-insensitive)
+    try expectPretokPieces(
+        "it's DON'T they'll",
+        &.{ "it", "'s", " DON", "'T", " they", "'ll" },
+    );
+    // Indentation: \s+(?!\S) leaves 1 space before word or punctuation
+    try expectPretokPieces(
+        "   foo   // bar\n  5",
+        &.{ "  ", " foo", "  ", " //", " bar", "\n", " ", " ", "5" },
+    );
+    // Non-ASCII letters (sōrin) and non-ASCII punctuation (—)
+    try expectPretokPieces(
+        "sōrin — hello",
+        &.{ "sōrin", " —", " hello" },
+    );
+
+    // If Qwen4 tokenizer.json is present locally, verify merged vocab IDs are actually emitted
+    var tok: tokenizer_mod.Tokenizer = .{};
+    if (!tok.load("/home/bigtimer-dev/Work/models/qwen4-35b-a3b-squid")) {
+        return;
+    }
+    defer tok.deinit();
+    var scratch = tokenizer_mod.TokenizerScratch.init();
+    defer scratch.deinit();
+
+    var ids: [64]i32 = undefined;
+    var n: usize = 0;
+    tok.encode_segment("/home/index.html", false, &scratch, &ids, &n);
+    try std.testing.expectEqual(@as(usize, 3), n);
+    try std.testing.expectEqual(@as(i32, 17674), ids[0]); // "/home"
+    try std.testing.expectEqual(@as(i32, 2480), ids[2]); // ".html"
+
+    n = 0;
+    tok.encode_segment("pData.push(p) Math.min", false, &scratch, &ids, &n);
+    var has_push = false;
+    var has_lp = false;
+    var has_min = false;
+    for (ids[0..n]) |id| {
+        if (id == 2470) has_push = true; // ".push"
+        if (id == 1250) has_lp = true; // "(p"
+        if (id == 4217) has_min = true; // ".min"
+    }
+    try std.testing.expect(has_push);
+    try std.testing.expect(has_lp);
+    try std.testing.expect(has_min);
+}
+
+test "qwen4 vision smart_resize plan, base64_decode, PNG probe, and multipart image parsing" {
+    // 1. smart_resize exact multiples of 32 and token cap
+    const p1 = vision_mod.plan(640, 480, 1600);
+    try std.testing.expectEqual(@as(u32, 640), p1.tw);
+    try std.testing.expectEqual(@as(u32, 480), p1.th);
+    try std.testing.expectEqual(@as(u32, 40), p1.gw);
+    try std.testing.expectEqual(@as(u32, 30), p1.gh);
+    try std.testing.expectEqual(@as(u32, 20), p1.mw);
+    try std.testing.expectEqual(@as(u32, 15), p1.mh);
+    try std.testing.expectEqual(@as(u32, 300), p1.tokens);
+
+    // Upscale tiny image to meet min_pixels=65536 (64 tokens)
+    const p_small = vision_mod.plan(32, 32, 1600);
+    try std.testing.expectEqual(@as(u32, 256), p_small.tw);
+    try std.testing.expectEqual(@as(u32, 256), p_small.th);
+    try std.testing.expectEqual(@as(u32, 64), p_small.tokens);
+
+    // Downscale huge 4K image to stay within max_tokens=1600
+    const p_4k = vision_mod.plan(3840, 2160, 1600);
+    try std.testing.expect(p_4k.tokens <= 1600 and p_4k.tokens > 1000);
+    try std.testing.expectEqual(@as(u32, 0), p_4k.tw % 32);
+    try std.testing.expectEqual(@as(u32, 0), p_4k.th % 32);
+
+    // 2. Base64 decode + probe a minimal valid 1x1 red PNG
+    const png_1x1_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    var raw_buf: [256]u8 = undefined;
+    const raw_n = vision_mod.base64_decode(png_1x1_b64, &raw_buf) orelse return error.TestUnexpectedResult;
+    switch (vision_mod.probe(raw_buf[0..raw_n])) {
+        .ok => |d| {
+            try std.testing.expectEqual(@as(u32, 1), d.w);
+            try std.testing.expectEqual(@as(u32, 1), d.h);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 3. OpenAI multipart image_url parsing + token rendering
+    const req_msgs =
+        "[{\"role\":\"user\",\"content\":[" ++
+        "{\"type\":\"text\",\"text\":\"Look at this:\"}," ++
+        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64," ++ png_1x1_b64 ++ "\"}}," ++
+        "{\"type\":\"text\",\"text\":\" What color is it?\"}" ++
+        "]}]";
+    var msgs: [4]tokenizer_mod.Tokenizer.ChatMessage = undefined;
+    var tcs: [4]tokenizer_mod.Tokenizer.ToolCall = undefined;
+    var tc_off: usize = 0;
+    var parts: [16]tokenizer_mod.Tokenizer.ContentPart = undefined;
+    var parts_off: usize = 0;
+    var store: [4096]u8 = undefined;
+    var store_off: usize = 0;
+    var img_bytes: [4096]u8 = undefined;
+    var img_refs: [4]vision_mod.ImageRef = undefined;
+    var ic: server_mod.ImageCollector = .{
+        .max_tokens = 1600,
+        .bytes_buf = &img_bytes,
+        .refs = &img_refs,
+    };
+    const nm = server_mod.extract_messages_with_images(req_msgs, &msgs, &tcs, &tc_off, &parts, &parts_off, &store, &store_off, &ic);
+    try std.testing.expect(ic.err == null);
+    try std.testing.expectEqual(@as(usize, 1), nm);
+    try std.testing.expectEqual(@as(usize, 1), ic.count);
+    try std.testing.expectEqual(@as(usize, 3), msgs[0].parts.len);
+    try std.testing.expect(!msgs[0].parts[0].is_image);
+    try std.testing.expect(msgs[0].parts[1].is_image);
+    try std.testing.expect(!msgs[0].parts[2].is_image);
+
+    var tok: tokenizer_mod.Tokenizer = .{};
+    if (!tok.load("/home/bigtimer-dev/Work/models/qwen4-35b-a3b-squid")) return;
+    defer tok.deinit();
+    var scratch = tokenizer_mod.TokenizerScratch.init();
+    defer scratch.deinit();
+    var ids: [512]i32 = undefined;
+    const n_tok = tok.render_chat_tokens_with_tools_and_images(msgs[0..nm], &.{}, ic.refs[0..ic.count], "off", true, &scratch, &ids);
+    try std.testing.expect(n_tok > ic.refs[0].tokens);
+    const s = ic.refs[0].start;
+    try std.testing.expectEqual(constants.vision_start_token_id, ids[s - 1]);
+    try std.testing.expectEqual(constants.image_token_id, ids[s]);
+    try std.testing.expectEqual(constants.image_token_id, ids[s + ic.refs[0].tokens - 1]);
+    try std.testing.expectEqual(constants.vision_end_token_id, ids[s + ic.refs[0].tokens]);
 }

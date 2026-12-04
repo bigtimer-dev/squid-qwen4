@@ -12,6 +12,8 @@ const weights_mod = @import("weights.zig");
 pub const moe_bank2_tag: i32 = 1 << 17;
 
 pub const SlotAssign = struct { layer: u8, expert: u8 };
+pub const PendingSwap = struct { slot: u32, layer: u8, expert: u8 };
+const max_async_swaps: usize = 24;
 
 pub const DecodeCache = struct {
     active: bool = false,
@@ -50,6 +52,12 @@ pub const DecodeCache = struct {
     assign_a: []SlotAssign = &.{},
     assign_b: []SlotAssign = &.{},
 
+    // Dynamic online Bank-A hot-expert adaptation (EWMA + zero-stall async copy_stream swap!)
+    ewma: [constants.layer_count][constants.expert_count]f32 = @splat(@splat(0.0)),
+    ev_fill_done: ?*anyopaque = null,
+    pending: [max_async_swaps]PendingSwap = undefined,
+    pending_n: u32 = 0,
+
     pub fn slot_bytes() u64 {
         // w13_c + w13_s + es13(8 B) + w2_c + w2_s + es2(4 B), rounded up
         return constants.expert_total_bytes + 256;
@@ -80,7 +88,8 @@ pub const DecodeCache = struct {
 
         // Partition Bank A inside prefill_buf
         if (prefill_buf != null and prefill_buf_bytes >= slot_bytes() * 8) {
-            const max_a: u32 = @intCast(@min(prefill_buf_bytes / slot_bytes(), @as(u64, n_host) * constants.expert_count));
+            var max_a: u32 = @intCast(@min(prefill_buf_bytes / slot_bytes(), @as(u64, n_host) * constants.expert_count));
+            while (max_a > 0 and bank_total_bytes(max_a) > prefill_buf_bytes) : (max_a -= 1) {}
             if (max_a > 0) {
                 self.na = max_a;
                 partition_bank(
@@ -120,6 +129,8 @@ pub const DecodeCache = struct {
         if (self.nb > 0) self.assign_b = tiger.alloc_host_zeroed(SlotAssign, self.nb);
 
         self.plan_assignments(w);
+        self.reset_dynamic();
+        tiger.assert_cuda(cuda.q4_cuda_event_create(&self.ev_fill_done));
         self.active = true;
 
         tiger.print_stdout(
@@ -129,6 +140,10 @@ pub const DecodeCache = struct {
     }
 
     pub fn deinit(self: *DecodeCache) void {
+        if (self.ev_fill_done) |ev| {
+            _ = cuda.q4_cuda_event_destroy(ev);
+            self.ev_fill_done = null;
+        }
         if (self.b_raw) |p| {
             _ = cuda.q4_cuda_free(p);
             self.b_raw = null;
@@ -142,31 +157,169 @@ pub const DecodeCache = struct {
         self.* = .{};
     }
 
-    pub fn invalidate_bank_a(self: *DecodeCache) void {
+    pub fn reset_dynamic(self: *DecodeCache) void {
+        var l: u32 = 0;
+        while (l < constants.layer_count) : (l += 1) {
+            var e: u32 = 0;
+            while (e < constants.expert_count) : (e += 1) {
+                self.ewma[l][e] = if (self.has_prior) (self.prior[l][e] * 4.0) else 0.01;
+            }
+        }
+    }
+
+    pub fn invalidate_bank_a(self: *DecodeCache, copy_stream: ?*anyopaque) void {
+        if (self.pending_n > 0) {
+            if (copy_stream) |cs| _ = cuda.q4_cuda_stream_sync(cs);
+            // Restore evicted slots in slot_map_host to match assign_a so next ensure_populated is consistent
+            var i: u32 = 0;
+            while (i < self.pending_n) : (i += 1) {
+                const slot = self.pending[i].slot;
+                const old = self.assign_a[slot];
+                self.slot_map_host[old.layer][old.expert] = @intCast(slot);
+            }
+            self.pending_n = 0;
+        }
         self.a_dirty = true;
+    }
+
+    pub fn poll_async_swaps(self: *DecodeCache, stream: ?*anyopaque) void {
+        if (!self.active or self.pending_n == 0) return;
+        if (cuda.q4_cuda_event_query(self.ev_fill_done.?) != 0) return;
+        var i: u32 = 0;
+        while (i < self.pending_n) : (i += 1) {
+            const p = self.pending[i];
+            self.assign_a[p.slot] = .{ .layer = p.layer, .expert = p.expert };
+            self.slot_map_host[p.layer][p.expert] = @intCast(p.slot);
+        }
+        self.pending_n = 0;
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(
+            @ptrCast(self.slot_map_dev.?),
+            @ptrCast(&self.slot_map_host),
+            @sizeOf(@TypeOf(self.slot_map_host)),
+            stream,
+        ));
+    }
+
+    pub fn adapt_from_counts(
+        self: *DecodeCache,
+        w: *const weights_mod.ModelWeights,
+        counts_dev: [*]u32,
+        stream: ?*anyopaque,
+        copy_stream: ?*anyopaque,
+    ) void {
+        if (!self.active or self.na == 0 or self.a_dirty or self.pending_n > 0) return;
+        var counts: [constants.layer_count][constants.expert_count]u32 = undefined;
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h(@ptrCast(&counts), @ptrCast(counts_dev), @sizeOf(@TypeOf(counts))));
+        tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(counts_dev), 0, @sizeOf(@TypeOf(counts)), stream));
+
+        // Update EWMA & collect top-24 hot uncached experts (hit at least once in this window)
+        const Hot = struct { score: f32, layer: u8, expert: u8 };
+        var top_hot: [max_async_swaps]Hot = undefined;
+        var n_hot: usize = 0;
+
+        var l: u32 = 0;
+        while (l < constants.layer_count) : (l += 1) {
+            if (w.layers[l].on_host == 0) continue;
+            var e: u32 = 0;
+            while (e < constants.expert_count) : (e += 1) {
+                const c = counts[l][e];
+                const sc = self.ewma[l][e] * 0.85 + @as(f32, @floatFromInt(c));
+                self.ewma[l][e] = sc;
+                if (c > 0 and sc >= 1.5 and self.slot_map_host[l][e] < 0) {
+                    if (n_hot < max_async_swaps) {
+                        top_hot[n_hot] = .{ .score = sc, .layer = @intCast(l), .expert = @intCast(e) };
+                        n_hot += 1;
+                    } else {
+                        // Replace smallest in top_hot
+                        var min_i: usize = 0;
+                        var k: usize = 1;
+                        while (k < max_async_swaps) : (k += 1) {
+                            if (top_hot[k].score < top_hot[min_i].score) min_i = k;
+                        }
+                        if (sc > top_hot[min_i].score) {
+                            top_hot[min_i] = .{ .score = sc, .layer = @intCast(l), .expert = @intCast(e) };
+                        }
+                    }
+                }
+            }
+        }
+        if (n_hot == 0) return;
+
+        std.sort.pdq(Hot, top_hot[0..n_hot], {}, struct {
+            fn gt(_: void, a: Hot, b: Hot) bool { return a.score > b.score; }
+        }.gt);
+
+        // Find coldest Bank-A slots (up to n_hot)
+        const Cold = struct { score: f32, slot: u32 };
+        var cold_buf: [1024]Cold = undefined;
+        const na_use: usize = @min(@as(usize, self.na), cold_buf.len);
+        var s: usize = 0;
+        while (s < na_use) : (s += 1) {
+            const as = self.assign_a[s];
+            cold_buf[s] = .{ .score = self.ewma[as.layer][as.expert], .slot = @intCast(s) };
+        }
+        std.sort.pdq(Cold, cold_buf[0..na_use], {}, struct {
+            fn lt(_: void, a: Cold, b: Cold) bool { return a.score < b.score; }
+        }.lt);
+
+        const max_k = @min(n_hot, na_use);
+        var k: usize = 0;
+        while (k < max_k) : (k += 1) {
+            const h = top_hot[k];
+            const c = cold_buf[k];
+            if (h.score <= c.score * 1.25 + 0.5) break;
+            const old = self.assign_a[c.slot];
+            self.slot_map_host[old.layer][old.expert] = -1;
+            self.pending[self.pending_n] = .{ .slot = c.slot, .layer = h.layer, .expert = h.expert };
+            self.pending_n += 1;
+        }
+        if (self.pending_n == 0) return;
+
+        // Phase 1: push evicted slot_map_dev on main stream BEFORE next decode graph runs!
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(
+            @ptrCast(self.slot_map_dev.?),
+            @ptrCast(&self.slot_map_host),
+            @sizeOf(@TypeOf(self.slot_map_host)),
+            stream,
+        ));
+        // Phase 2: stream new experts into now-unmapped Bank-A slots on copy_stream in parallel with decode!
+        var i: u32 = 0;
+        while (i < self.pending_n) : (i += 1) {
+            const p = self.pending[i];
+            copy_expert_to_slot(
+                w, p.layer, p.expert, p.slot,
+                self.a_w13_c.?, self.a_w13_s.?, self.a_es13.?,
+                self.a_w2_c.?, self.a_w2_s.?, self.a_es2.?,
+                copy_stream,
+            );
+        }
+        tiger.assert_cuda(cuda.q4_cuda_event_record(self.ev_fill_done.?, copy_stream));
+    }
+
+    pub fn ensure_bank_b(self: *DecodeCache, w: *const weights_mod.ModelWeights, stream: ?*anyopaque) void {
+        if (!self.active or self.nb == 0 or self.b_loaded) return;
+        for (self.assign_b, 0..) |as, idx| {
+            copy_expert_to_slot(
+                w, as.layer, as.expert, @intCast(idx),
+                self.b_w13_c.?, self.b_w13_s.?, self.b_es13.?,
+                self.b_w2_c.?, self.b_w2_s.?, self.b_es2.?,
+                stream,
+            );
+        }
+        self.b_loaded = true;
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(
+            @ptrCast(self.slot_map_dev.?),
+            @ptrCast(&self.slot_map_host),
+            @sizeOf(@TypeOf(self.slot_map_host)),
+            stream,
+        ));
     }
 
     pub fn ensure_populated(self: *DecodeCache, w: *const weights_mod.ModelWeights, stream: ?*anyopaque) void {
         if (!self.active) return;
 
         // Upload persistent Bank B once
-        if (self.nb > 0 and !self.b_loaded) {
-            for (self.assign_b, 0..) |as, idx| {
-                copy_expert_to_slot(
-                    w, as.layer, as.expert, @intCast(idx),
-                    self.b_w13_c.?, self.b_w13_s.?, self.b_es13.?,
-                    self.b_w2_c.?, self.b_w2_s.?, self.b_es2.?,
-                    stream,
-                );
-            }
-            self.b_loaded = true;
-            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(
-                @ptrCast(self.slot_map_dev.?),
-                @ptrCast(&self.slot_map_host),
-                @sizeOf(@TypeOf(self.slot_map_host)),
-                stream,
-            ));
-        }
+        self.ensure_bank_b(w, stream);
 
         // Upload Bank A whenever prefill has overwritten the shared prefill buffer
         if (self.na > 0 and self.a_dirty) {

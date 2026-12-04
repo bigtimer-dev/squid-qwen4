@@ -141,6 +141,7 @@ pub extern "c" fn q4_convert_bf16_to_f32(src_bf16: *const anyopaque, dst_f32: [*
 
 // ---- Forward Kernels ----
 pub extern "c" fn q4_embed_init_hc(embed_bf16: *const anyopaque, token_ids: [*]const i32, hc_state: [*]f32, B: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_hc_set_from_f32(hc_state: [*]f32, emb_f32: [*]const f32, n_tokens: i32, stream: ?*anyopaque) void;
 pub extern "c" fn q4_f32_to_f16(src: [*]const f32, dst_f16: *anyopaque, n: i32, stream: ?*anyopaque) void;
 pub extern "c" fn q4_linear_forward(w: *const CLinearWeight, x_f16: *const anyopaque, y_f32: [*]f32, scratch_f16: ?*anyopaque, B: i32, add_residual: i32, stream: ?*anyopaque) void;
 pub extern "c" fn q4_linear_bf16_raw(w_bf16: *const anyopaque, x_f16: *const anyopaque, y_f32: [*]f32, N: i32, K: i32, B: i32, add_residual: i32, stream: ?*anyopaque) void;
@@ -170,20 +171,22 @@ pub extern "c" fn q4_qsa_prep_store_kv(
     q_norm_bf16: *const anyopaque, k_norm_bf16: *const anyopaque,
     q_out: [*]f32, gate_out: [*]f32,
     k_cache: *anyopaque, v_cache: *anyopaque, k_scales: ?*anyopaque, v_scales: ?*anyopaque,
-    pos_dev: ?*const i32, pos_host: i32, B: i32, kv_format: i32, stream: ?*anyopaque,
+    pos_dev: ?[*]const i32, pos_host: i32, rope_pos_host: i32, mrope_pos_dev: ?[*]const i32,
+    B: i32, kv_format: i32, stream: ?*anyopaque,
 ) void;
 pub extern "c" fn q4_qsa_indexer_and_select(
     idx_qk_in: [*]const f32, q_norm_bf16: *const anyopaque, k_norm_bf16: *const anyopaque,
     idx_tail_k: [*]f32, idx_tail_pos: [*]i32,
     idx_k_pool_fp8: *anyopaque, idx_k_pool_scales: [*]f32,
     scores_scratch: [*]f32, topk_blocks_out: [*]i32,
-    pos_dev: ?*const i32, pos_host: i32, B: i32, max_blocks: i32, stream: ?*anyopaque,
+    pos_dev: ?[*]const i32, pos_host: i32, rope_pos_host: i32, mrope_pos_dev: ?[*]const i32,
+    B: i32, max_blocks: i32, stream: ?*anyopaque,
 ) void;
 pub extern "c" fn q4_qsa_attention(
     q_in: [*]const f32, gate_in: [*]const f32,
     k_cache: *const anyopaque, v_cache: *const anyopaque,
     k_scales: ?*const anyopaque, v_scales: ?*const anyopaque,
-    topk_blocks: [*]const i32, pos_dev: ?*const i32, pos_host: i32, B: i32, kv_format: i32,
+    topk_blocks: [*]const i32, pos_dev: ?[*]const i32, pos_host: i32, B: i32, kv_format: i32,
     o_gated_f16: *anyopaque, split_scratch: ?[*]f32, stream: ?*anyopaque,
 ) void;
 
@@ -207,21 +210,25 @@ pub extern "c" fn q4_moe_gpu_experts(
 ) void;
 pub extern "c" fn q4_moe_cpu_post(
     x_f16: *const anyopaque, topk_ids: [*]const i32, topk_wts: [*]const f32,
-    slot_map: ?[*]const i32, sh_dev: *anyopaque, seq_ctr_dev: *u32,
-    layer: i32, B: i32, stream: ?*anyopaque,
+    slot_map: ?[*]const i32, sh_dev: *anyopaque, seq_ctr_dev: [*]u32,
+    live_counts_layer: ?[*]u32, layer: i32, B: i32, stream: ?*anyopaque,
 ) void;
 pub extern "c" fn q4_moe_cpu_wait_add(
-    sh_dev: *anyopaque, seq_ctr_dev: *const u32, y_inout_f32: [*]f32,
+    sh_dev: *anyopaque, seq_ctr_dev: [*]const u32, y_inout_f32: [*]f32,
     err_dev: *i32, B: i32, stream: ?*anyopaque,
 ) void;
 pub extern "c" fn q4_moe_prefill_staged(
     w13_bank: *const CExpertBank, w2_bank: *const CExpertBank,
     x_f16: *const anyopaque, topk_ids: [*]const i32, topk_wts: [*]const f32,
+    slot_map_host: ?[*]const i32,
+    cache_w13_b: ?[*]const u8, cache_s13_b: ?[*]const u8,
+    cache_w2_b: ?[*]const u8, cache_s2_b: ?[*]const u8,
+    host_es13: ?[*]const f32, host_es2: ?[*]const f32,
     stage_vram: *anyopaque, stage_bytes: usize, y_out_f32: [*]f32,
     B: i32, is_on_host: i32, compute_stream: ?*anyopaque, copy_stream: ?*anyopaque,
 ) void;
 pub extern "c" fn q4_route_trace_accum(topk_ids: [*]const i32, counts_dev: [*]u32, B: i32, stream: ?*anyopaque) void;
-pub extern "c" fn q4_advance_pos(pos_dev: *i32, delta: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_advance_pos(pos_dev: [*]i32, delta: i32, stream: ?*anyopaque) void;
 pub extern "c" fn q4_mtp_fuse_inputs(
     embed_bf16: *const anyopaque, next_tok_dev: [*]const i32, last_hidden: [*]const f32,
     norm_e_bf16: *const anyopaque, norm_h_bf16: *const anyopaque,
@@ -256,3 +263,28 @@ pub extern "c" fn qwen4_ple_gather_f16(tokens: [*]const i32, n_tokens: i32, prev
 pub extern "c" fn qwen4_ple_prefetch_start(tokens: [*]const i32, n_tokens: i32, prev_ctx: *[2]i32, update_ctx: i32, out_f16: [*]u16) void;
 pub extern "c" fn qwen4_ple_prefetch_wait() void;
 pub extern "c" fn qwen4_ple_stats(tokens_out: *u64, wait_ns_out: *u64) void;
+
+// ---- Vision Encoder & Image Decoding ----
+pub const Q4VisionArgs = extern struct {
+    glob: *const anyopaque,
+    layers: *const anyopaque,
+    proj: *const anyopaque,
+    patches: *const anyopaque,
+    rope: [*]const f32,
+    out: [*]f32,
+    dbg: ?[*]f32,
+    scratch: *anyopaque,
+    scratch_bytes: u64,
+    gw: i32,
+    gh: i32,
+};
+
+pub extern "c" fn q4_vision_layer_bytes() u64;
+pub extern "c" fn q4_vision_glob_bytes() u64;
+pub extern "c" fn q4_vision_proj_bytes() u64;
+pub extern "c" fn q4_vision_scratch_bytes(n_patches: i32) u64;
+pub extern "c" fn q4_vision_forward(args: *const Q4VisionArgs, stream: ?*anyopaque) i32;
+
+pub extern "c" fn squid_image_probe(buf: [*]const u8, len: usize, w: *c_int, h: *c_int) c_int;
+pub extern "c" fn squid_image_decode_rgb(buf: [*]const u8, len: usize, w: *c_int, h: *c_int) ?[*]u8;
+pub extern "c" fn squid_image_free(p: ?[*]u8) void;

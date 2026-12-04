@@ -8,9 +8,16 @@
 #include <cstring>
 
 namespace qwen4 {
+
+// Defined in kernels_linear.cu
+void cublas_gemm_f16_f32(
+    const __half* w_f16, const __half* x_f16, float* y_f32,
+    int M_rows, int N_batch, int K_cols, int ld_y, bool add_res, cudaStream_t s
+);
+
 namespace {
 
-// Fast softmax + top-8 selection over pre-computed router logits [B, 256] (runs in ~2 us!)
+// Fast warp-parallel softmax + top-8 selection over pre-computed router logits [B, 256] (~1.5 us!)
 __global__ void __launch_bounds__(256)
 moe_softmax_topk8_k(
     const float* __restrict__ logits_in, // [B, 256]
@@ -23,18 +30,19 @@ moe_softmax_topk8_k(
     if (b >= B) return;
 
     float acc = logits_in[(size_t)b * NUM_EXPERTS + e];
-    __shared__ float probs[NUM_EXPERTS];
 
     float lm = warp_max(acc);
     __shared__ float sm[8];
+    __shared__ int si[8];
     int lane = e & 31, warp = e >> 5;
     if (lane == 0) sm[warp] = lm;
     __syncthreads();
     __shared__ float gmax, gsum;
-    if (e == 0) {
-        float m = -1e30f;
-        for (int w = 0; w < 8; ++w) m = fmaxf(m, sm[w]);
-        gmax = m;
+    if (warp == 0) {
+        float v = (lane < 8) ? sm[lane] : -1e30f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+        if (lane == 0) gmax = v;
     }
     __syncthreads();
 
@@ -42,35 +50,58 @@ moe_softmax_topk8_k(
     float ls = warp_sum(p);
     if (lane == 0) sm[warp] = ls;
     __syncthreads();
-    if (e == 0) {
-        float s = 0.0f;
-        for (int w = 0; w < 8; ++w) s += sm[w];
-        gsum = 1.0f / s;
+    if (warp == 0) {
+        float s = (lane < 8) ? sm[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+        if (lane == 0) gsum = 1.0f / s;
     }
     __syncthreads();
-    probs[e] = p * gsum;
-    __syncthreads();
 
-    if (e == 0) {
-        int ids[TOP_K];
-        float wts[TOP_K];
-        float wsum = 0.0f;
-        for (int k = 0; k < TOP_K; ++k) {
-            float bv = -1.0f;
-            int bi = 0;
-            for (int j = 0; j < NUM_EXPERTS; ++j) {
-                if (probs[j] > bv) { bv = probs[j]; bi = j; }
+    float my_v = p * gsum;
+    int my_i = e;
+    __shared__ int s_ids[TOP_K];
+    __shared__ float s_wts[TOP_K];
+    __shared__ int s_picked;
+
+    #pragma unroll
+    for (int k = 0; k < TOP_K; ++k) {
+        float bv = my_v;
+        int bi = my_i;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { sm[warp] = bv; si[warp] = bi; }
+        __syncthreads();
+        if (warp == 0) {
+            float wv = (lane < 8) ? sm[lane] : -2.0f;
+            int wi = (lane < 8) ? si[lane] : NUM_EXPERTS;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, wv, off);
+                int oi = __shfl_xor_sync(0xffffffffu, wi, off);
+                if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
             }
-            ids[k] = bi;
-            wts[k] = bv;
-            wsum += bv;
-            probs[bi] = -2.0f;
+            if (lane == 0) {
+                s_ids[k] = wi;
+                s_wts[k] = wv;
+                s_picked = wi;
+            }
         }
+        __syncthreads();
+        if (e == s_picked) my_v = -2.0f;
+    }
+
+    if (e < TOP_K) {
+        float wsum = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < TOP_K; ++k) wsum += s_wts[k];
         float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
-        for (int k = 0; k < TOP_K; ++k) {
-            topk_ids[(size_t)b * TOP_K + k] = ids[k];
-            topk_wts[(size_t)b * TOP_K + k] = wts[k] * inv_w;
-        }
+        topk_ids[(size_t)b * TOP_K + e] = s_ids[e];
+        topk_wts[(size_t)b * TOP_K + e] = s_wts[e] * inv_w;
     }
 }
 
@@ -233,7 +264,7 @@ moe_nvfp4_up_swiglu_k(
             __half2 wh[8];
             cvt_e2m1x8_to_half2x4(w8.x, wh[0], wh[1], wh[2], wh[3]);
             cvt_e2m1x8_to_half2x4(w8.y, wh[4], wh[5], wh[6], wh[7]);
-            acc_g = fmaf(dot_half2x8_f32(wh, xb0, xb1), sc, acc_g);
+            acc_g = fmaf(dot_half2x8_hfma2(wh, xb0, xb1), sc, acc_g);
         }
         // Up
         {
@@ -242,7 +273,7 @@ moe_nvfp4_up_swiglu_k(
             __half2 wh[8];
             cvt_e2m1x8_to_half2x4(w8.x, wh[0], wh[1], wh[2], wh[3]);
             cvt_e2m1x8_to_half2x4(w8.y, wh[4], wh[5], wh[6], wh[7]);
-            acc_u = fmaf(dot_half2x8_f32(wh, xb0, xb1), sc, acc_u);
+            acc_u = fmaf(dot_half2x8_hfma2(wh, xb0, xb1), sc, acc_u);
         }
     }
 
@@ -329,12 +360,42 @@ moe_cpu_post_k(
     const float* __restrict__ topk_wts,
     const int32_t* __restrict__ slot_map, // nullable
     Q4CpuMoeShared* sh,
-    uint32_t* seq_ctr,
+    uint32_t* seq_ctr, // [2]: seq_ctr[0] = monotonic seq, seq_ctr[1] = active flag (0 => skip wait!)
+    uint32_t* live_counts, // nullable [256] per-layer routing counter for dynamic Bank-A
     int layer,
     int B
 ) {
     const int tid = threadIdx.x;
     if (B == 1) {
+        __shared__ uint32_t s_mask;
+        if (tid == 0) {
+            uint32_t mask = 0;
+            if (!slot_map) {
+                mask = (1u << TOP_K) - 1u;
+                if (live_counts) {
+                    for (int s = 0; s < TOP_K; ++s) {
+                        int e = topk_ids[s];
+                        if (e >= 0 && e < NUM_EXPERTS) live_counts[e] += 1u;
+                    }
+                }
+            } else {
+                for (int s = 0; s < TOP_K; ++s) {
+                    int e = topk_ids[s];
+                    if (e >= 0 && e < NUM_EXPERTS) {
+                        if (live_counts) live_counts[e] += 1u;
+                        if (slot_map[e] < 0) mask |= (1u << s);
+                    }
+                }
+            }
+            s_mask = mask;
+            if (mask == 0) {
+                seq_ctr[1] = 0;
+            }
+        }
+        __syncthreads();
+        const uint32_t mask = s_mask;
+        if (mask == 0) return;
+
         const uint4* xs = reinterpret_cast<const uint4*>(x_f16);
         uint4* xd = reinterpret_cast<uint4*>(sh->x);
         for (int i = tid; i < HIDDEN / 8; i += 256) xd[i] = xs[i];
@@ -342,25 +403,49 @@ moe_cpu_post_k(
             sh->ids[tid] = topk_ids[tid];
             sh->wts[tid] = topk_wts[tid];
         }
+        __syncthreads();
         if (tid == 0) {
-            uint32_t mask = 0;
-            if (!slot_map) {
-                mask = (1u << TOP_K) - 1u;
-            } else {
-                for (int s = 0; s < TOP_K; ++s) {
-                    int e = topk_ids[s];
-                    if (e >= 0 && e < NUM_EXPERTS && slot_map[e] < 0) mask |= (1u << s);
-                }
-            }
             sh->layer = (uint32_t)layer;
             sh->mode = Q4_CPU_MOE_MODE_FULL;
             sh->slot_mask = mask;
-            const uint32_t next_s = *seq_ctr + 1;
-            *seq_ctr = next_s;
+            const uint32_t next_s = seq_ctr[0] + 1;
+            seq_ctr[0] = next_s;
+            seq_ctr[1] = 1;
             __threadfence_system();
             st_release_sys_u32(&sh->req_seq, next_s);
         }
     } else {
+        __shared__ uint32_t s_any;
+        if (tid == 0) {
+            uint32_t any = 0;
+            for (int t = 0; t < B; ++t) {
+                uint32_t mask = 0;
+                if (!slot_map) {
+                    mask = (1u << TOP_K) - 1u;
+                    if (live_counts) {
+                        for (int s = 0; s < TOP_K; ++s) {
+                            int e = topk_ids[t * TOP_K + s];
+                            if (e >= 0 && e < NUM_EXPERTS) live_counts[e] += 1u;
+                        }
+                    }
+                } else {
+                    for (int s = 0; s < TOP_K; ++s) {
+                        int e = topk_ids[t * TOP_K + s];
+                        if (e >= 0 && e < NUM_EXPERTS) {
+                            if (live_counts) live_counts[e] += 1u;
+                            if (slot_map[e] < 0) mask |= (1u << s);
+                        }
+                    }
+                }
+                sh->mt_mask[t] = mask;
+                any |= mask;
+            }
+            s_any = any;
+            if (any == 0) seq_ctr[1] = 0;
+        }
+        __syncthreads();
+        if (s_any == 0) return;
+
         for (int t = 0; t < B; ++t) {
             const uint4* xs = reinterpret_cast<const uint4*>(x_f16 + (size_t)t * HIDDEN);
             uint4* xd = reinterpret_cast<uint4*>(sh->mt_x[t]);
@@ -375,20 +460,9 @@ moe_cpu_post_k(
             sh->layer = (uint32_t)layer;
             sh->mode = Q4_CPU_MOE_MODE_MULTI;
             sh->n_tok = (uint32_t)B;
-            for (int t = 0; t < B; ++t) {
-                uint32_t mask = 0;
-                if (!slot_map) {
-                    mask = (1u << TOP_K) - 1u;
-                } else {
-                    for (int s = 0; s < TOP_K; ++s) {
-                        int e = topk_ids[t * TOP_K + s];
-                        if (e >= 0 && e < NUM_EXPERTS && slot_map[e] < 0) mask |= (1u << s);
-                    }
-                }
-                sh->mt_mask[t] = mask;
-            }
-            const uint32_t next_s = *seq_ctr + 1;
-            *seq_ctr = next_s;
+            const uint32_t next_s = seq_ctr[0] + 1;
+            seq_ctr[0] = next_s;
+            seq_ctr[1] = 1;
             __threadfence_system();
             st_release_sys_u32(&sh->req_seq, next_s);
         }
@@ -403,11 +477,12 @@ moe_cpu_wait_add_k(
     int32_t* err,
     int B
 ) {
+    if (seq_ctr[1] == 0) return;
     const int tid = threadIdx.x;
     __shared__ int s_timed_out;
     if (tid == 0) {
         s_timed_out = 0;
-        const uint32_t want = *seq_ctr;
+        const uint32_t want = seq_ctr[0];
         const uint64_t t0 = global_timer_ns();
         while (ld_acquire_sys_u32(&sh->resp_seq) != want) {
             if (global_timer_ns() - t0 > 15ull * 1000000000ull) {
@@ -549,6 +624,109 @@ moe_single_expert_down_add_k(
     }
 }
 
+// ---- Tensor Core Prefill Helper Kernels for MoE experts with cnt >= 16 ----
+
+__global__ void moe_gather_x_f16_k(
+    const __half* __restrict__ x_in,
+    const int32_t* __restrict__ tok_list,
+    __half* __restrict__ x_out,
+    int cnt
+) {
+    int i = blockIdx.y;
+    int c = blockIdx.x * blockDim.x + threadIdx.x; // uint4 = 8 halfs -> 256 vecs for HIDDEN=2048
+    if (i >= cnt || c >= (HIDDEN >> 3)) return;
+    int t = tok_list[i];
+    reinterpret_cast<uint4*>(x_out + (size_t)i * HIDDEN)[c] =
+        reinterpret_cast<const uint4*>(x_in + (size_t)t * HIDDEN)[c];
+}
+
+// Dequantize expert NVFP4 [N_rows, K_cols] to FP16 with dual scale (rows < split_row use s0, else s1)
+__global__ void moe_dequant_nvfp4_f16_k(
+    const uint8_t* __restrict__ w_data,
+    const uint8_t* __restrict__ w_scales,
+    float s0, float s1, int split_row,
+    __half* __restrict__ out_f16,
+    int N_rows, int K_cols
+) {
+    const int blk_per_row = K_cols >> 4;
+    const size_t total_blocks = (size_t)N_rows * blk_per_row;
+    const size_t bidx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (bidx >= total_blocks) return;
+    const int r = (int)(bidx / blk_per_row);
+    const float gs = (r < split_row) ? s0 : s1;
+    uint2 w8 = __ldg(reinterpret_cast<const uint2*>(w_data) + bidx);
+    float sc = cvt_e4m3_to_float(__ldg(w_scales + bidx)) * gs;
+    __half2 wh[8];
+    cvt_e2m1x8_to_half2x4(w8.x, wh[0], wh[1], wh[2], wh[3]);
+    cvt_e2m1x8_to_half2x4(w8.y, wh[4], wh[5], wh[6], wh[7]);
+    __half2* dst = reinterpret_cast<__half2*>(out_f16 + bidx * 16);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float2 f = __half22float2(wh[i]);
+        dst[i] = __floats2half2_rn(f.x * sc, f.y * sc);
+    }
+}
+
+// Fused SwiGLU + per-token dynamic FP16 scaling (100% overflow-free at any context length!)
+// Grid: (cnt), Block: 256 threads (each handles 2 of INTERMEDIATE=512 dims)
+__global__ void __launch_bounds__(256)
+moe_swiglu_dynscale_k(
+    const float* __restrict__ gu_f32, // [cnt, 2*512]
+    __half* __restrict__ act_f16,     // [cnt, 512]
+    float* __restrict__ act_scale,    // [cnt]
+    int cnt
+) {
+    int i = blockIdx.x;
+    int tid = threadIdx.x;
+    if (i >= cnt) return;
+    const float* row = gu_f32 + (size_t)i * (2 * INTERMEDIATE);
+    int k0 = tid, k1 = tid + 256;
+    float a0 = silu_f32(row[k0]) * row[INTERMEDIATE + k0];
+    float a1 = silu_f32(row[k1]) * row[INTERMEDIATE + k1];
+    float lm = warp_max(fmaxf(fabsf(a0), fabsf(a1)));
+    __shared__ float sm[8];
+    int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) sm[warp] = lm;
+    __syncthreads();
+    __shared__ float s_inv;
+    if (warp == 0) {
+        float m = (lane < 8) ? sm[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+        if (lane == 0) {
+            float sc = fmaxf(m * (1.0f / 2048.0f), 1e-12f);
+            act_scale[i] = sc;
+            s_inv = 1.0f / sc;
+        }
+    }
+    __syncthreads();
+    const float inv = s_inv;
+    __half* dst = act_f16 + (size_t)i * INTERMEDIATE;
+    dst[k0] = __float2half(a0 * inv);
+    dst[k1] = __float2half(a1 * inv);
+}
+
+// Scatter-add scaled down-projection output into y_out[tok_list[i]] (tokens distinct per expert -> no atomics!)
+__global__ void moe_scatter_add_scaled_k(
+    const float* __restrict__ y_tmp,      // [cnt, 2048]
+    const int32_t* __restrict__ tok_list, // [cnt]
+    const float* __restrict__ wt_list,    // [cnt]
+    const float* __restrict__ act_scale,  // [cnt]
+    float* __restrict__ y_out,            // [B, 2048]
+    int cnt
+) {
+    int i = blockIdx.y;
+    int c = blockIdx.x * blockDim.x + threadIdx.x; // float4 = 4 floats -> 512 vecs for HIDDEN=2048
+    if (i >= cnt || c >= (HIDDEN >> 2)) return;
+    int t = tok_list[i];
+    float mult = wt_list[i] * act_scale[i];
+    float4 src = reinterpret_cast<const float4*>(y_tmp + (size_t)i * HIDDEN)[c];
+    float4* dstp = reinterpret_cast<float4*>(y_out + (size_t)t * HIDDEN) + c;
+    float4 cur = *dstp;
+    *dstp = make_float4(fmaf(src.x, mult, cur.x), fmaf(src.y, mult, cur.y),
+                        fmaf(src.z, mult, cur.z), fmaf(src.w, mult, cur.w));
+}
+
 __global__ void route_trace_accum_k(const int32_t* __restrict__ topk_ids, uint32_t* __restrict__ counts, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -567,7 +745,7 @@ void q4_moe_router_topk8(
     int B, void* stream
 ) {
     if (!qwen4::g_router_logits_dev) {
-        Q4_CUDA_CHECK(cudaMalloc(&qwen4::g_router_logits_dev, 512 * qwen4::NUM_EXPERTS * sizeof(float)));
+        Q4_CUDA_CHECK(cudaMalloc(&qwen4::g_router_logits_dev, 2048 * qwen4::NUM_EXPERTS * sizeof(float)));
     }
     // 64-CTA parallel GEMV across all 24 SMs (16x faster than 1-CTA router!)
     q4_linear_bf16_raw(router_w_bf16, x_f16, qwen4::g_router_logits_dev, qwen4::NUM_EXPERTS, qwen4::HIDDEN, B, 0, stream);
@@ -640,11 +818,11 @@ void q4_moe_gpu_experts(
 void q4_moe_cpu_post(
     const void* x_f16, const int32_t* topk_ids, const float* topk_wts,
     const int32_t* slot_map, Q4CpuMoeShared* sh_dev, uint32_t* seq_ctr_dev,
-    int layer, int B, void* stream
+    uint32_t* live_counts_layer, int layer, int B, void* stream
 ) {
     qwen4::moe_cpu_post_k<<<1, 256, 0, (cudaStream_t)stream>>>(
         reinterpret_cast<const __half*>(x_f16), topk_ids, topk_wts, slot_map,
-        sh_dev, seq_ctr_dev, layer, B);
+        sh_dev, seq_ctr_dev, live_counts_layer, layer, B);
 }
 
 void q4_moe_cpu_wait_add(
@@ -655,15 +833,28 @@ void q4_moe_cpu_wait_add(
         sh_dev, seq_ctr_dev, y_inout_f32, err_dev, B);
 }
 
-// Double-buffered PCIe expert staging for long-prompt prefill (B > 8)!
-// Groups all tokens by expert e in 0..255 on host (from topk_ids), stages each active host expert
-// into one of 2 VRAM slots on copy_stream while compute_stream multiplies the previous slot!
+// Persistent host buffers & CUDA events for zero-malloc prefill staging
+static int32_t g_pf_h_ids[2048 * qwen4::TOP_K];
+static float   g_pf_h_wts[2048 * qwen4::TOP_K];
+static int32_t g_pf_flat_tok[2048 * qwen4::TOP_K];
+static float   g_pf_flat_wt[2048 * qwen4::TOP_K];
+static cudaEvent_t g_pf_ev_copy[2] = {nullptr, nullptr};
+static cudaEvent_t g_pf_ev_comp[2] = {nullptr, nullptr};
+
+// Double-buffered PCIe expert staging for long-prompt prefill (B > 8):
+//   - Reuses persistent Bank-B VRAM experts DIRECTLY with ZERO PCIe traffic!
+//   - Overlaps Bank-B GPU compute with staging the first uncached host expert on copy_stream!
+//   - Zero malloc/free and zero cudaEventCreate/Destroy per layer!
 void q4_moe_prefill_staged(
     const qwen4::ExpertBank* w13_bank,
     const qwen4::ExpertBank* w2_bank,
     const void* x_f16,
     const int32_t* topk_ids,
     const float* topk_wts,
+    const int32_t* slot_map_host,
+    const uint8_t* cache_w13_b, const uint8_t* cache_s13_b,
+    const uint8_t* cache_w2_b,  const uint8_t* cache_s2_b,
+    const float* host_es13, const float* host_es2,
     void* stage_vram,
     size_t stage_bytes,
     float* y_out_f32,
@@ -675,40 +866,57 @@ void q4_moe_prefill_staged(
     cudaStream_t cs = (cudaStream_t)compute_stream;
     cudaStream_t ds = copy_stream ? (cudaStream_t)copy_stream : cs;
 
-    // Copy routing table [B, 8] to host (max 2048*8*4 = 64 KiB)
     const size_t total_pairs = (size_t)B * qwen4::TOP_K;
-    int32_t* h_ids = (int32_t*)std::malloc(total_pairs * sizeof(int32_t));
-    float* h_wts = (float*)std::malloc(total_pairs * sizeof(float));
-    int32_t* flat_tok = (int32_t*)std::malloc(total_pairs * sizeof(int32_t));
-    float* flat_wt = (float*)std::malloc(total_pairs * sizeof(float));
-    if (!h_ids || !h_wts || !flat_tok || !flat_wt) std::abort();
+    int32_t* h_ids = g_pf_h_ids;
+    float* h_wts = g_pf_h_wts;
+    int32_t* flat_tok = g_pf_flat_tok;
+    float* flat_wt = g_pf_flat_wt;
 
     Q4_CUDA_CHECK(cudaMemcpyAsync(h_ids, topk_ids, total_pairs * 4, cudaMemcpyDeviceToHost, cs));
     Q4_CUDA_CHECK(cudaMemcpyAsync(h_wts, topk_wts, total_pairs * 4, cudaMemcpyDeviceToHost, cs));
     Q4_CUDA_CHECK(cudaStreamSynchronize(cs));
 
-    // Counting-sort bucket (tok, wt) per expert in O(B * TOP_K) with zero STL!
+    // Counting-sort bucket (tok, wt) per expert in O(B * TOP_K)
     int counts[qwen4::NUM_EXPERTS] = {};
     for (size_t i = 0; i < total_pairs; ++i) {
         int e = h_ids[i];
         if (e >= 0 && e < qwen4::NUM_EXPERTS) counts[e]++;
     }
     int cursor[qwen4::NUM_EXPERTS];
-    int active_e[qwen4::NUM_EXPERTS];
-    int active_off[qwen4::NUM_EXPERTS];
-    int active_cnt[qwen4::NUM_EXPERTS];
-    int n_active = 0;
+    int vram_e[qwen4::NUM_EXPERTS], vram_off[qwen4::NUM_EXPERTS], vram_cnt[qwen4::NUM_EXPERTS], vram_slot[qwen4::NUM_EXPERTS];
+    int host_e[qwen4::NUM_EXPERTS], host_off[qwen4::NUM_EXPERTS], host_cnt[qwen4::NUM_EXPERTS];
+    int n_vram = 0, n_host = 0;
     int running = 0;
+    const bool have_bank_b = (slot_map_host != nullptr && cache_w13_b != nullptr && cache_w2_b != nullptr);
     for (int e = 0; e < qwen4::NUM_EXPERTS; ++e) {
         cursor[e] = running;
         if (counts[e] > 0) {
-            active_e[n_active] = e;
-            active_off[n_active] = running;
-            active_cnt[n_active] = counts[e];
-            n_active++;
+            int b_slot = -1;
+            if (!is_on_host) {
+                b_slot = -2; // full layer resident in VRAM
+            } else if (have_bank_b) {
+                int32_t code = slot_map_host[e];
+                if (code >= 0 && (code & qwen4::MOE_BANK2_TAG)) {
+                    b_slot = code & 0xFFFF;
+                }
+            }
+            if (b_slot != -1) {
+                vram_e[n_vram] = e;
+                vram_off[n_vram] = running;
+                vram_cnt[n_vram] = counts[e];
+                vram_slot[n_vram] = b_slot;
+                n_vram++;
+            } else {
+                host_e[n_host] = e;
+                host_off[n_host] = running;
+                host_cnt[n_host] = counts[e];
+                n_host++;
+            }
         }
         running += counts[e];
     }
+    if (running == 0) return;
+
     for (int t = 0; t < B; ++t) {
         for (int s = 0; s < qwen4::TOP_K; ++s) {
             int e = h_ids[(size_t)t * qwen4::TOP_K + s];
@@ -719,17 +927,21 @@ void q4_moe_prefill_staged(
             }
         }
     }
-    std::free(h_ids);
-    std::free(h_wts);
 
-    // Read expert scales [256*2] and [256] once (tiny: 3 KiB)
-    float h_es13[qwen4::NUM_EXPERTS * 2];
-    float h_es2[qwen4::NUM_EXPERTS];
-    Q4_CUDA_CHECK(cudaMemcpy(h_es13, w13_bank->expert_scales, sizeof(h_es13), cudaMemcpyDeviceToHost));
-    Q4_CUDA_CHECK(cudaMemcpy(h_es2, w2_bank->expert_scales, sizeof(h_es2), cudaMemcpyDeviceToHost));
+    // Read expert scales (zero PCIe sync when host_es13/host_es2 are provided!)
+    float h_es13_buf[qwen4::NUM_EXPERTS * 2];
+    float h_es2_buf[qwen4::NUM_EXPERTS];
+    const float* h_es13 = host_es13;
+    const float* h_es2 = host_es2;
+    if (!h_es13 || !h_es2) {
+        Q4_CUDA_CHECK(cudaMemcpy(h_es13_buf, w13_bank->expert_scales, sizeof(h_es13_buf), cudaMemcpyDeviceToHost));
+        Q4_CUDA_CHECK(cudaMemcpy(h_es2_buf, w2_bank->expert_scales, sizeof(h_es2_buf), cudaMemcpyDeviceToHost));
+        h_es13 = h_es13_buf;
+        h_es2 = h_es2_buf;
+    }
 
-    // Partition stage_vram:
-    //   [tok_list_dev (B*8*4 B) | wt_list_dev (B*8*4 B) | act_dev (B*512*2 B) | 2x expert stage slots]
+    // Partition stage_vram (128 MiB):
+    //   [tok_list | wt_list | act_f32 | TC workspaces (21 MiB) | 2x expert stage slots (3.38 MiB)]
     uint8_t* ptr = reinterpret_cast<uint8_t*>(stage_vram);
     int32_t* d_tok_list = reinterpret_cast<int32_t*>(ptr);
     ptr += (total_pairs * 4 + 255) & ~size_t(255);
@@ -738,32 +950,76 @@ void q4_moe_prefill_staged(
     float* d_act = reinterpret_cast<float*>(ptr);
     ptr += ((size_t)B * qwen4::INTERMEDIATE * 4 + 255) & ~size_t(255);
 
-    if (n_active == 0) {
-        std::free(flat_tok);
-        std::free(flat_wt);
-        return;
-    }
+    // Tensor Core scratch buffers inside the idle 122 MiB tail of stage_vram (0 extra VRAM!)
+    __half* d_w_f16 = reinterpret_cast<__half*>(ptr);
+    ptr += ((size_t)(2 * qwen4::INTERMEDIATE) * qwen4::HIDDEN * 2 + 255) & ~size_t(255); // 4 MiB
+    __half* d_x_gather = reinterpret_cast<__half*>(ptr);
+    ptr += ((size_t)B * qwen4::HIDDEN * 2 + 255) & ~size_t(255); // <= 4 MiB
+    float* d_gu_f32 = reinterpret_cast<float*>(ptr);
+    ptr += ((size_t)B * (2 * qwen4::INTERMEDIATE) * 4 + 255) & ~size_t(255); // <= 4 MiB
+    __half* d_act_f16 = reinterpret_cast<__half*>(ptr);
+    ptr += ((size_t)B * qwen4::INTERMEDIATE * 2 + 255) & ~size_t(255); // <= 1 MiB
+    float* d_act_scale = reinterpret_cast<float*>(ptr);
+    ptr += ((size_t)B * 4 + 255) & ~size_t(255); // <= 4 KiB
+    float* d_y_tmp = reinterpret_cast<float*>(ptr);
+    ptr += ((size_t)B * qwen4::HIDDEN * 4 + 255) & ~size_t(255); // <= 8 MiB
 
     Q4_CUDA_CHECK(cudaMemcpyAsync(d_tok_list, flat_tok, (size_t)running * 4, cudaMemcpyHostToDevice, cs));
     Q4_CUDA_CHECK(cudaMemcpyAsync(d_wt_list, flat_wt, (size_t)running * 4, cudaMemcpyHostToDevice, cs));
-    Q4_CUDA_CHECK(cudaStreamSynchronize(cs));
-    std::free(flat_tok);
-    std::free(flat_wt);
 
-    // Per-expert staged size: w13_c (1 MiB) + w13_s (128 KiB) + w2_c (512 KiB) + w2_s (64 KiB) = 1.6875 MiB
+    auto run_expert_prefill = [&](const uint8_t* w13c, const uint8_t* w13s,
+                                  const uint8_t* w2c, const uint8_t* w2s,
+                                  int e, int off, int cnt) {
+        if (cnt >= 16) {
+            // FP16 Tensor Core cuBLAS path with overflow-free per-token dynamic SwiGLU scaling!
+            dim3 gg(qwen4::HIDDEN / 8 / 256, cnt); // 1 x cnt, 256 thr
+            qwen4::moe_gather_x_f16_k<<<gg, 256, 0, cs>>>(
+                reinterpret_cast<const __half*>(x_f16), d_tok_list + off, d_x_gather, cnt);
+
+            size_t nb13 = (size_t)(2 * qwen4::INTERMEDIATE) * (qwen4::HIDDEN / 16);
+            qwen4::moe_dequant_nvfp4_f16_k<<<(int)((nb13 + 255) / 256), 256, 0, cs>>>(
+                w13c, w13s, h_es13[2 * e + 0], h_es13[2 * e + 1], qwen4::INTERMEDIATE,
+                d_w_f16, 2 * qwen4::INTERMEDIATE, qwen4::HIDDEN);
+            qwen4::cublas_gemm_f16_f32(
+                d_w_f16, d_x_gather, d_gu_f32, 2 * qwen4::INTERMEDIATE, cnt, qwen4::HIDDEN,
+                2 * qwen4::INTERMEDIATE, false, cs);
+
+            qwen4::moe_swiglu_dynscale_k<<<cnt, 256, 0, cs>>>(d_gu_f32, d_act_f16, d_act_scale, cnt);
+
+            size_t nb2 = (size_t)qwen4::HIDDEN * (qwen4::INTERMEDIATE / 16);
+            qwen4::moe_dequant_nvfp4_f16_k<<<(int)((nb2 + 255) / 256), 256, 0, cs>>>(
+                w2c, w2s, h_es2[e], h_es2[e], qwen4::HIDDEN,
+                d_w_f16, qwen4::HIDDEN, qwen4::INTERMEDIATE);
+            qwen4::cublas_gemm_f16_f32(
+                d_w_f16, d_act_f16, d_y_tmp, qwen4::HIDDEN, cnt, qwen4::INTERMEDIATE,
+                qwen4::HIDDEN, false, cs);
+
+            dim3 gsc(qwen4::HIDDEN / 4 / 256, cnt); // 2 x cnt, 256 thr
+            qwen4::moe_scatter_add_scaled_k<<<gsc, 256, 0, cs>>>(
+                d_y_tmp, d_tok_list + off, d_wt_list + off, d_act_scale, y_out_f32, cnt);
+            return;
+        }
+        int n_tiles = (cnt + qwen4::PREFILL_TOK_TILE - 1) / qwen4::PREFILL_TOK_TILE;
+        dim3 gup(qwen4::INTERMEDIATE / 4, n_tiles);
+        qwen4::moe_single_expert_up_k<<<gup, 128, 0, cs>>>(
+            w13c, w13s, h_es13[2 * e + 0], h_es13[2 * e + 1],
+            reinterpret_cast<const __half*>(x_f16), d_tok_list + off, cnt, d_act);
+        dim3 gdn(qwen4::HIDDEN / 4, n_tiles);
+        qwen4::moe_single_expert_down_add_k<<<gdn, 128, 0, cs>>>(
+            w2c, w2s, h_es2[e], d_act, d_tok_list + off, d_wt_list + off, cnt, y_out_f32);
+    };
+
     const size_t expert_slot_bytes = qwen4::kW13CodeStride + qwen4::kW13ScaleStride +
                                      qwen4::kW2CodeStride + qwen4::kW2ScaleStride;
     size_t used = (size_t)(ptr - reinterpret_cast<uint8_t*>(stage_vram));
     size_t avail = (stage_bytes > used) ? (stage_bytes - used) : 0;
-    const bool can_stage = is_on_host && (avail >= 2 * expert_slot_bytes);
+    const bool can_stage = (n_host > 0) && is_on_host && (avail >= 2 * expert_slot_bytes);
 
-    cudaEvent_t ev_copy_done[2] = {nullptr, nullptr};
-    cudaEvent_t ev_comp_done[2] = {nullptr, nullptr};
-    if (can_stage) {
-        Q4_CUDA_CHECK(cudaEventCreateWithFlags(&ev_copy_done[0], cudaEventDisableTiming));
-        Q4_CUDA_CHECK(cudaEventCreateWithFlags(&ev_copy_done[1], cudaEventDisableTiming));
-        Q4_CUDA_CHECK(cudaEventCreateWithFlags(&ev_comp_done[0], cudaEventDisableTiming));
-        Q4_CUDA_CHECK(cudaEventCreateWithFlags(&ev_comp_done[1], cudaEventDisableTiming));
+    if (can_stage && !g_pf_ev_copy[0]) {
+        Q4_CUDA_CHECK(cudaEventCreateWithFlags(&g_pf_ev_copy[0], cudaEventDisableTiming));
+        Q4_CUDA_CHECK(cudaEventCreateWithFlags(&g_pf_ev_copy[1], cudaEventDisableTiming));
+        Q4_CUDA_CHECK(cudaEventCreateWithFlags(&g_pf_ev_comp[0], cudaEventDisableTiming));
+        Q4_CUDA_CHECK(cudaEventCreateWithFlags(&g_pf_ev_comp[1], cudaEventDisableTiming));
     }
 
     auto stage_expert_async = [&](int slot, int e) {
@@ -776,25 +1032,48 @@ void q4_moe_prefill_staged(
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_w13s, w13_bank->scales + (size_t)e * qwen4::kW13ScaleStride, qwen4::kW13ScaleStride, cudaMemcpyDefault, ds));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_w2c,  w2_bank->data    + (size_t)e * qwen4::kW2CodeStride,   qwen4::kW2CodeStride,   cudaMemcpyDefault, ds));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_w2s,  w2_bank->scales  + (size_t)e * qwen4::kW2ScaleStride,  qwen4::kW2ScaleStride,  cudaMemcpyDefault, ds));
-        Q4_CUDA_CHECK(cudaEventRecord(ev_copy_done[slot], ds));
+        Q4_CUDA_CHECK(cudaEventRecord(g_pf_ev_copy[slot], ds));
     };
 
-    if (can_stage) stage_expert_async(0, active_e[0]);
+    // 1. Kick off first host-expert PCIe copy IMMEDIATELY so it overlaps with Bank-B VRAM experts!
+    if (can_stage) stage_expert_async(0, host_e[0]);
 
-    for (int ai = 0; ai < n_active; ++ai) {
-        int e = active_e[ai];
-        int off = active_off[ai];
-        int cnt = active_cnt[ai];
+    // 2. Run ALL VRAM-resident & persistent Bank-B experts directly from VRAM (0 PCIe traffic!)
+    for (int vi = 0; vi < n_vram; ++vi) {
+        int e = vram_e[vi];
+        int off = vram_off[vi];
+        int cnt = vram_cnt[vi];
+        int bs = vram_slot[vi];
+        const uint8_t *w13c, *w13s, *w2c, *w2s;
+        if (bs >= 0) {
+            w13c = cache_w13_b + (size_t)bs * qwen4::kW13CodeStride;
+            w13s = cache_s13_b + (size_t)bs * qwen4::kW13ScaleStride;
+            w2c  = cache_w2_b  + (size_t)bs * qwen4::kW2CodeStride;
+            w2s  = cache_s2_b  + (size_t)bs * qwen4::kW2ScaleStride;
+        } else {
+            w13c = w13_bank->data   + (size_t)e * qwen4::kW13CodeStride;
+            w13s = w13_bank->scales + (size_t)e * qwen4::kW13ScaleStride;
+            w2c  = w2_bank->data    + (size_t)e * qwen4::kW2CodeStride;
+            w2s  = w2_bank->scales  + (size_t)e * qwen4::kW2ScaleStride;
+        }
+        run_expert_prefill(w13c, w13s, w2c, w2s, e, off, cnt);
+    }
+
+    // 3. Run remaining uncached host experts with double-buffered PCIe staging
+    for (int hi = 0; hi < n_host; ++hi) {
+        int e = host_e[hi];
+        int off = host_off[hi];
+        int cnt = host_cnt[hi];
         const uint8_t *w13c, *w13s, *w2c, *w2s;
 
         if (can_stage) {
-            int cur = ai & 1;
+            int cur = hi & 1;
             int nxt = cur ^ 1;
-            if (ai + 1 < n_active) {
-                if (ai >= 1) Q4_CUDA_CHECK(cudaStreamWaitEvent(ds, ev_comp_done[nxt], 0));
-                stage_expert_async(nxt, active_e[ai + 1]);
+            if (hi + 1 < n_host) {
+                if (hi >= 1) Q4_CUDA_CHECK(cudaStreamWaitEvent(ds, g_pf_ev_comp[nxt], 0));
+                stage_expert_async(nxt, host_e[hi + 1]);
             }
-            Q4_CUDA_CHECK(cudaStreamWaitEvent(cs, ev_copy_done[cur], 0));
+            Q4_CUDA_CHECK(cudaStreamWaitEvent(cs, g_pf_ev_copy[cur], 0));
             uint8_t* src = ptr + (size_t)cur * expert_slot_bytes;
             w13c = src;
             w13s = w13c + qwen4::kW13CodeStride;
@@ -807,28 +1086,16 @@ void q4_moe_prefill_staged(
             w2s  = w2_bank->scales  + (size_t)e * qwen4::kW2ScaleStride;
         }
 
-        int n_tiles = (cnt + qwen4::PREFILL_TOK_TILE - 1) / qwen4::PREFILL_TOK_TILE;
-        dim3 gup(qwen4::INTERMEDIATE / 4, n_tiles);
-        qwen4::moe_single_expert_up_k<<<gup, 128, 0, cs>>>(
-            w13c, w13s, h_es13[2 * e + 0], h_es13[2 * e + 1],
-            reinterpret_cast<const __half*>(x_f16), d_tok_list + off, cnt, d_act);
-
-        dim3 gdn(qwen4::HIDDEN / 4, n_tiles);
-        qwen4::moe_single_expert_down_add_k<<<gdn, 128, 0, cs>>>(
-            w2c, w2s, h_es2[e], d_act, d_tok_list + off, d_wt_list + off, cnt, y_out_f32);
+        run_expert_prefill(w13c, w13s, w2c, w2s, e, off, cnt);
 
         if (can_stage) {
-            Q4_CUDA_CHECK(cudaEventRecord(ev_comp_done[ai & 1], cs));
+            Q4_CUDA_CHECK(cudaEventRecord(g_pf_ev_comp[hi & 1], cs));
         }
     }
 
     if (can_stage) {
         Q4_CUDA_CHECK(cudaStreamSynchronize(cs));
         Q4_CUDA_CHECK(cudaStreamSynchronize(ds));
-        cudaEventDestroy(ev_copy_done[0]);
-        cudaEventDestroy(ev_copy_done[1]);
-        cudaEventDestroy(ev_comp_done[0]);
-        cudaEventDestroy(ev_comp_done[1]);
     }
 }
 

@@ -16,6 +16,7 @@ Supported checkpoint:
   - 40 layers: 30 O(1) Gated DeltaNet + 10 Qwen Sparse Attention (block-4 MQA indexer)
   - 4-stream Hyper-Connections, 256 NVFP4 experts/layer (top-8, inter=512, 1.6875 MiB/expert)
   - Layer-1 Per-Layer Embedding (PLE) 160M x 128 FP8 n-gram table on NVMe
+  - Native 27-layer multimodal Vision Transformer (`qwen4_moe_vision`, 333 BF16 tensors) + 3D interleaved M-RoPE
 
 
 --------------------------------------------------------------------------------
@@ -25,8 +26,9 @@ Supported checkpoint:
 A) DAILY DRIVER — 128K VRAM Q4 KV + NVFP4 Dense + Global Top-K Cache (Recommended)
    Best all-around speed and accuracy up to 128K context on 8 GB VRAM.
    Keeps all 10 QSA layers' 128K Q4 KV directly in VRAM (only 680 MiB!) and
-   allocates the entire ~5.27 GiB spare VRAM to Global Top-K Bank-B caching
-   (~3,077 hottest experts across all 40 layers using the 6-domain routing prior).
+   allocates spare VRAM + the reclaimed prefill workspace to Global Top-K caching
+   (3,255 cached experts across all 40 layers: 416 dynamic online-adapting Bank-A
+   slots + 2,839 persistent Bank-B slots seeded from the 6-domain routing prior).
 
    Via launcher / SquidCtl:
      MODEL=qwen4 QWEN4_MODE=nvfp4 QWEN4_KV=q4 QWEN4_EFFORT=high \
@@ -39,13 +41,16 @@ A) DAILY DRIVER — 128K VRAM Q4 KV + NVFP4 Dense + Global Top-K Cache (Recommen
        --prior tools/decode-cache/qwen4-35b-a3b-routing-prior.bin \
        --host 127.0.0.1 --port 8080
 
-   Measured (RTX 4060 Laptop 8 GB):
-     - Load time: ~17 s (1.30 GiB dense VRAM + 1.19 GiB runtime/KV + 5.27 GiB cache = 127 MiB free)
+   Measured (RTX 4060 Laptop 8 GB, post hill-climb 2026-12-04):
+     - Load time: ~17.0 s (1.30 GiB dense VRAM + 1.46 GiB runtime/KV + 3,255 cached experts = 125 MiB free)
      - Pinned RAM: 16.88 GiB experts + 0.95 GiB embed (2 MiB THP)
-     - Short decode (unseen prompts): 58–62 tok/s (60.06 tok/s unseen Go, 62.0 tok/s live API)
-     - Long-context decode (1K -> 64K): 52.57 -> 48.68 tok/s (-7.4% across 64x ctx!)
-     - Prefill: 273–376 tok/s (up to 413 tok/s on repeated contexts)
-     - 45,323-token needle-in-a-haystack (35% depth): exact PASS @ 53.92 tok/s decode
+     - Short decode (6-prompt unseen median): 70.75 tok/s (70.3–73.5 tok/s across Go/Rust/Python/SQL/Math/JSON)
+     - Short prefill (6-prompt median): 245.4 ms
+     - Long-context decode (1K -> 64K): 60.78 -> 58.80 tok/s (flat ~58.8 tok/s @ 64K!)
+     - Long-context prefill (1K -> 64K): 569.0 / 717.1 / 642.1 / 602.4 tok/s (64K in 108.8 s via cuBLAS FP16 TC)
+     - 64,793-token dual-needle-in-a-haystack (35% & 80% depth): 3/3 exact PASS @ 559.9 tok/s prefill, 56.71 tok/s decode
+     - 124,946-token (95.3% of 128K ctx) stress run: clean PASS @ 516.6 tok/s prefill, 50.85 tok/s decode
+     - Vision (PNG/JPEG/WebP, OpenAI `image_url` & `--image`): 0 permanent VRAM (runs in prefill scratch, fits up to 3,098 tok/img @ 128K), ~855 MiB pinned RAM loaded lazily on first image (~1.35 s), 107–184 ms encode (64–300 tok), 71–72 tok/s decode, multi-turn prefix + LRU vision caching
 
 B) FAST INSTANT REPLY — 128K VRAM Q4 KV + Reasoning Effort Off
    Identical memory layout to Daily Driver, with Qwen4 thinking disabled by default
@@ -56,7 +61,7 @@ B) FAST INSTANT REPLY — 128K VRAM Q4 KV + Reasoning Effort Off
      QWEN4_MODE=nvfp4 QWEN4_KV=q4 QWEN4_EFFORT=off QWEN4_BASIN=0 QWEN4_VRAM_LAYERS=0 CTX=131072
 
    Measured:
-     - Live OpenAI API decode: 60–62 tok/s, zero thinking latency.
+     - Live OpenAI API decode: 70–73 tok/s (70.75 median), zero thinking latency, 125 MiB free VRAM.
 
 C) HIGH-PRECISION — 64K BF16 KV + FP8 Dense Weights
    Zero KV quantization loss (exact BF16 on all 10 QSA layers) + FP8 dense projections
@@ -97,6 +102,7 @@ CLI flags (`squid-qwen4 serve <packed_model_dir>`):
   --prior <PATH>                 Routing prior binary (tools/decode-cache/qwen4-35b-a3b-routing-prior.bin)
   --no-ple                       Disable 19 GiB NVMe PLE table (ablation/testing only)
   --temp <F> --top-p <F> --top-k <N>  Default sampling parameters (Qwen4 defaults: 1.0 / 0.95 / 20)
+  --image <PATH>                 Image file (PNG/JPEG/WebP, repeatable) for `generate` / `vision-test`
   --host <ADDR> --port <P>       Bind address (default: 127.0.0.1:8080)
 
 Environment variables:
@@ -105,6 +111,9 @@ Environment variables:
   SQUID_QWEN4_VRAM_LAYERS=0      0 = Global Top-K Bank-B across all 40 layers (BEST with --prior!)
                                  1..12 = pin first N full MoE layers in VRAM (best without --prior)
   SQUID_DECODE_CACHE_N2=<N>      Override persistent Bank-B expert slot count (auto leaves ~128 MiB free)
+  SQUID_VISION=1                 Enable native multimodal vision (1=on default, 0=disable; 0 VRAM cost until used)
+  SQUID_IMAGE_MAX_TOKENS=1600    Per-image visual token cap via Qwen3-VL smart_resize (32x32 px/tok; scratch fits up to ~3,098 @ 128K)
+  SQUID_VISION_DUMP=<PREFIX>     Optional debug dump of ViT stage tensors (.embed/.l0/.enc/.emb) for parity checks
   SQUID_ROUTE_TRACE=<PATH>       Record expert routing counts to binary prior on clean exit
   SQUID_ROUTE_TRACE_ACCUM=1      Accumulate into existing prior file instead of overwriting
 
@@ -114,8 +123,9 @@ Environment variables:
 --------------------------------------------------------------------------------
 
 1. ALWAYS use Global Top-K (`SQUID_QWEN4_VRAM_LAYERS=0`) with the routing prior:
-   With a multi-domain prior, global top-3,077 experts across all 40 layers cover ~76–92%
-   of active routing vs ~62% for pinning 10–12 whole layers (+10 tok/s faster decode).
+   With a multi-domain prior + online Bank-A EWMA adaptation, global top-3,255 experts
+   across all 40 layers cover ~80–94% of active routing vs ~62% for pinning 10–12 whole
+   layers (+10–15 tok/s faster decode).
 2. Keep `QWEN4_BASIN=0` up to 128K (`--kv q4`):
    Because 30 of Qwen4's 40 layers are O(1) Gated DeltaNet (61.5 MiB total for ANY context),
    only 10 GQA-8 QSA layers store KV. At 128K in Q4, all 10 layers take just 680 MiB VRAM.
@@ -126,6 +136,14 @@ Environment variables:
    Run a normal coding/chat session with:
      SQUID_ROUTE_TRACE=~/Work/models/qwen4-35b-a3b-routing-prior.bin SQUID_ROUTE_TRACE_ACCUM=1
    On clean exit (`Ctrl+C` / `pkill -x squid-qwen4`), the prior updates automatically.
-5. Reclaiming disk space:
+5. Vision defaults & tuning (`SQUID_VISION=1`, `SQUID_IMAGE_MAX_TOKENS=1600`):
+   - Leave `SQUID_VISION=1` enabled: ViT weights (~855 MiB pinned RAM) load lazily only on the
+     first image request and stream layer-by-layer through the prefill workspace (0 permanent VRAM).
+   - Default `SQUID_IMAGE_MAX_TOKENS=1600` (~1.64 MP, ~1280x1280) gives sharp OCR & UI screenshots;
+     lower to `512–1024` for faster prefill when sending many screenshots in a single chat, or raise
+     up to `2560` for dense full-page documents.
+   - OpenAI clients send inline base64 `data:image/{png,jpeg,webp};base64,...` data URLs (up to
+     64 images / 48 MiB decoded / 64 MP per request).
+6. Reclaiming disk space:
    Once packed into ~/Work/models/qwen4-35b-a3b-squid (43.6 GiB), the original HuggingFace
    download directory (~/Work/models/qwen4-35b-a3b-nvfp4-hf) is no longer needed.

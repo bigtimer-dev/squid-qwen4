@@ -6,6 +6,7 @@ const engine_mod = @import("engine.zig");
 const server_mod = @import("server.zig");
 const tiger = @import("../tiger.zig");
 const tokenizer_mod = @import("tokenizer.zig");
+const vision_mod = @import("vision.zig");
 const weights_mod = @import("weights.zig");
 
 pub fn main(init: std.process.Init.Minimal) u8 {
@@ -38,6 +39,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var load_mtp: bool = false;
     var enable_ple: bool = true;
     var raw_prompt: bool = false;
+    var image_paths: [vision_mod.images_per_request_max][]const u8 = @splat("");
+    var image_count: usize = 0;
 
     var i: usize = 3;
     while (i < argv.len) : (i += 1) {
@@ -49,6 +52,13 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         else if (std.mem.eql(u8, a, "--runs") and i + 1 < argv.len) { i += 1; runs = std.fmt.parseInt(u32, std.mem.span(argv[i]), 10) catch 3; }
         else if (std.mem.eql(u8, a, "--prompt") and i + 1 < argv.len) { i += 1; prompt_text = std.mem.span(argv[i]); }
         else if (std.mem.eql(u8, a, "--prompt-file") and i + 1 < argv.len) { i += 1; prompt_file = std.mem.span(argv[i]); }
+        else if (std.mem.eql(u8, a, "--image") and i + 1 < argv.len) {
+            i += 1;
+            if (image_count < image_paths.len) {
+                image_paths[image_count] = std.mem.span(argv[i]);
+                image_count += 1;
+            }
+        }
         else if (std.mem.eql(u8, a, "--effort") and i + 1 < argv.len) { i += 1; effort = std.mem.span(argv[i]); }
         else if (std.mem.eql(u8, a, "--prior") and i + 1 < argv.len) { i += 1; prior_path = std.mem.span(argv[i]); }
         else if (std.mem.eql(u8, a, "--host") and i + 1 < argv.len) { i += 1; host = std.mem.span(argv[i]); }
@@ -73,6 +83,15 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     tiger.assert_cuda(cuda.q4_cuda_set_device(0));
 
+    // Fast standalone vision encoder test (skips loading 35B text weights!)
+    if (std.mem.eql(u8, cmd, "vision-test")) {
+        if (image_count == 0) {
+            tiger.print_stderr("[vision-test] --image <PATH> is required\n", .{});
+            return 1;
+        }
+        return run_vision_test(model_dir, image_paths[0..image_count]);
+    }
+
     const runtime_reserve = engine_mod.Engine.predict_runtime_vram_bytes(ctx, kv_fmt, kv_basin, load_mtp);
     var weights: weights_mod.ModelWeights = .{};
     if (!weights.load(model_dir, qmode, embed_host, load_mtp, enable_ple, runtime_reserve)) {
@@ -87,7 +106,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     defer tok.deinit();
 
     var eng: engine_mod.Engine = .{};
-    eng.init(&weights, ctx, kv_fmt, kv_basin, true, prior_path);
+    eng.init(&weights, model_dir, ctx, kv_fmt, kv_basin, true, prior_path);
     defer eng.deinit();
 
     if (std.mem.eql(u8, cmd, "serve")) {
@@ -126,6 +145,57 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         prompt_text = prompt_file_buf;
     }
 
+    // Load optional CLI --image files
+    var cli_img_bufs: [vision_mod.images_per_request_max][]u8 = @splat(&.{});
+    defer for (cli_img_bufs[0..image_count]) |b| {
+        if (b.len > 0) tiger.free_host_slice(u8, b);
+    };
+    var cli_imgs: [vision_mod.images_per_request_max]vision_mod.ImageRef = @splat(.{});
+    var cli_parts: [vision_mod.images_per_request_max + 1]tokenizer_mod.Tokenizer.ContentPart = @splat(.{});
+    var cli_parts_len: usize = 0;
+    if (image_count > 0) {
+        if (eng.vision.max_tokens == 0) {
+            tiger.print_stderr("[main] vision is disabled or insufficient scratch\n", .{});
+            return 1;
+        }
+        for (image_paths[0..image_count], 0..) |ipath, idx| {
+            const bytes = load_file_bytes(ipath) orelse {
+                tiger.print_stderr("[main] failed to read --image {s}\n", .{ipath});
+                return 1;
+            };
+            cli_img_bufs[idx] = bytes;
+            const dims = switch (vision_mod.probe(bytes)) {
+                .ok => |d| d,
+                .unsupported => {
+                    tiger.print_stderr("[main] unsupported image format: {s}\n", .{ipath});
+                    return 1;
+                },
+                .broken => {
+                    tiger.print_stderr("[main] broken or oversized image: {s}\n", .{ipath});
+                    return 1;
+                },
+            };
+            const pl = vision_mod.plan(dims.w, dims.h, eng.vision.max_tokens);
+            cli_imgs[idx] = .{
+                .hash = tiger.hash_bytes_u64(bytes),
+                .bytes = bytes,
+                .w = dims.w,
+                .h = dims.h,
+                .tw = pl.tw,
+                .th = pl.th,
+                .gw = pl.gw,
+                .gh = pl.gh,
+                .mw = pl.mw,
+                .mh = pl.mh,
+                .tokens = pl.tokens,
+            };
+            cli_parts[cli_parts_len] = .{ .is_image = true, .image_idx = @intCast(idx) };
+            cli_parts_len += 1;
+        }
+        cli_parts[cli_parts_len] = .{ .is_image = false, .text = prompt_text };
+        cli_parts_len += 1;
+    }
+
     var scratch = tokenizer_mod.TokenizerScratch.init();
     defer scratch.deinit();
     const prompt_ids = tiger.alloc_host_zeroed(i32, @max(@as(usize, 131_072), @as(usize, ctx)));
@@ -133,6 +203,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var n_prompt: usize = 0;
     if (raw_prompt) {
         tok.encode_segment(prompt_text, true, &scratch, prompt_ids, &n_prompt);
+    } else if (image_count > 0) {
+        const msgs = [_]tokenizer_mod.Tokenizer.ChatMessage{
+            .{ .role = "user", .content = prompt_text, .parts = cli_parts[0..cli_parts_len] },
+        };
+        n_prompt = tok.render_chat_tokens_with_tools_and_images(&msgs, &.{}, cli_imgs[0..image_count], effort, true, &scratch, prompt_ids);
     } else {
         const msgs = [_]tokenizer_mod.Tokenizer.ChatMessage{
             .{ .role = "user", .content = prompt_text },
@@ -155,14 +230,19 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     if (std.mem.eql(u8, cmd, "generate")) {
         var pctx: PrintCtx = .{ .tok = &tok, .print = true };
-        const st = eng.generate(
+        const st = eng.generate_with_images(
             prompt_ids[0..n_prompt],
+            cli_imgs[0..image_count],
             max_tokens,
             .{ .temperature = temp, .top_p = top_p, .top_k = top_k },
             tok.id_im_end,
             @ptrCast(&pctx),
             PrintCtx.cb,
         );
+        if (st.vision_error) {
+            tiger.print_stderr("[main] vision encoding failed\n", .{});
+            return 1;
+        }
         const dtps = if (st.decode_ms > 0.0) (@as(f64, @floatFromInt(st.generated_tokens)) * 1000.0 / st.decode_ms) else 0.0;
         const ptps = if (st.prefill_ms > 0.0) (@as(f64, @floatFromInt(st.prompt_tokens)) * 1000.0 / st.prefill_ms) else 0.0;
         tiger.print_stdout("\n\n[stats] prompt={d} tok ({d:.1} ms, {d:.1} tok/s) | gen={d} tok ({d:.1} ms, {d:.2} tok/s)\n", .{
@@ -229,9 +309,86 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     return 1;
 }
 
+fn load_file_bytes(path: []const u8) ?[]u8 {
+    var pbuf: [1024]u8 = undefined;
+    if (path.len == 0 or path.len >= pbuf.len) return null;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const fd = tiger.open(@ptrCast(pbuf[0..path.len :0]), tiger.O_RDONLY, @as(u32, 0));
+    if (fd < 0) return null;
+    defer _ = tiger.close(fd);
+    const fsize = tiger.lseek(fd, 0, tiger.SEEK_END);
+    if (fsize <= 0) return null;
+    _ = tiger.lseek(fd, 0, tiger.SEEK_SET);
+    const buf = tiger.alloc_host_zeroed(u8, @intCast(fsize));
+    if (!tiger.read_fd_exact(fd, buf)) {
+        tiger.free_host_slice(u8, buf);
+        return null;
+    }
+    return buf;
+}
+
+fn run_vision_test(model_dir: []const u8, image_paths: []const []const u8) u8 {
+    const scratch_bytes: u64 = 512 * 1024 * 1024;
+    var scratch: ?*anyopaque = null;
+    if (cuda.q4_cuda_malloc(&scratch, scratch_bytes) != 0 or scratch == null) {
+        tiger.print_stderr("[vision-test] failed to allocate 512 MiB scratch VRAM\n", .{});
+        return 1;
+    }
+    defer _ = cuda.q4_cuda_free(scratch.?);
+
+    var stream: ?*anyopaque = null;
+    tiger.assert_cuda(cuda.q4_cuda_stream_create(&stream));
+    defer _ = cuda.q4_cuda_stream_destroy(stream.?);
+
+    var vis: vision_mod.Vision = .{};
+    vis.init(model_dir, scratch_bytes);
+    defer vis.deinit();
+    if (!vis.ready()) return 1;
+    vis.begin_request();
+
+    for (image_paths) |ipath| {
+        const bytes = load_file_bytes(ipath) orelse {
+            tiger.print_stderr("[vision-test] cannot read {s}\n", .{ipath});
+            return 1;
+        };
+        defer tiger.free_host_slice(u8, bytes);
+        const dims = switch (vision_mod.probe(bytes)) {
+            .ok => |d| d,
+            else => {
+                tiger.print_stderr("[vision-test] invalid image {s}\n", .{ipath});
+                return 1;
+            },
+        };
+        const pl = vision_mod.plan(dims.w, dims.h, vis.max_tokens);
+        const img: vision_mod.ImageRef = .{
+            .hash = tiger.hash_bytes_u64(bytes),
+            .bytes = bytes,
+            .w = dims.w,
+            .h = dims.h,
+            .tw = pl.tw,
+            .th = pl.th,
+            .gw = pl.gw,
+            .gh = pl.gh,
+            .mw = pl.mw,
+            .mh = pl.mh,
+            .tokens = pl.tokens,
+        };
+        const emb = vis.embeddings(&img, scratch.?, scratch_bytes, stream) orelse return 1;
+        const n_tot = @as(usize, img.tokens) * vision_mod.embed_dim;
+        var sum_sq: f64 = 0.0;
+        for (0..n_tot) |k| sum_sq += @as(f64, emb[k]) * @as(f64, emb[k]);
+        tiger.print_stdout(
+            "[vision-test] {s}: {d}x{d} -> {d}x{d} ({d}x{d} = {d} tok) | l2={d:.4} | head=[{d:.4}, {d:.4}, {d:.4}, {d:.4}]\n",
+            .{ ipath, img.w, img.h, img.tw, img.th, img.mw, img.mh, img.tokens, @sqrt(sum_sq), emb[0], emb[1], emb[2], emb[3] },
+        );
+    }
+    return 0;
+}
+
 fn print_usage() void {
     tiger.print_stderr(
-        \\Usage: squid-qwen4 <generate|bench|longctx|serve> <packed_model_dir> [options]
+        \\Usage: squid-qwen4 <generate|bench|longctx|serve|vision-test> <packed_model_dir> [options]
         \\  --mode <nvfp4|fp8|exact>   Dense quantization mode (default: nvfp4)
         \\  --kv <q4|fp8|bf16>         QSA KV cache precision (default: q4)
         \\  --kv-basin                 BasinQSA: keep cold QSA KV in mapped pinned RAM (256K-1M on 8 GB!)
@@ -240,6 +397,7 @@ fn print_usage() void {
         \\  --effort <xhigh|high|low|off> Qwen4 reasoning effort (default: high)
         \\  --prompt <TEXT>            Prompt for generate/bench
         \\  --prompt-file <PATH>       Load prompt text from file (for long-context / needle tests)
+        \\  --image <PATH>             Image file (PNG/JPEG/WebP, repeatable) for generate/vision-test
         \\  --raw                      Skip chat template wrapper
         \\  --no-ple                   Disable NVMe PLE table (ablation/testing)
         \\  --mtp                      Load native 1-layer MTP weights

@@ -54,6 +54,13 @@ void q4_embed_init_hc(
     void* stream
 );
 
+void q4_hc_set_from_f32(
+    float* hc_state,          // [n_tokens, 4, 2048] FP32
+    const float* emb_f32,     // [n_tokens, 2048] FP32
+    int n_tokens,
+    void* stream
+);
+
 void q4_f32_to_f16(const float* src, void* dst_f16, int n, void* stream);
 
 void q4_linear_forward(
@@ -164,8 +171,10 @@ void q4_qsa_prep_store_kv(
     void* v_cache,              // [max_ctx, 512] in kv_format
     void* k_scales,             // FP16 scales for FP8/Q4 (nullable for BF16)
     void* v_scales,
-    const int32_t* pos_dev,     // device pointer to starting sequence position (for CUDA graphs!)
-    int pos_host,               // >= 0 overrides pos_dev (for prefill)
+    const int32_t* pos_dev,     // device pointer to [kv_pos, rope_pos] (for CUDA graphs!)
+    int pos_host,               // >= 0 overrides pos_dev[0] (for prefill)
+    int rope_pos_host,          // >= 0 overrides pos_dev[1] (for prefill)
+    const int32_t* mrope_pos_dev, // optional [B, 3] (t, h, w) for chunks containing vision tokens
     int B,
     int kv_format,              // 0=BF16, 1=FP8, 2=Q4
     void* stream
@@ -176,13 +185,15 @@ void q4_qsa_indexer_and_select(
     const void* q_norm_bf16,    // [128] BF16 (zero-centered 1+w)
     const void* k_norm_bf16,    // [128] BF16 (zero-centered 1+w)
     float* idx_tail_k,          // [4, 128] FP32 running tail buffer (per QSA layer)
-    int32_t* idx_tail_pos,      // [4] token positions of tail
+    int32_t* idx_tail_pos,      // [4, 3] (t, h, w) token positions of tail
     void* idx_k_pool_fp8,       // [max_blocks, 128] FP8 E4M3 compressed block keys
     float* idx_k_pool_scales,   // [max_blocks] FP32 per-block scale
     float* scores_scratch,      // [B, max_blocks] FP32
     int32_t* topk_blocks_out,   // [B, 512] selected block indices (-1 padded)
     const int32_t* pos_dev,
     int pos_host,
+    int rope_pos_host,
+    const int32_t* mrope_pos_dev,
     int B,
     int max_blocks,
     void* stream
@@ -263,6 +274,7 @@ void q4_moe_cpu_post(
     const int32_t* slot_map,    // [256] nullable: if null, CPU runs all 8; else CPU runs uncached slots
     Q4CpuMoeShared* sh_dev,
     uint32_t* seq_ctr_dev,
+    uint32_t* live_counts_layer, // [256] nullable: live routing counter for dynamic Bank-A
     int layer,
     int B,
     void* stream
@@ -277,13 +289,17 @@ void q4_moe_cpu_wait_add(
     void* stream
 );
 
-// Prefill expert staging over PCIe (copies host experts into VRAM stage slots on copy_stream!)
+// Prefill expert staging over PCIe (reuses persistent Bank-B VRAM experts directly with 0 PCIe traffic!)
 void q4_moe_prefill_staged(
     const qwen4::ExpertBank* w13_host_dev,
     const qwen4::ExpertBank* w2_host_dev,
     const void* x_f16,          // [B, 2048] FP16
     const int32_t* topk_ids,    // [B, 8]
     const float* topk_wts,      // [B, 8]
+    const int32_t* slot_map_host, // [256] nullable host slot map (Bank-B entries run directly from VRAM!)
+    const uint8_t* cache_w13_b, const uint8_t* cache_s13_b,
+    const uint8_t* cache_w2_b,  const uint8_t* cache_s2_b,
+    const float* host_es13, const float* host_es2, // nullable host scale arrays
     void* stage_vram,           // >= 48 MiB VRAM stage buffer
     size_t stage_bytes,
     float* y_out_f32,           // [B, 2048] FP32 (accumulated)
