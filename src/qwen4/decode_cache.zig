@@ -1,0 +1,330 @@
+// Dynamic VRAM Expert Decode Cache for Qwen4-35B-A3B.
+//
+// Each Qwen4 NVFP4 expert is only 1.6875 MiB (1,769,472 B) — 2.5x smaller than Inkling-2-Mini.
+// Reusing the idle prefill workspace (Bank A) + optional persistent VRAM slots (Bank B) caches
+// 150-400+ hot host-layer experts directly in VRAM during B=1..8 decode, cutting CPU MoE traffic!
+const std = @import("std");
+const constants = @import("constants.zig");
+const cuda = @import("cuda.zig");
+const tiger = @import("../tiger.zig");
+const weights_mod = @import("weights.zig");
+
+pub const moe_bank2_tag: i32 = 1 << 17;
+
+pub const SlotAssign = struct { layer: u8, expert: u8 };
+
+pub const DecodeCache = struct {
+    active: bool = false,
+    // Bank A (aliases prefill scratch buffer -> 0 extra VRAM, overwritten during B>8 prefill!)
+    na: u32 = 0,
+    a_w13_c: ?[*]u8 = null,
+    a_w13_s: ?[*]u8 = null,
+    a_es13: ?[*]f32 = null,
+    a_w2_c: ?[*]u8 = null,
+    a_w2_s: ?[*]u8 = null,
+    a_es2: ?[*]f32 = null,
+
+    // Bank B (persistent VRAM allocation, never overwritten by prefill!)
+    nb: u32 = 0,
+    b_raw: ?*anyopaque = null,
+    b_w13_c: ?[*]u8 = null,
+    b_w13_s: ?[*]u8 = null,
+    b_es13: ?[*]f32 = null,
+    b_w2_c: ?[*]u8 = null,
+    b_w2_s: ?[*]u8 = null,
+    b_es2: ?[*]f32 = null,
+
+    // Per-layer device slot map [40][256]: -1 = CPU, slot = Bank A, (moe_bank2_tag | slot) = Bank B
+    slot_map_dev: ?[*]i32 = null,
+    slot_map_host: [constants.layer_count][constants.expert_count]i32 = @splat(@splat(-1)),
+
+    // Which (layer, expert) currently occupies each Bank A / Bank B slot
+    a_dirty: bool = true,
+    b_loaded: bool = false,
+
+    // Prior weights [40][256] (from routing prior file or uniform fallback)
+    prior: [constants.layer_count][constants.expert_count]f32 = @splat(@splat(1.0)),
+    has_prior: bool = false,
+
+    // Selected top-(na + nb) (layer, expert) assignments
+    assign_a: []SlotAssign = &.{},
+    assign_b: []SlotAssign = &.{},
+
+    pub fn slot_bytes() u64 {
+        // w13_c + w13_s + es13(8 B) + w2_c + w2_s + es2(4 B), rounded up
+        return constants.expert_total_bytes + 256;
+    }
+
+    pub fn init(
+        self: *DecodeCache,
+        w: *const weights_mod.ModelWeights,
+        prefill_buf: ?*anyopaque,
+        prefill_buf_bytes: u64,
+        bank_b_slots: u32,
+        prior_path: []const u8,
+    ) void {
+        self.* = .{};
+
+        // Load optional routing prior ([40][256]u64 counts)
+        if (prior_path.len > 0) {
+            self.load_prior(prior_path);
+        }
+
+        // Count host layers
+        var n_host: u32 = 0;
+        var l: u32 = 0;
+        while (l < constants.layer_count) : (l += 1) {
+            if (w.layers[l].on_host != 0) n_host += 1;
+        }
+        if (n_host == 0) return;
+
+        // Partition Bank A inside prefill_buf
+        if (prefill_buf != null and prefill_buf_bytes >= slot_bytes() * 8) {
+            const max_a: u32 = @intCast(@min(prefill_buf_bytes / slot_bytes(), @as(u64, n_host) * constants.expert_count));
+            if (max_a > 0) {
+                self.na = max_a;
+                partition_bank(
+                    @ptrCast(prefill_buf.?), max_a,
+                    &self.a_w13_c, &self.a_w13_s, &self.a_es13,
+                    &self.a_w2_c, &self.a_w2_s, &self.a_es2,
+                );
+            }
+        }
+
+        // Optional persistent Bank B
+        if (bank_b_slots > 0) {
+            const nb: u32 = @min(bank_b_slots, n_host * constants.expert_count -| self.na);
+            if (nb > 0) {
+                const b_bytes: u64 = bank_total_bytes(nb);
+                var raw: ?*anyopaque = null;
+                if (cuda.q4_cuda_malloc(&raw, @intCast(b_bytes)) == 0 and raw != null) {
+                    self.nb = nb;
+                    self.b_raw = raw;
+                    partition_bank(
+                        @ptrCast(raw.?), nb,
+                        &self.b_w13_c, &self.b_w13_s, &self.b_es13,
+                        &self.b_w2_c, &self.b_w2_s, &self.b_es2,
+                    );
+                }
+            }
+        }
+
+        if (self.na == 0 and self.nb == 0) return;
+
+        // Allocate device slot_map [40 * 256] i32
+        var sm_raw: ?*anyopaque = null;
+        tiger.assert_cuda(cuda.q4_cuda_malloc(&sm_raw, constants.layer_count * constants.expert_count * @sizeOf(i32)));
+        self.slot_map_dev = @ptrCast(@alignCast(sm_raw.?));
+
+        if (self.na > 0) self.assign_a = tiger.alloc_host_zeroed(SlotAssign, self.na);
+        if (self.nb > 0) self.assign_b = tiger.alloc_host_zeroed(SlotAssign, self.nb);
+
+        self.plan_assignments(w);
+        self.active = true;
+
+        tiger.print_stdout(
+            "[dcache] Qwen4 decode cache: {d} host experts cached ({d} Bank-A in prefill buf + {d} persistent Bank-B, prior={s})\n",
+            .{ self.na + self.nb, self.na, self.nb, if (self.has_prior) "loaded" else "uniform" },
+        );
+    }
+
+    pub fn deinit(self: *DecodeCache) void {
+        if (self.b_raw) |p| {
+            _ = cuda.q4_cuda_free(p);
+            self.b_raw = null;
+        }
+        if (self.slot_map_dev) |p| {
+            _ = cuda.q4_cuda_free(@ptrCast(p));
+            self.slot_map_dev = null;
+        }
+        if (self.assign_a.len > 0) tiger.free_host_slice(SlotAssign, self.assign_a);
+        if (self.assign_b.len > 0) tiger.free_host_slice(SlotAssign, self.assign_b);
+        self.* = .{};
+    }
+
+    pub fn invalidate_bank_a(self: *DecodeCache) void {
+        self.a_dirty = true;
+    }
+
+    pub fn ensure_populated(self: *DecodeCache, w: *const weights_mod.ModelWeights, stream: ?*anyopaque) void {
+        if (!self.active) return;
+
+        // Upload persistent Bank B once
+        if (self.nb > 0 and !self.b_loaded) {
+            for (self.assign_b, 0..) |as, idx| {
+                copy_expert_to_slot(
+                    w, as.layer, as.expert, @intCast(idx),
+                    self.b_w13_c.?, self.b_w13_s.?, self.b_es13.?,
+                    self.b_w2_c.?, self.b_w2_s.?, self.b_es2.?,
+                    stream,
+                );
+            }
+            self.b_loaded = true;
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(
+                @ptrCast(self.slot_map_dev.?),
+                @ptrCast(&self.slot_map_host),
+                @sizeOf(@TypeOf(self.slot_map_host)),
+                stream,
+            ));
+        }
+
+        // Upload Bank A whenever prefill has overwritten the shared prefill buffer
+        if (self.na > 0 and self.a_dirty) {
+            for (self.assign_a, 0..) |as, idx| {
+                copy_expert_to_slot(
+                    w, as.layer, as.expert, @intCast(idx),
+                    self.a_w13_c.?, self.a_w13_s.?, self.a_es13.?,
+                    self.a_w2_c.?, self.a_w2_s.?, self.a_es2.?,
+                    stream,
+                );
+            }
+            self.a_dirty = false;
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(
+                @ptrCast(self.slot_map_dev.?),
+                @ptrCast(&self.slot_map_host),
+                @sizeOf(@TypeOf(self.slot_map_host)),
+                stream,
+            ));
+        }
+    }
+
+    pub fn layer_slot_map_dev(self: *const DecodeCache, layer: u32) ?[*]const i32 {
+        if (!self.active or self.slot_map_dev == null) return null;
+        return self.slot_map_dev.? + @as(usize, layer) * constants.expert_count;
+    }
+
+    fn load_prior(self: *DecodeCache, path: []const u8) void {
+        var buf: [1024]u8 = undefined;
+        if (path.len >= buf.len) return;
+        @memcpy(buf[0..path.len], path);
+        buf[path.len] = 0;
+        const fd = tiger.open(@ptrCast(buf[0..path.len :0]), tiger.O_RDONLY);
+        if (fd < 0) return;
+        defer _ = tiger.close(fd);
+        var raw: [constants.layer_count * constants.expert_count]u64 = undefined;
+        const need = @sizeOf(@TypeOf(raw));
+        const got = tiger.read(fd, @ptrCast(&raw), need);
+        if (got != need) return;
+        var l: u32 = 0;
+        while (l < constants.layer_count) : (l += 1) {
+            var sum: f64 = 0.0;
+            var e: u32 = 0;
+            while (e < constants.expert_count) : (e += 1) {
+                sum += @floatFromInt(raw[l * constants.expert_count + e]);
+            }
+            if (sum <= 0.0) sum = 1.0;
+            e = 0;
+            while (e < constants.expert_count) : (e += 1) {
+                self.prior[l][e] = @floatCast(@as(f64, @floatFromInt(raw[l * constants.expert_count + e])) / sum);
+            }
+        }
+        self.has_prior = true;
+    }
+
+    fn plan_assignments(self: *DecodeCache, w: *const weights_mod.ModelWeights) void {
+        const Cand = struct { score: f32, layer: u8, expert: u8 };
+        var cands: [constants.layer_count * constants.expert_count]Cand = undefined;
+        var n: usize = 0;
+        var l: u32 = 0;
+        while (l < constants.layer_count) : (l += 1) {
+            if (w.layers[l].on_host == 0) continue;
+            var e: u32 = 0;
+            while (e < constants.expert_count) : (e += 1) {
+                // Slight tie-breaker across layers so without a prior, slots spread evenly across all host layers
+                const sc = if (self.has_prior) self.prior[l][e] else (1.0 - @as(f32, @floatFromInt(e)) * 0.001 - @as(f32, @floatFromInt(l)) * 0.00001);
+                cands[n] = .{ .score = sc, .layer = @intCast(l), .expert = @intCast(e) };
+                n += 1;
+            }
+        }
+        std.sort.pdq(Cand, cands[0..n], {}, struct {
+            fn gt(_: void, a: Cand, b: Cand) bool {
+                return a.score > b.score;
+            }
+        }.gt);
+
+        // Reset slot_map_host to -1
+        for (&self.slot_map_host) |*row| @memset(row, -1);
+
+        // Highest-ranked experts go into persistent Bank B first (never evicted by prefill!)
+        var idx: usize = 0;
+        for (self.assign_b, 0..) |*slot, i| {
+            if (idx >= n) break;
+            const c = cands[idx];
+            slot.* = .{ .layer = c.layer, .expert = c.expert };
+            self.slot_map_host[c.layer][c.expert] = moe_bank2_tag | @as(i32, @intCast(i));
+            idx += 1;
+        }
+        for (self.assign_a, 0..) |*slot, i| {
+            if (idx >= n) break;
+            const c = cands[idx];
+            slot.* = .{ .layer = c.layer, .expert = c.expert };
+            self.slot_map_host[c.layer][c.expert] = @intCast(i);
+            idx += 1;
+        }
+    }
+};
+
+fn bank_total_bytes(n_slots: u32) u64 {
+    const n: u64 = n_slots;
+    return tiger.align_up_u64(n * constants.expert_w13_code_stride, 256) +
+        tiger.align_up_u64(n * constants.expert_w13_scale_stride, 256) +
+        tiger.align_up_u64(n * 2 * 4, 256) +
+        tiger.align_up_u64(n * constants.expert_w2_code_stride, 256) +
+        tiger.align_up_u64(n * constants.expert_w2_scale_stride, 256) +
+        tiger.align_up_u64(n * 4, 256);
+}
+
+fn partition_bank(
+    base: [*]u8,
+    n_slots: u32,
+    w13_c: *?[*]u8,
+    w13_s: *?[*]u8,
+    es13: *?[*]f32,
+    w2_c: *?[*]u8,
+    w2_s: *?[*]u8,
+    es2: *?[*]f32,
+) void {
+    const n: u64 = n_slots;
+    var off: u64 = 0;
+    w13_c.* = base + @as(usize, @intCast(off));
+    off += tiger.align_up_u64(n * constants.expert_w13_code_stride, 256);
+    w13_s.* = base + @as(usize, @intCast(off));
+    off += tiger.align_up_u64(n * constants.expert_w13_scale_stride, 256);
+    es13.* = @ptrCast(@alignCast(base + @as(usize, @intCast(off))));
+    off += tiger.align_up_u64(n * 2 * 4, 256);
+    w2_c.* = base + @as(usize, @intCast(off));
+    off += tiger.align_up_u64(n * constants.expert_w2_code_stride, 256);
+    w2_s.* = base + @as(usize, @intCast(off));
+    off += tiger.align_up_u64(n * constants.expert_w2_scale_stride, 256);
+    es2.* = @ptrCast(@alignCast(base + @as(usize, @intCast(off))));
+}
+
+fn copy_expert_to_slot(
+    w: *const weights_mod.ModelWeights,
+    layer: u8,
+    expert: u8,
+    slot: u32,
+    dst_w13_c: [*]u8,
+    dst_w13_s: [*]u8,
+    dst_es13: [*]f32,
+    dst_w2_c: [*]u8,
+    dst_w2_s: [*]u8,
+    dst_es2: [*]f32,
+    stream: ?*anyopaque,
+) void {
+    const e: usize = expert;
+    const s: usize = slot;
+    const w13c_src = w.host_w13_c[layer].? + e * @as(usize, @intCast(constants.expert_w13_code_stride));
+    const w13s_src = w.host_w13_s[layer].? + e * @as(usize, @intCast(constants.expert_w13_scale_stride));
+    const es13_src = w.host_es13[layer].? + e * 2;
+    const w2c_src = w.host_w2_c[layer].? + e * @as(usize, @intCast(constants.expert_w2_code_stride));
+    const w2s_src = w.host_w2_s[layer].? + e * @as(usize, @intCast(constants.expert_w2_scale_stride));
+    const es2_src = w.host_es2[layer].? + e;
+
+    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(dst_w13_c + s * @as(usize, @intCast(constants.expert_w13_code_stride))), @ptrCast(w13c_src), @intCast(constants.expert_w13_code_stride), stream));
+    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(dst_w13_s + s * @as(usize, @intCast(constants.expert_w13_scale_stride))), @ptrCast(w13s_src), @intCast(constants.expert_w13_scale_stride), stream));
+    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(dst_es13 + s * 2), @ptrCast(es13_src), 8, stream));
+    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(dst_w2_c + s * @as(usize, @intCast(constants.expert_w2_code_stride))), @ptrCast(w2c_src), @intCast(constants.expert_w2_code_stride), stream));
+    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(dst_w2_s + s * @as(usize, @intCast(constants.expert_w2_scale_stride))), @ptrCast(w2s_src), @intCast(constants.expert_w2_scale_stride), stream));
+    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(dst_es2 + s), @ptrCast(es2_src), 4, stream));
+}
