@@ -1,0 +1,250 @@
+// squid-qwen4 — TigerStyle Zig + CUDA + AVX-512 VNNI Inference Engine for Qwen/Qwen4-35B-A3B.
+const std = @import("std");
+const constants = @import("constants.zig");
+const cuda = @import("cuda.zig");
+const engine_mod = @import("engine.zig");
+const server_mod = @import("server.zig");
+const tiger = @import("../tiger.zig");
+const tokenizer_mod = @import("tokenizer.zig");
+const weights_mod = @import("weights.zig");
+
+pub fn main(init: std.process.Init.Minimal) u8 {
+    const argv = init.args.vector;
+    if (argv.len < 3) {
+        print_usage();
+        return 1;
+    }
+
+    const cmd = std.mem.span(argv[1]);
+    const model_dir = std.mem.span(argv[2]);
+
+    var mode_str: []const u8 = "nvfp4";
+    var kv_str: []const u8 = "q4";
+    var host: []const u8 = "127.0.0.1";
+    var model_name: []const u8 = "qwen4-35b-a3b";
+    var prompt_text: []const u8 = "Write a concise Python function to compute the nth Fibonacci number.";
+    var prompt_file: []const u8 = "";
+    var effort: []const u8 = "high";
+    var prior_path: []const u8 = "";
+    var port: u16 = 8080;
+    var ctx: u32 = 65536;
+    var max_tokens: u32 = if (std.mem.eql(u8, cmd, "serve")) 16384 else 128;
+    var runs: u32 = 3;
+    var temp: f32 = if (std.mem.eql(u8, cmd, "serve")) 1.0 else 0.0;
+    var top_p: f32 = 0.95;
+    var top_k: i32 = 20;
+    var embed_host: bool = true;
+    var kv_basin: bool = false;
+    var load_mtp: bool = false;
+    var enable_ple: bool = true;
+    var raw_prompt: bool = false;
+
+    var i: usize = 3;
+    while (i < argv.len) : (i += 1) {
+        const a = std.mem.span(argv[i]);
+        if (std.mem.eql(u8, a, "--mode") and i + 1 < argv.len) { i += 1; mode_str = std.mem.span(argv[i]); }
+        else if (std.mem.eql(u8, a, "--kv") and i + 1 < argv.len) { i += 1; kv_str = std.mem.span(argv[i]); }
+        else if (std.mem.eql(u8, a, "--ctx") and i + 1 < argv.len) { i += 1; ctx = std.fmt.parseInt(u32, std.mem.span(argv[i]), 10) catch 65536; }
+        else if (std.mem.eql(u8, a, "--max-tokens") and i + 1 < argv.len) { i += 1; max_tokens = std.fmt.parseInt(u32, std.mem.span(argv[i]), 10) catch 128; }
+        else if (std.mem.eql(u8, a, "--runs") and i + 1 < argv.len) { i += 1; runs = std.fmt.parseInt(u32, std.mem.span(argv[i]), 10) catch 3; }
+        else if (std.mem.eql(u8, a, "--prompt") and i + 1 < argv.len) { i += 1; prompt_text = std.mem.span(argv[i]); }
+        else if (std.mem.eql(u8, a, "--prompt-file") and i + 1 < argv.len) { i += 1; prompt_file = std.mem.span(argv[i]); }
+        else if (std.mem.eql(u8, a, "--effort") and i + 1 < argv.len) { i += 1; effort = std.mem.span(argv[i]); }
+        else if (std.mem.eql(u8, a, "--prior") and i + 1 < argv.len) { i += 1; prior_path = std.mem.span(argv[i]); }
+        else if (std.mem.eql(u8, a, "--host") and i + 1 < argv.len) { i += 1; host = std.mem.span(argv[i]); }
+        else if (std.mem.eql(u8, a, "--port") and i + 1 < argv.len) { i += 1; port = std.fmt.parseInt(u16, std.mem.span(argv[i]), 10) catch 8080; }
+        else if (std.mem.eql(u8, a, "--model-name") and i + 1 < argv.len) { i += 1; model_name = std.mem.span(argv[i]); }
+        else if (std.mem.eql(u8, a, "--temp") and i + 1 < argv.len) { i += 1; temp = std.fmt.parseFloat(f32, std.mem.span(argv[i])) catch 0.0; }
+        else if (std.mem.eql(u8, a, "--top-p") and i + 1 < argv.len) { i += 1; top_p = std.fmt.parseFloat(f32, std.mem.span(argv[i])) catch 0.95; }
+        else if (std.mem.eql(u8, a, "--top-k") and i + 1 < argv.len) { i += 1; top_k = std.fmt.parseInt(i32, std.mem.span(argv[i]), 10) catch 20; }
+        else if (std.mem.eql(u8, a, "--kv-basin")) { kv_basin = true; }
+        else if (std.mem.eql(u8, a, "--embed-vram")) { embed_host = false; }
+        else if (std.mem.eql(u8, a, "--mtp")) { load_mtp = true; }
+        else if (std.mem.eql(u8, a, "--no-ple")) { enable_ple = false; }
+        else if (std.mem.eql(u8, a, "--raw")) { raw_prompt = true; }
+    }
+
+    const qmode: constants.QuantMode = if (std.mem.eql(u8, mode_str, "exact")) .exact
+        else if (std.mem.eql(u8, mode_str, "fp8")) .fp8
+        else .nvfp4;
+    const kv_fmt: constants.KVFormat = if (std.mem.eql(u8, kv_str, "bf16")) .bf16
+        else if (std.mem.eql(u8, kv_str, "fp8")) .fp8
+        else .q4;
+
+    tiger.assert_cuda(cuda.q4_cuda_set_device(0));
+
+    const runtime_reserve = engine_mod.Engine.predict_runtime_vram_bytes(ctx, kv_fmt, kv_basin, load_mtp);
+    var weights: weights_mod.ModelWeights = .{};
+    if (!weights.load(model_dir, qmode, embed_host, load_mtp, enable_ple, runtime_reserve)) {
+        return 1;
+    }
+    defer weights.deinit();
+
+    var tok: tokenizer_mod.Tokenizer = .{};
+    if (!tok.load(model_dir)) {
+        return 1;
+    }
+    defer tok.deinit();
+
+    var eng: engine_mod.Engine = .{};
+    eng.init(&weights, ctx, kv_fmt, kv_basin, true, prior_path);
+    defer eng.deinit();
+
+    if (std.mem.eql(u8, cmd, "serve")) {
+        server_mod.run_server(&eng, &tok, .{
+            .host = host,
+            .port = port,
+            .model_name = model_name,
+            .default_effort = effort,
+            .default_temperature = temp,
+            .default_top_p = top_p,
+            .default_top_k = top_k,
+            .default_max_tokens = max_tokens,
+        });
+        return 0;
+    }
+
+    // Encode prompt (optionally loaded from --prompt-file for long-context / needle tests)
+    var prompt_file_buf: []u8 = &.{};
+    defer if (prompt_file_buf.len > 0) tiger.free_host_slice(u8, prompt_file_buf);
+    if (prompt_file.len > 0) {
+        var pbuf: [1024]u8 = undefined;
+        tiger.assert(prompt_file.len < pbuf.len);
+        @memcpy(pbuf[0..prompt_file.len], prompt_file);
+        pbuf[prompt_file.len] = 0;
+        const fd = tiger.open(@ptrCast(pbuf[0..prompt_file.len :0]), tiger.O_RDONLY, @as(u32, 0));
+        if (fd < 0) {
+            tiger.print_stderr("[main] failed to open --prompt-file {s}\n", .{prompt_file});
+            return 1;
+        }
+        defer _ = tiger.close(fd);
+        const fsize = tiger.lseek(fd, 0, tiger.SEEK_END);
+        tiger.assert(fsize > 0);
+        _ = tiger.lseek(fd, 0, tiger.SEEK_SET);
+        prompt_file_buf = tiger.alloc_host_zeroed(u8, @intCast(fsize));
+        tiger.assert(tiger.read_fd_exact(fd, prompt_file_buf));
+        prompt_text = prompt_file_buf;
+    }
+
+    var scratch = tokenizer_mod.TokenizerScratch.init();
+    defer scratch.deinit();
+    const prompt_ids = tiger.alloc_host_zeroed(i32, @max(@as(usize, 131_072), @as(usize, ctx)));
+    defer tiger.free_host_slice(i32, prompt_ids);
+    var n_prompt: usize = 0;
+    if (raw_prompt) {
+        tok.encode_segment(prompt_text, true, &scratch, prompt_ids, &n_prompt);
+    } else {
+        const msgs = [_]tokenizer_mod.Tokenizer.ChatMessage{
+            .{ .role = "user", .content = prompt_text },
+        };
+        n_prompt = tok.render_chat_tokens(&msgs, effort, true, &scratch, prompt_ids);
+    }
+
+    const PrintCtx = struct {
+        tok: *const tokenizer_mod.Tokenizer,
+        print: bool,
+        fn cb(raw: *anyopaque, id: i32) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.print) {
+                const s = self.tok.token_bytes(id);
+                if (s.len > 0) _ = tiger.write(1, s.ptr, s.len);
+            }
+            return true;
+        }
+    };
+
+    if (std.mem.eql(u8, cmd, "generate")) {
+        var pctx: PrintCtx = .{ .tok = &tok, .print = true };
+        const st = eng.generate(
+            prompt_ids[0..n_prompt],
+            max_tokens,
+            .{ .temperature = temp, .top_p = top_p, .top_k = top_k },
+            tok.id_im_end,
+            @ptrCast(&pctx),
+            PrintCtx.cb,
+        );
+        const dtps = if (st.decode_ms > 0.0) (@as(f64, @floatFromInt(st.generated_tokens)) * 1000.0 / st.decode_ms) else 0.0;
+        const ptps = if (st.prefill_ms > 0.0) (@as(f64, @floatFromInt(st.prompt_tokens)) * 1000.0 / st.prefill_ms) else 0.0;
+        tiger.print_stdout("\n\n[stats] prompt={d} tok ({d:.1} ms, {d:.1} tok/s) | gen={d} tok ({d:.1} ms, {d:.2} tok/s)\n", .{
+            st.prompt_tokens, st.prefill_ms, ptps, st.generated_tokens, st.decode_ms, dtps,
+        });
+        return 0;
+    }
+
+    if (std.mem.eql(u8, cmd, "longctx")) {
+        const sweep = [_]u32{ 1024, 8192, 32768, 65536 };
+        var pctx: PrintCtx = .{ .tok = &tok, .print = false };
+        const synth = tiger.alloc_host_zeroed(i32, ctx);
+        defer tiger.free_host_slice(i32, synth);
+        for (synth, 0..) |*t, idx| t.* = @intCast(1000 + (idx % 4096));
+        for (sweep) |plen| {
+            if (plen + 64 > ctx) break;
+            eng.reset_state();
+            const st = eng.generate(synth[0..plen], 64, .{ .temperature = 0.0 }, tok.id_im_end, @ptrCast(&pctx), PrintCtx.cb);
+            const ptps = if (st.prefill_ms > 0.0) (@as(f64, @floatFromInt(st.prompt_tokens)) * 1000.0 / st.prefill_ms) else 0.0;
+            const dtps = if (st.decode_ms > 0.0) (@as(f64, @floatFromInt(st.generated_tokens)) * 1000.0 / st.decode_ms) else 0.0;
+            tiger.print_stdout("[longctx ctx={d:6}] prefill={d:7.1} ms ({d:6.1} tok/s) | decode={d:6.1} ms ({d:5.2} tok/s)\n", .{
+                plen, st.prefill_ms, ptps, st.decode_ms, dtps,
+            });
+        }
+        return 0;
+    }
+
+    if (std.mem.eql(u8, cmd, "bench")) {
+        var pctx: PrintCtx = .{ .tok = &tok, .print = false };
+        var r: u32 = 0;
+        while (r < runs) : (r += 1) {
+            eng.reset_state();
+            const st = eng.generate(
+                prompt_ids[0..n_prompt],
+                max_tokens,
+                .{ .temperature = 0.0 },
+                tok.id_im_end,
+                @ptrCast(&pctx),
+                PrintCtx.cb,
+            );
+            const dtps = if (st.decode_ms > 0.0) (@as(f64, @floatFromInt(st.generated_tokens)) * 1000.0 / st.decode_ms) else 0.0;
+            const ptps = if (st.prefill_ms > 0.0) (@as(f64, @floatFromInt(st.prompt_tokens)) * 1000.0 / st.prefill_ms) else 0.0;
+            var ple_toks: u64 = 0;
+            var ple_wait_ns: u64 = 0;
+            cuda.qwen4_ple_stats(&ple_toks, &ple_wait_ns);
+            var cpu_reqs: u64 = 0;
+            var cpu_busy_ns: u64 = 0;
+            var cpu_max_ns: u64 = 0;
+            cuda.q4_cpu_moe_stats(&cpu_reqs, &cpu_busy_ns, &cpu_max_ns);
+            tiger.print_stdout(
+                "[bench run {d}/{d}] prompt={d} ({d:.1}ms, {d:.1} tok/s) | gen={d} ({d:.1}ms, {d:.2} tok/s) | ple_wait={d:.2}ms | cpu_moe_avg={d:.1}us\n",
+                .{
+                    r + 1, runs, st.prompt_tokens, st.prefill_ms, ptps,
+                    st.generated_tokens, st.decode_ms, dtps,
+                    @as(f64, @floatFromInt(ple_wait_ns)) / 1e6,
+                    if (cpu_reqs > 0) (@as(f64, @floatFromInt(cpu_busy_ns)) / @as(f64, @floatFromInt(cpu_reqs)) / 1e3) else 0.0,
+                },
+            );
+        }
+        return 0;
+    }
+
+    print_usage();
+    return 1;
+}
+
+fn print_usage() void {
+    tiger.print_stderr(
+        \\Usage: squid-qwen4 <generate|bench|longctx|serve> <packed_model_dir> [options]
+        \\  --mode <nvfp4|fp8|exact>   Dense quantization mode (default: nvfp4)
+        \\  --kv <q4|fp8|bf16>         QSA KV cache precision (default: q4)
+        \\  --kv-basin                 BasinQSA: keep cold QSA KV in mapped pinned RAM (256K-1M on 8 GB!)
+        \\  --ctx <N>                  Max context tokens (default: 65536)
+        \\  --max-tokens <N>           Max generated tokens (default: 128, serve: 16384)
+        \\  --effort <xhigh|high|low|off> Qwen4 reasoning effort (default: high)
+        \\  --prompt <TEXT>            Prompt for generate/bench
+        \\  --prompt-file <PATH>       Load prompt text from file (for long-context / needle tests)
+        \\  --raw                      Skip chat template wrapper
+        \\  --no-ple                   Disable NVMe PLE table (ablation/testing)
+        \\  --mtp                      Load native 1-layer MTP weights
+        \\  --prior <PATH>             Routing prior binary for decode cache
+        \\  --host <ADDR> --port <P>   HTTP server bind address (default: 127.0.0.1:8080)
+        \\
+    , .{});
+}

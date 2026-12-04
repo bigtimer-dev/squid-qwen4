@@ -1,0 +1,258 @@
+// C ABI bindings to cuda/qwen4/*, cpu/cpu_moe_qwen4.c, and cpu/ple_reader.c.
+const constants = @import("constants.zig");
+
+pub const CLinearWeight = extern struct {
+    kind: u8 = 0,
+    rows: i32 = 0,
+    cols: i32 = 0,
+    data: ?*const anyopaque = null,
+    scales: ?[*]const u8 = null,
+    row_scales: ?[*]const f32 = null,
+    global_scale: f32 = 1.0,
+};
+
+pub const CExpertBank = extern struct {
+    rows: i32 = 0,
+    cols: i32 = 0,
+    data: ?[*]const u8 = null,
+    scales: ?[*]const u8 = null,
+    expert_scales: ?[*]const f32 = null,
+};
+
+pub const CHyperConnWeights = extern struct {
+    hc_norm: ?*const anyopaque = null,
+    down: CLinearWeight = .{},
+    up: CLinearWeight = .{},
+    inject: ?*const anyopaque = null,
+};
+
+pub const CGdnWeights = extern struct {
+    in_proj_qkv: CLinearWeight = .{},
+    in_proj_z: CLinearWeight = .{},
+    in_proj_a: ?*const anyopaque = null,
+    in_proj_b: ?*const anyopaque = null,
+    conv1d: ?*const anyopaque = null,
+    a_log: ?[*]const f32 = null,
+    dt_bias: ?[*]const f32 = null,
+    norm: ?*const anyopaque = null,
+    out_proj: CLinearWeight = .{},
+};
+
+pub const CQsaWeights = extern struct {
+    q_proj: CLinearWeight = .{},
+    k_proj: CLinearWeight = .{},
+    v_proj: CLinearWeight = .{},
+    o_proj: CLinearWeight = .{},
+    q_norm: ?*const anyopaque = null,
+    k_norm: ?*const anyopaque = null,
+    idx_qk_proj: ?*const anyopaque = null,
+    idx_q_norm: ?*const anyopaque = null,
+    idx_k_norm: ?*const anyopaque = null,
+};
+
+pub const CPleLayerWeights = extern struct {
+    key_proj: ?*const anyopaque = null,
+    value_proj: ?*const anyopaque = null,
+    norm_key: ?*const anyopaque = null,
+    norm_query: ?*const anyopaque = null,
+    norm_conv: ?*const anyopaque = null,
+    conv1d: ?*const anyopaque = null,
+};
+
+pub const CLayerWeights = extern struct {
+    is_full_attn: u8 = 0,
+    on_host: u8 = 0,
+    attn_hc: CHyperConnWeights = .{},
+    mlp_hc: CHyperConnWeights = .{},
+    gdn: CGdnWeights = .{},
+    qsa: CQsaWeights = .{},
+    router_w: ?*const anyopaque = null,
+    shared_gate: CLinearWeight = .{},
+    shared_up: CLinearWeight = .{},
+    shared_down: CLinearWeight = .{},
+    shared_s_gate: ?*const anyopaque = null,
+    w13: CExpertBank = .{},
+    w2: CExpertBank = .{},
+};
+
+pub const CMtpWeights = extern struct {
+    loaded: u8 = 0,
+    pre_fc_norm_embed: ?*const anyopaque = null,
+    pre_fc_norm_hidden: ?*const anyopaque = null,
+    fc_embed: CLinearWeight = .{},
+    fc_hidden: CLinearWeight = .{},
+    layer: CLayerWeights = .{},
+    final_hc: CHyperConnWeights = .{},
+};
+
+pub const CSampleConfig = extern struct {
+    inv_temp: f32 = 0.0,
+    top_p: f32 = 0.95,
+    top_k: i32 = 0,
+    pad: u32 = 0,
+    seed: u64 = 0,
+};
+
+pub const Qwen4PleConfig = extern struct {
+    layer_multipliers: [3]i64 = .{ 0, 0, 0 },
+    head_vocab_sizes: [16]i64 = @splat(0),
+    head_offsets: [16]i64 = @splat(0),
+    total_rows: i64 = 0,
+    weight_scale: f32 = 1.0,
+    eos_token_id: i32 = constants.eos_token_id,
+};
+
+// ---- CUDA Runtime / Memory / Stream / Graph ----
+pub extern "c" fn q4_cuda_set_device(dev: i32) i32;
+pub extern "c" fn q4_cuda_get_mem_info(free_bytes: *u64, total_bytes: *u64) i32;
+pub extern "c" fn q4_cuda_malloc(ptr: *?*anyopaque, bytes: usize) i32;
+pub extern "c" fn q4_cuda_free(ptr: *anyopaque) i32;
+pub extern "c" fn q4_cuda_malloc_host_pinned(ptr: *?*anyopaque, bytes: usize, flags: u32) i32;
+pub extern "c" fn q4_cuda_free_host(ptr: *anyopaque) i32;
+pub extern "c" fn q4_cuda_host_get_device_pointer(dev_ptr: *?*anyopaque, host_ptr: *anyopaque) i32;
+pub extern "c" fn q4_cuda_malloc_host_thp(host_ptr: *?*anyopaque, dev_ptr: *?*anyopaque, bytes: usize) i32;
+pub extern "c" fn q4_cuda_free_host_thp(host_ptr: *anyopaque, bytes: usize) i32;
+pub extern "c" fn q4_cuda_memcpy_h2d(dst: *anyopaque, src: *const anyopaque, bytes: usize) i32;
+pub extern "c" fn q4_cuda_memcpy_d2h(dst: *anyopaque, src: *const anyopaque, bytes: usize) i32;
+pub extern "c" fn q4_cuda_memcpy_h2d_async(dst: *anyopaque, src: *const anyopaque, bytes: usize, stream: ?*anyopaque) i32;
+pub extern "c" fn q4_cuda_memcpy_d2h_async(dst: *anyopaque, src: *const anyopaque, bytes: usize, stream: ?*anyopaque) i32;
+pub extern "c" fn q4_cuda_memcpy_d2d_async(dst: *anyopaque, src: *const anyopaque, bytes: usize, stream: ?*anyopaque) i32;
+pub extern "c" fn q4_cuda_memset_async(dst: *anyopaque, val: i32, bytes: usize, stream: ?*anyopaque) i32;
+pub extern "c" fn q4_cuda_stream_create(stream: *?*anyopaque) i32;
+pub extern "c" fn q4_cuda_stream_destroy(stream: *anyopaque) i32;
+pub extern "c" fn q4_cuda_stream_sync(stream: *anyopaque) i32;
+pub extern "c" fn q4_cuda_device_sync() i32;
+pub extern "c" fn q4_cuda_event_create(ev: *?*anyopaque) i32;
+pub extern "c" fn q4_cuda_event_destroy(ev: *anyopaque) i32;
+pub extern "c" fn q4_cuda_event_record(ev: *anyopaque, stream: ?*anyopaque) i32;
+pub extern "c" fn q4_cuda_event_query(ev: *anyopaque) i32;
+pub extern "c" fn q4_cuda_stream_wait_event(stream: ?*anyopaque, ev: *anyopaque) i32;
+pub extern "c" fn q4_cuda_graph_begin_capture(stream: *anyopaque) i32;
+pub extern "c" fn q4_cuda_graph_end_capture(stream: *anyopaque, graph_out: *?*anyopaque) i32;
+pub extern "c" fn q4_cuda_graph_instantiate(exec_out: *?*anyopaque, graph: *anyopaque) i32;
+pub extern "c" fn q4_cuda_graph_launch(exec: *anyopaque, stream: *anyopaque) i32;
+pub extern "c" fn q4_cuda_graph_destroy(graph: *anyopaque) i32;
+pub extern "c" fn q4_cuda_graph_exec_destroy(exec: *anyopaque) i32;
+
+// ---- Packers ----
+pub extern "c" fn q4_pack_bf16_to_fp8(src_bf16: *const anyopaque, dst_fp8: *anyopaque, dst_row_scales: [*]f32, rows: i32, cols: i32) void;
+pub extern "c" fn q4_pack_bf16_to_nvfp4(src_bf16: *const anyopaque, dst_u8: *anyopaque, dst_scales: [*]u8, d_amax: *f32, rows: i32, cols: i32) f32;
+pub extern "c" fn q4_convert_bf16_to_f32(src_bf16: *const anyopaque, dst_f32: [*]f32, n: i32, stream: ?*anyopaque) void;
+
+// ---- Forward Kernels ----
+pub extern "c" fn q4_embed_init_hc(embed_bf16: *const anyopaque, token_ids: [*]const i32, hc_state: [*]f32, B: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_f32_to_f16(src: [*]const f32, dst_f16: *anyopaque, n: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_linear_forward(w: *const CLinearWeight, x_f16: *const anyopaque, y_f32: [*]f32, scratch_f16: ?*anyopaque, B: i32, add_residual: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_linear_bf16_raw(w_bf16: *const anyopaque, x_f16: *const anyopaque, y_f32: [*]f32, N: i32, K: i32, B: i32, add_residual: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_sample_logits(logits: [*]const f32, cfg_dev: ?*const CSampleConfig, out_tokens: [*]i32, B: i32, vocab_size: i32, stream: ?*anyopaque) void;
+
+pub extern "c" fn q4_hc_pre_mix(
+    hc: *const CHyperConnWeights, H_in: [*]const f32, h_norm_f16: *anyopaque,
+    mid_f32: [*]f32, mid_f16: *anyopaque, up_f32: [*]f32, x_out_f16: *anyopaque,
+    inj_out_f32: ?[*]f32, gemm_scratch: ?*anyopaque, B: i32, stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_hc_post_combine(H_inout: [*]f32, block_out: [*]const f32, inj_weights: [*]const f32, B: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_ple_layer_forward(
+    ple: *const CPleLayerWeights, ple_emb_f16: *const anyopaque, H_inout: [*]f32,
+    conv_state_f32: [*]f32, scratch_f32: [*]f32, B: i32, stream: ?*anyopaque,
+) void;
+
+pub extern "c" fn q4_gdn_conv1d_silu(qkv_in: [*]const f32, conv_w_bf16: *const anyopaque, conv_state_f32: [*]f32, qkv_out: [*]f32, B: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_gdn_compute_gates(a_in: [*]const f32, b_in: [*]const f32, a_log: [*]const f32, dt_bias: [*]const f32, g_out: [*]f32, beta_out: [*]f32, B: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_gdn_step(
+    qkv_conv: [*]const f32, g_in: [*]const f32, beta_in: [*]const f32, z_in: [*]const f32,
+    norm_w_bf16: *const anyopaque, ssm_state_f32: [*]f32, out_f16: *anyopaque,
+    scratch_f32: [*]f32, B: i32, stream: ?*anyopaque,
+) void;
+
+pub extern "c" fn q4_qsa_prep_store_kv(
+    q_gate_in: [*]const f32, k_in: [*]const f32, v_in: [*]const f32,
+    q_norm_bf16: *const anyopaque, k_norm_bf16: *const anyopaque,
+    q_out: [*]f32, gate_out: [*]f32,
+    k_cache: *anyopaque, v_cache: *anyopaque, k_scales: ?*anyopaque, v_scales: ?*anyopaque,
+    pos_dev: ?*const i32, pos_host: i32, B: i32, kv_format: i32, stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_qsa_indexer_and_select(
+    idx_qk_in: [*]const f32, q_norm_bf16: *const anyopaque, k_norm_bf16: *const anyopaque,
+    idx_tail_k: [*]f32, idx_tail_pos: [*]i32,
+    idx_k_pool_fp8: *anyopaque, idx_k_pool_scales: [*]f32,
+    scores_scratch: [*]f32, topk_blocks_out: [*]i32,
+    pos_dev: ?*const i32, pos_host: i32, B: i32, max_blocks: i32, stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_qsa_attention(
+    q_in: [*]const f32, gate_in: [*]const f32,
+    k_cache: *const anyopaque, v_cache: *const anyopaque,
+    k_scales: ?*const anyopaque, v_scales: ?*const anyopaque,
+    topk_blocks: [*]const i32, pos_dev: ?*const i32, pos_host: i32, B: i32, kv_format: i32,
+    o_gated_f16: *anyopaque, split_scratch: ?[*]f32, stream: ?*anyopaque,
+) void;
+
+pub extern "c" fn q4_moe_router_topk8(router_w_bf16: *const anyopaque, x_f16: *const anyopaque, topk_ids: [*]i32, topk_wts: [*]f32, B: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_moe_shared_expert(
+    w_gate: *const CLinearWeight, w_up: *const CLinearWeight, w_down: *const CLinearWeight,
+    w_sgate_bf16: *const anyopaque, x_f16: *const anyopaque,
+    act_f32: [*]f32, act_f16: *anyopaque, y_out_f32: [*]f32,
+    gemm_scratch: ?*anyopaque, B: i32, stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_moe_gpu_experts(
+    w13: *const CExpertBank, w2: *const CExpertBank,
+    x_f16: *const anyopaque, topk_ids: [*]const i32, topk_wts: [*]const f32,
+    slot_map: ?[*]const i32,
+    cache_w13_a: ?[*]const u8, cache_s13_a: ?[*]const u8, cache_es13_a: ?[*]const f32,
+    cache_w2_a: ?[*]const u8, cache_s2_a: ?[*]const u8, cache_es2_a: ?[*]const f32,
+    cache_w13_b: ?[*]const u8, cache_s13_b: ?[*]const u8, cache_es13_b: ?[*]const f32,
+    cache_w2_b: ?[*]const u8, cache_s2_b: ?[*]const u8, cache_es2_b: ?[*]const f32,
+    act_scratch: ?[*]f32, act_f16_scratch: *anyopaque, y_out_f32: [*]f32,
+    B: i32, add_to_out: i32, stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_moe_cpu_post(
+    x_f16: *const anyopaque, topk_ids: [*]const i32, topk_wts: [*]const f32,
+    slot_map: ?[*]const i32, sh_dev: *anyopaque, seq_ctr_dev: *u32,
+    layer: i32, B: i32, stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_moe_cpu_wait_add(
+    sh_dev: *anyopaque, seq_ctr_dev: *const u32, y_inout_f32: [*]f32,
+    err_dev: *i32, B: i32, stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_moe_prefill_staged(
+    w13_bank: *const CExpertBank, w2_bank: *const CExpertBank,
+    x_f16: *const anyopaque, topk_ids: [*]const i32, topk_wts: [*]const f32,
+    stage_vram: *anyopaque, stage_bytes: usize, y_out_f32: [*]f32,
+    B: i32, is_on_host: i32, compute_stream: ?*anyopaque, copy_stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_route_trace_accum(topk_ids: [*]const i32, counts_dev: [*]u32, B: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_advance_pos(pos_dev: *i32, delta: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_mtp_fuse_inputs(
+    embed_bf16: *const anyopaque, next_tok_dev: [*]const i32, last_hidden: [*]const f32,
+    norm_e_bf16: *const anyopaque, norm_h_bf16: *const anyopaque,
+    fc_embed: *const CLinearWeight, fc_hidden: *const CLinearWeight,
+    scratch_f16: *anyopaque, H_mtp_out: [*]f32, B: i32, stream: ?*anyopaque,
+) void;
+
+// ---- CPU AVX-512 VNNI MoE ----
+pub extern "c" fn q4_cpu_moe_available() i32;
+pub extern "c" fn q4_cpu_moe_set_layer(
+    layer: i32,
+    w13_codes: [*]const u8, w13_scales: [*]const u8, es13_pair: [*]const f32,
+    w2_codes: [*]const u8, w2_scales: [*]const u8, es2: [*]const f32,
+) void;
+pub extern "c" fn q4_cpu_moe_set_expert(
+    layer: i32, expert: i32,
+    w13_codes: [*]const u8, w13_scales: [*]const u8, es_gate: f32, es_up: f32,
+    w2_codes: [*]const u8, w2_scales: [*]const u8, es2: f32,
+) void;
+pub extern "c" fn q4_cpu_moe_start(shared_host: *anyopaque, n_threads: i32, cpus: ?[*]const i32) i32;
+pub extern "c" fn q4_cpu_moe_kick() void;
+pub extern "c" fn q4_cpu_moe_stop() void;
+pub extern "c" fn q4_cpu_moe_stats(requests: *u64, busy_ns: *u64, max_ns: *u64) void;
+pub extern "c" fn q4_cpu_moe_shared_bytes() usize;
+pub extern "c" fn q4_cpu_moe_kernel_name() [*:0]const u8;
+
+// ---- NVMe Async PLE Reader ----
+pub extern "c" fn qwen4_ple_init(ple_fp8_path: [*:0]const u8, cfg: *const Qwen4PleConfig, n_prefill_threads: i32) i32;
+pub extern "c" fn qwen4_ple_close() void;
+pub extern "c" fn qwen4_ple_hash_tokens(cfg: *const Qwen4PleConfig, tokens: [*]const i32, n_tokens: i32, prev_ctx: *[2]i32, update_ctx: i32, out_rows: [*]i64) void;
+pub extern "c" fn qwen4_ple_gather_f16(tokens: [*]const i32, n_tokens: i32, prev_ctx: *[2]i32, update_ctx: i32, out_f16: [*]u16) void;
+pub extern "c" fn qwen4_ple_prefetch_start(tokens: [*]const i32, n_tokens: i32, prev_ctx: *[2]i32, update_ctx: i32, out_f16: [*]u16) void;
+pub extern "c" fn qwen4_ple_prefetch_wait() void;
+pub extern "c" fn qwen4_ple_stats(tokens_out: *u64, wait_ns_out: *u64) void;

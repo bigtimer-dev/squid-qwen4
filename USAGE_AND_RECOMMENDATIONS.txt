@@ -1,0 +1,131 @@
+================================================================================
+squid-qwen4 — Usage Guide & Recommended Settings (RTX 4060 Laptop 8 GB)
+================================================================================
+
+Target hardware:
+  MSI Thin A15 AI B8VF (or any 8 GB NVIDIA GPU + AVX-512 x86-64 laptop + NVMe)
+  - GPU:  RTX 4060 Laptop (sm_89, 8,188 MiB VRAM)
+  - CPU:  Ryzen 9 8945HS (8C/16T, AVX-512 VNNI)
+  - RAM:  32 GB DDR5 (~30 GiB usable)
+  - Disk: NVMe SSD (streams 19.07 GiB FP8 PLE table directly, 0 VRAM / 16 MiB RAM)
+  - Link: PCIe 4.0 x8 (~13.3 GB/s DMA)
+
+Supported checkpoint:
+  Qwen/Qwen4-35B-A3B packed from RadixArk/Qwen4-35B-A3B-NVFP4 via
+  tools/pack-qwen4/pack_qwen4.py into ~/Work/models/qwen4-35b-a3b-squid/:
+  - 40 layers: 30 O(1) Gated DeltaNet + 10 Qwen Sparse Attention (block-4 MQA indexer)
+  - 4-stream Hyper-Connections, 256 NVFP4 experts/layer (top-8, inter=512, 1.6875 MiB/expert)
+  - Layer-1 Per-Layer Embedding (PLE) 160M x 128 FP8 n-gram table on NVMe
+
+
+--------------------------------------------------------------------------------
+1. RECOMMENDED PRESETS (also selectable in SquidCtl)
+--------------------------------------------------------------------------------
+
+A) DAILY DRIVER — 128K VRAM Q4 KV + NVFP4 Dense + Global Top-K Cache (Recommended)
+   Best all-around speed and accuracy up to 128K context on 8 GB VRAM.
+   Keeps all 10 QSA layers' 128K Q4 KV directly in VRAM (only 680 MiB!) and
+   allocates the entire ~5.27 GiB spare VRAM to Global Top-K Bank-B caching
+   (~3,077 hottest experts across all 40 layers using the 6-domain routing prior).
+
+   Via launcher / SquidCtl:
+     MODEL=qwen4 QWEN4_MODE=nvfp4 QWEN4_KV=q4 QWEN4_EFFORT=high \
+     QWEN4_BASIN=0 QWEN4_VRAM_LAYERS=0 CTX=131072 ~/Work/models/run-squid.sh
+
+   Direct binary command:
+     SQUID_CPU_MOE=1 SQUID_CPU_MOE_KEEPALIVE=20 SQUID_QWEN4_VRAM_LAYERS=0 \
+     ./zig-out/bin/squid-qwen4 serve ~/Work/models/qwen4-35b-a3b-squid \
+       --mode nvfp4 --kv q4 --ctx 131072 --effort high \
+       --prior tools/decode-cache/qwen4-35b-a3b-routing-prior.bin \
+       --host 127.0.0.1 --port 8080
+
+   Measured (RTX 4060 Laptop 8 GB):
+     - Load time: ~17 s (1.30 GiB dense VRAM + 1.19 GiB runtime/KV + 5.27 GiB cache = 127 MiB free)
+     - Pinned RAM: 16.88 GiB experts + 0.95 GiB embed (2 MiB THP)
+     - Short decode (unseen prompts): 58–62 tok/s (60.06 tok/s unseen Go, 62.0 tok/s live API)
+     - Long-context decode (1K -> 64K): 52.57 -> 48.68 tok/s (-7.4% across 64x ctx!)
+     - Prefill: 273–376 tok/s (up to 413 tok/s on repeated contexts)
+     - 45,323-token needle-in-a-haystack (35% depth): exact PASS @ 53.92 tok/s decode
+
+B) FAST INSTANT REPLY — 128K VRAM Q4 KV + Reasoning Effort Off
+   Identical memory layout to Daily Driver, with Qwen4 thinking disabled by default
+   (`--effort off`) for instant answers, autocomplete, or non-reasoning chat.
+   Clients can still override `reasoning_effort` per request in the API payload.
+
+   Settings:
+     QWEN4_MODE=nvfp4 QWEN4_KV=q4 QWEN4_EFFORT=off QWEN4_BASIN=0 QWEN4_VRAM_LAYERS=0 CTX=131072
+
+   Measured:
+     - Live OpenAI API decode: 60–62 tok/s, zero thinking latency.
+
+C) HIGH-PRECISION — 64K BF16 KV + FP8 Dense Weights
+   Zero KV quantization loss (exact BF16 on all 10 QSA layers) + FP8 dense projections
+   (2.22 GiB dense VRAM), while still caching ~2,500+ hot NVFP4 experts in VRAM.
+
+   Settings:
+     QWEN4_MODE=fp8 QWEN4_KV=bf16 QWEN4_EFFORT=high QWEN4_BASIN=0 QWEN4_VRAM_LAYERS=0 CTX=65536
+
+   Measured:
+     - 6.5K needle-in-a-haystack: exact PASS
+     - Decode: ~42–53 tok/s depending on mode (`nvfp4 + bf16 kv`: ~53 tok/s; `fp8 + bf16 kv`: ~42 tok/s)
+
+D) ULTRA-LONG CONTEXT (256K–1M) — BasinQSA Host-Backed QSA KV
+   Moves cold QSA KV cache from VRAM into mapped pinned host RAM (`--kv-basin`),
+   keeping the 10-layer FP8 block-4 indexer in VRAM (~80 MiB @ 256K) and preserving
+   ~3,400+ cached experts in VRAM even at 256K–1M context!
+
+   Settings:
+     QWEN4_MODE=nvfp4 QWEN4_KV=q4 QWEN4_EFFORT=high QWEN4_BASIN=1 QWEN4_VRAM_LAYERS=0 CTX=262144
+
+   Recommendation:
+     - Always keep `QWEN4_BASIN=0` for `CTX <= 131072` (VRAM Q4 KV is only 680 MiB at 128K
+       and avoids PCIe reads during sparse attention).
+     - Enable `QWEN4_BASIN=1` only when you need `CTX >= 262144` (256K–1M).
+
+
+--------------------------------------------------------------------------------
+2. KEY KNOBS & ENVIRONMENT VARIABLES
+--------------------------------------------------------------------------------
+
+CLI flags (`squid-qwen4 serve <packed_model_dir>`):
+  --mode <nvfp4|fp8|exact>       Dense weight precision (default: nvfp4 = 1.30 GiB)
+  --kv <q4|fp8|bf16>             QSA KV cache precision (default: q4 = 680 MiB @ 128K)
+  --kv-basin                     Keep QSA KV in mapped pinned host RAM (for 256K–1M)
+  --ctx <N>                      Max context tokens (default: 65536; 131072 recommended)
+  --max-tokens <N>               Default max completion tokens (default: 16384 in serve)
+  --effort <xhigh|high|low|off>  Default Qwen4 reasoning effort (default: high)
+  --prior <PATH>                 Routing prior binary (tools/decode-cache/qwen4-35b-a3b-routing-prior.bin)
+  --no-ple                       Disable 19 GiB NVMe PLE table (ablation/testing only)
+  --temp <F> --top-p <F> --top-k <N>  Default sampling parameters (Qwen4 defaults: 1.0 / 0.95 / 20)
+  --host <ADDR> --port <P>       Bind address (default: 127.0.0.1:8080)
+
+Environment variables:
+  SQUID_CPU_MOE=1                Enable 8-thread AVX-512 VNNI i16 CPU MoE on CPUs 0–7
+  SQUID_CPU_MOE_KEEPALIVE=20     Hold AMD FCLK awake for 20 ms between bursts (CPU 15)
+  SQUID_QWEN4_VRAM_LAYERS=0      0 = Global Top-K Bank-B across all 40 layers (BEST with --prior!)
+                                 1..12 = pin first N full MoE layers in VRAM (best without --prior)
+  SQUID_DECODE_CACHE_N2=<N>      Override persistent Bank-B expert slot count (auto leaves ~128 MiB free)
+  SQUID_ROUTE_TRACE=<PATH>       Record expert routing counts to binary prior on clean exit
+  SQUID_ROUTE_TRACE_ACCUM=1      Accumulate into existing prior file instead of overwriting
+
+
+--------------------------------------------------------------------------------
+3. HARDWARE & OPERATING RECOMMENDATIONS
+--------------------------------------------------------------------------------
+
+1. ALWAYS use Global Top-K (`SQUID_QWEN4_VRAM_LAYERS=0`) with the routing prior:
+   With a multi-domain prior, global top-3,077 experts across all 40 layers cover ~76–92%
+   of active routing vs ~62% for pinning 10–12 whole layers (+10 tok/s faster decode).
+2. Keep `QWEN4_BASIN=0` up to 128K (`--kv q4`):
+   Because 30 of Qwen4's 40 layers are O(1) Gated DeltaNet (61.5 MiB total for ANY context),
+   only 10 GQA-8 QSA layers store KV. At 128K in Q4, all 10 layers take just 680 MiB VRAM.
+3. Only run ONE local engine at a time on 8 GB VRAM:
+   `run-squid.sh` and `SquidCtl` enforce mutual exclusion between `squid5090`,
+   `squid-qwen4`, and `llama-server`.
+4. Customizing the routing prior for your personal workload:
+   Run a normal coding/chat session with:
+     SQUID_ROUTE_TRACE=~/Work/models/qwen4-35b-a3b-routing-prior.bin SQUID_ROUTE_TRACE_ACCUM=1
+   On clean exit (`Ctrl+C` / `pkill -x squid-qwen4`), the prior updates automatically.
+5. Reclaiming disk space:
+   Once packed into ~/Work/models/qwen4-35b-a3b-squid (43.6 GiB), the original HuggingFace
+   download directory (~/Work/models/qwen4-35b-a3b-nvfp4-hf) is no longer needed.
