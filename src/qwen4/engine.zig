@@ -42,10 +42,20 @@ pub const GenerateStats = struct {
     vision_error: bool = false,
 };
 
-const prefill_chunk_max: u32 = 1024; // 1024-token chunks double PCIe MoE amortization & alias ~411 dynamic Bank-A slots!
+const prefill_chunk_max: u32 = 2048; // 2048-token chunks via disjoint scratch aliasing (halves PCIe bytes/tok, 0 extra VRAM!)
 const decode_batch_max: u32 = 8;    // Permanent B<=8 decode/tail activations (~7 MiB, never aliases Bank-A!)
 const prefill_gemm_scratch_bytes: u64 = 32 * 1024 * 1024; // 32 MiB FP16 weight tile for cuBLAS prefill
-const prefill_stage_bytes: u64 = 128 * 1024 * 1024; // 128 MiB prefill expert stage
+const prefill_stage_min_bytes: u64 = 128 * 1024 * 1024; // >= 128 MiB prefill expert stage (aliased phase_pool gives ~384 MiB @ B=2048!)
+
+fn resolved_prefill_chunk(max_ctx: u32) u32 {
+    var chunk: u32 = if (max_ctx <= 262_144) prefill_chunk_max else 1024;
+    if (tiger.getenv("SQUID_PREFILL_CHUNK")) |v| {
+        if (std.fmt.parseInt(u32, std.mem.span(v), 10)) |parsed| {
+            chunk = @min(@max(parsed, 256), prefill_chunk_max);
+        } else |_| {}
+    }
+    return chunk;
+}
 
 const ActBufs = struct {
     hc_state: [*]f32 = undefined,           // [B, 8192]
@@ -74,10 +84,102 @@ const ActBufs = struct {
     moe_act_f16: *anyopaque = undefined,    // [B, 8, 512] FP16
     ple_scratch: [*]f32 = undefined,        // [B, 5*8192 + 2048 + 4096]
     gemm_scratch: ?*anyopaque = null,       // 32 MiB cuBLAS FP16 weight tile (prefill only)
-    prefill_stage: ?*anyopaque = null,      // 128 MiB prefill expert stage (prefill only)
+    prefill_stage: ?*anyopaque = null,      // Aliased prefill expert ring-buffer stage (prefill only)
+    prefill_stage_bytes: usize = 0,
+
+    fn phase_pool_layout(B: u64, max_blks: u64) struct {
+        pool_bytes: u64,
+        ple_off: u64,
+        hc_mid_f32_off: u64,
+        hc_mid_f16_off: u64,
+        hc_up_off: u64,
+        z_off: u64,
+        gate_off: u64,
+        attn_out_off: u64,
+        kv_k_off: u64,
+        kv_v_off: u64,
+        idx_qk_off: u64,
+        topk_blk_off: u64,
+        ab_off: u64,
+        gb_off: u64,
+        gdn_qsa_tail_off: u64,
+        topk_wts_off: u64,
+        moe_act_f32_off: u64,
+        moe_act_f16_off: u64,
+        stage_off: u64,
+    } {
+        const A = constants.vram_alignment_bytes;
+        const qkv_sz = tiger.align_up_u64(B * constants.hc_dim * 4, A);
+
+        // Phase A: Layer-1 PLE & MTP fuse (qkv_buf @ 0, ple_scratch strictly after qkv_buf)
+        const ple_off = qkv_sz;
+        const phase_a_end = ple_off + tiger.align_up_u64(B * (5 * constants.hc_dim + constants.hidden_dim + 4096) * 4, A);
+
+        // Phase B: HC Pre-Mix (h_norm_f16 @ 0 -> hc_mid_f32 -> hc_mid_f16 -> hc_up_f32)
+        const hc_mid_f32_off = tiger.align_up_u64(B * constants.hc_dim * 2, A);
+        const hc_mid_f16_off = hc_mid_f32_off + tiger.align_up_u64(B * constants.hc_lowrank * 4, A);
+        const hc_up_off = hc_mid_f16_off + tiger.align_up_u64(B * constants.hc_lowrank * 2, A);
+        const phase_b_end = hc_up_off + tiger.align_up_u64(B * constants.hc_dim * 4, A);
+
+        // Phase C: Token Mixer (GDN or QSA; qkv_conv & idx_scores are mutually exclusive for B > 8!)
+        const z_off = qkv_sz;
+        const gate_off = z_off + tiger.align_up_u64(B * constants.qsa_q_dim * 4, A);
+        const attn_out_off = gate_off + tiger.align_up_u64(B * constants.qsa_q_dim * 4, A);
+        const kv_k_off = attn_out_off + tiger.align_up_u64(B * constants.qsa_q_dim * 2, A);
+        const kv_v_off = kv_k_off + tiger.align_up_u64(B * constants.qsa_kv_dim * 4, A);
+        const idx_qk_off = kv_v_off + tiger.align_up_u64(B * constants.qsa_kv_dim * 4, A);
+        const topk_blk_off = idx_qk_off + tiger.align_up_u64(B * constants.idx_qk_dim * 4, A);
+        const ab_off = topk_blk_off + tiger.align_up_u64(B * constants.idx_budget_blocks * 4, A);
+        const gb_off = ab_off + tiger.align_up_u64(B * 64 * 4, A);
+        const gdn_qsa_tail_off = gb_off + tiger.align_up_u64(B * 64 * 4, A);
+        const qkv_conv_sz = tiger.align_up_u64(@max(B * constants.hc_dim, 66_560) * 4, A);
+        const idx_scores_sz = tiger.align_up_u64(B * max_blks * 4, A);
+        const phase_c_end = gdn_qsa_tail_off + @max(qkv_conv_sz, idx_scores_sz);
+
+        // Phase D: MoE (topk_ids @ 0 -> topk_wts -> moe_act_f32 -> moe_act_f16 -> prefill_stage)
+        const topk_wts_off = tiger.align_up_u64(B * constants.top_k_experts * 4, A);
+        const moe_act_f32_off = topk_wts_off + tiger.align_up_u64(B * constants.top_k_experts * 4, A);
+        const moe_act_f16_off = moe_act_f32_off + tiger.align_up_u64(B * constants.top_k_experts * constants.intermediate_dim * 4, A);
+        const stage_off = moe_act_f16_off + tiger.align_up_u64(B * constants.top_k_experts * constants.intermediate_dim * 2, A);
+        const phase_d_end = stage_off + tiger.align_up_u64(prefill_stage_min_bytes, A);
+
+        return .{
+            .pool_bytes = @max(@max(phase_a_end, phase_b_end), @max(phase_c_end, phase_d_end)),
+            .ple_off = ple_off,
+            .hc_mid_f32_off = hc_mid_f32_off,
+            .hc_mid_f16_off = hc_mid_f16_off,
+            .hc_up_off = hc_up_off,
+            .z_off = z_off,
+            .gate_off = gate_off,
+            .attn_out_off = attn_out_off,
+            .kv_k_off = kv_k_off,
+            .kv_v_off = kv_v_off,
+            .idx_qk_off = idx_qk_off,
+            .topk_blk_off = topk_blk_off,
+            .ab_off = ab_off,
+            .gb_off = gb_off,
+            .gdn_qsa_tail_off = gdn_qsa_tail_off,
+            .topk_wts_off = topk_wts_off,
+            .moe_act_f32_off = moe_act_f32_off,
+            .moe_act_f16_off = moe_act_f16_off,
+            .stage_off = stage_off,
+        };
+    }
 
     fn bytes(B: u64, max_blks: u64, with_prefill_scratch: bool) u64 {
         const A = constants.vram_alignment_bytes;
+        if (with_prefill_scratch) {
+            var total: u64 = 0;
+            // Live-always prefill buffers
+            total += tiger.align_up_u64(B * constants.hc_dim * 4, A); // hc_state
+            total += tiger.align_up_u64(B * constants.hidden_dim * 2, A); // x_f16
+            total += tiger.align_up_u64(B * constants.hc_count * 4, A); // inj_f32
+            total += tiger.align_up_u64(B * constants.hidden_dim * 4, A); // block_out
+            total += tiger.align_up_u64(prefill_gemm_scratch_bytes, A); // gemm_scratch
+            // Shared phase pool aliasing PLE/MTP, HC, GDN/QSA, and MoE staging!
+            total += phase_pool_layout(B, max_blks).pool_bytes;
+            return total;
+        }
         var total: u64 = 0;
         total += tiger.align_up_u64(B * constants.hc_dim * 4, A);
         total += tiger.align_up_u64(B * constants.hc_dim * 2, A);
@@ -104,15 +206,53 @@ const ActBufs = struct {
         total += tiger.align_up_u64(B * constants.top_k_experts * constants.intermediate_dim * 4, A);
         total += tiger.align_up_u64(B * constants.top_k_experts * constants.intermediate_dim * 2, A);
         total += tiger.align_up_u64(B * (5 * constants.hc_dim + constants.hidden_dim + 4096) * 4, A);
-        if (with_prefill_scratch) {
-            total += tiger.align_up_u64(prefill_gemm_scratch_bytes, A);
-            total += tiger.align_up_u64(prefill_stage_bytes, A);
-        }
         return total;
     }
 
     fn alloc(arena: *vram_arena.VRAMArena, B: u64, max_blks: u64, with_prefill_scratch: bool) ActBufs {
         var ab: ActBufs = .{};
+        if (with_prefill_scratch) {
+            ab.hc_state = arena.alloc_many(f32, B * constants.hc_dim);
+            ab.x_f16 = arena.alloc_raw(B * constants.hidden_dim * 2);
+            ab.inj_f32 = arena.alloc_many(f32, B * constants.hc_count);
+            ab.block_out = arena.alloc_many(f32, B * constants.hidden_dim);
+            ab.gemm_scratch = arena.alloc_raw(prefill_gemm_scratch_bytes);
+
+            const lay = phase_pool_layout(B, max_blks);
+            const pool: [*]u8 = @ptrCast(arena.alloc_raw(lay.pool_bytes));
+
+            // Phase A: PLE & MTP fuse
+            ab.qkv_buf = @ptrCast(@alignCast(pool));
+            ab.ple_scratch = @ptrCast(@alignCast(pool + @as(usize, @intCast(lay.ple_off))));
+
+            // Phase B: HC Pre-Mix
+            ab.h_norm_f16 = @ptrCast(pool);
+            ab.hc_mid_f32 = @ptrCast(@alignCast(pool + @as(usize, @intCast(lay.hc_mid_f32_off))));
+            ab.hc_mid_f16 = @ptrCast(pool + @as(usize, @intCast(lay.hc_mid_f16_off)));
+            ab.hc_up_f32 = @ptrCast(@alignCast(pool + @as(usize, @intCast(lay.hc_up_off))));
+
+            // Phase C: GDN & QSA Token Mixers
+            ab.z_buf = @ptrCast(@alignCast(pool + @as(usize, @intCast(lay.z_off))));
+            ab.gate_buf = @ptrCast(@alignCast(pool + @as(usize, @intCast(lay.gate_off))));
+            ab.attn_out_f16 = @ptrCast(pool + @as(usize, @intCast(lay.attn_out_off)));
+            ab.kv_tmp_k = @ptrCast(@alignCast(pool + @as(usize, @intCast(lay.kv_k_off))));
+            ab.kv_tmp_v = @ptrCast(@alignCast(pool + @as(usize, @intCast(lay.kv_v_off))));
+            ab.idx_qk_buf = @ptrCast(@alignCast(pool + @as(usize, @intCast(lay.idx_qk_off))));
+            ab.topk_blocks = @ptrCast(@alignCast(pool + @as(usize, @intCast(lay.topk_blk_off))));
+            ab.ab_buf = @ptrCast(@alignCast(pool + @as(usize, @intCast(lay.ab_off))));
+            ab.gb_buf = @ptrCast(@alignCast(pool + @as(usize, @intCast(lay.gb_off))));
+            ab.qkv_conv = @ptrCast(@alignCast(pool + @as(usize, @intCast(lay.gdn_qsa_tail_off))));
+            ab.idx_scores = @ptrCast(@alignCast(pool + @as(usize, @intCast(lay.gdn_qsa_tail_off))));
+
+            // Phase D: MoE Router + Shared Expert + Ring-Buffered PCIe Staging
+            ab.topk_ids = @ptrCast(@alignCast(pool));
+            ab.topk_wts = @ptrCast(@alignCast(pool + @as(usize, @intCast(lay.topk_wts_off))));
+            ab.moe_act_f32 = @ptrCast(@alignCast(pool + @as(usize, @intCast(lay.moe_act_f32_off))));
+            ab.moe_act_f16 = @ptrCast(pool + @as(usize, @intCast(lay.moe_act_f16_off)));
+            ab.prefill_stage = @ptrCast(pool + @as(usize, @intCast(lay.stage_off)));
+            ab.prefill_stage_bytes = @intCast(lay.pool_bytes - lay.stage_off);
+            return ab;
+        }
         ab.hc_state = arena.alloc_many(f32, B * constants.hc_dim);
         ab.h_norm_f16 = arena.alloc_raw(B * constants.hc_dim * 2);
         ab.hc_mid_f32 = arena.alloc_many(f32, B * constants.hc_lowrank);
@@ -138,10 +278,6 @@ const ActBufs = struct {
         ab.moe_act_f32 = arena.alloc_many(f32, B * constants.top_k_experts * constants.intermediate_dim);
         ab.moe_act_f16 = arena.alloc_raw(B * constants.top_k_experts * constants.intermediate_dim * 2);
         ab.ple_scratch = arena.alloc_many(f32, B * (5 * constants.hc_dim + constants.hidden_dim + 4096));
-        if (with_prefill_scratch) {
-            ab.gemm_scratch = arena.alloc_raw(prefill_gemm_scratch_bytes);
-            ab.prefill_stage = arena.alloc_raw(prefill_stage_bytes);
-        }
         return ab;
     }
 };
@@ -229,6 +365,7 @@ pub const Engine = struct {
     weights: *const weights_mod.ModelWeights = undefined,
     max_ctx: u32 = 65536,
     max_blocks: u32 = 16384,
+    prefill_chunk: u32 = prefill_chunk_max,
     kv_format: constants.KVFormat = .q4,
     basin_kv_host: bool = false,
     use_cpu_moe: bool = true,
@@ -354,7 +491,7 @@ pub const Engine = struct {
 
     pub fn predict_runtime_vram_bytes(max_ctx: u32, kv_fmt: constants.KVFormat, basin_kv_host: bool, has_mtp: bool, use_spec: bool) u64 {
         const A = constants.vram_alignment_bytes;
-        const B: u64 = prefill_chunk_max;
+        const B: u64 = resolved_prefill_chunk(max_ctx);
         const max_blks: u64 = (max_ctx + constants.idx_compress_ratio - 1) / constants.idx_compress_ratio;
         var total: u64 = 0;
 
@@ -432,6 +569,7 @@ pub const Engine = struct {
         self.weights = w;
         self.max_ctx = max_ctx;
         self.max_blocks = (max_ctx + constants.idx_compress_ratio - 1) / constants.idx_compress_ratio;
+        self.prefill_chunk = resolved_prefill_chunk(max_ctx);
         self.kv_format = kv_fmt;
         self.basin_kv_host = basin_kv_host;
         self.use_graphs = use_graphs;
@@ -516,8 +654,8 @@ pub const Engine = struct {
             self.mtp_pos_dev = self.arena.alloc_many(i32, 2);
         }
 
-        // Activations & Scratch: permanent B=8 dec_bufs + contiguous B=1024 pre_bufs (Bank-A alias!)
-        const B: u64 = prefill_chunk_max;
+        // Activations & Scratch: permanent B=8 dec_bufs + contiguous aliased pre_bufs (Bank-A alias!)
+        const B: u64 = self.prefill_chunk;
         self.dec_bufs = ActBufs.alloc(&self.arena, decode_batch_max, self.max_blocks, false);
         const ws_start = self.arena.offset_bytes;
         self.pre_bufs = ActBufs.alloc(&self.arena, B, self.max_blocks, true);
@@ -536,11 +674,11 @@ pub const Engine = struct {
 
         self.arena.assert_exact_fill();
 
-        // Mapped pinned PLE transfer buffer [prefill_chunk_max, 2048] FP16 (2 MiB)
+        // Mapped pinned PLE transfer buffer [prefill_chunk, 2048] FP16
         {
             var hp: ?*anyopaque = null;
             var dp: ?*anyopaque = null;
-            const nb: usize = @as(usize, prefill_chunk_max) * constants.ple_embed_dim * 2;
+            const nb: usize = @as(usize, self.prefill_chunk) * constants.ple_embed_dim * 2;
             tiger.assert_cuda(cuda.q4_cuda_malloc_host_pinned(&hp, nb, 2));
             tiger.assert_cuda(cuda.q4_cuda_host_get_device_pointer(&dp, hp.?));
             self.ple_host_f16 = @ptrCast(@alignCast(hp.?));
@@ -594,7 +732,7 @@ pub const Engine = struct {
         }
 
         self.cached_tokens = tiger.alloc_host_zeroed(i32, max_ctx);
-        self.mrope_pos_host = tiger.alloc_host_zeroed(i32, @as(usize, prefill_chunk_max) * 3);
+        self.mrope_pos_host = tiger.alloc_host_zeroed(i32, @as(usize, self.prefill_chunk) * 3);
         self.vision.init(model_dir, self.prefill_ws_bytes);
 
         // Initialize multi-slot RAM (+ optional disk) prefix KV + GDN state store (0 extra VRAM!)
@@ -896,7 +1034,7 @@ pub const Engine = struct {
                 Bi,
                 @intFromEnum(self.kv_format),
                 ab.attn_out_f16,
-                ab.qkv_conv, // >= 66,560 floats (>= 16*16*256 + 16*16*2)
+                if (is_prefill_chunk) null else ab.qkv_conv, // split-K only for B<=8 (idx_scores aliases qkv_conv in prefill!)
                 s,
             );
             cuda.q4_linear_forward(&lw.qsa.o_proj, ab.attn_out_f16, ab.block_out, ab.gemm_scratch, Bi, 0, s);
@@ -944,7 +1082,7 @@ pub const Engine = struct {
                 self.dcache.b_w13_c, self.dcache.b_w13_s,
                 self.dcache.b_w2_c, self.dcache.b_w2_s,
                 w.host_es13[l], w.host_es2[l],
-                ab.prefill_stage.?, prefill_stage_bytes, ab.block_out, Bi, lw.on_host, s, self.copy_stream,
+                ab.prefill_stage.?, ab.prefill_stage_bytes, ab.block_out, Bi, lw.on_host, s, self.copy_stream,
             );
         } else if (lw.on_host != 0 and self.use_cpu_moe) {
             // Hybrid Decode (B=1..8):
@@ -1283,7 +1421,7 @@ pub const Engine = struct {
             ab.z_buf, ab.gate_buf,
             self.mtp_k.?, self.mtp_v.?, self.mtp_ks, self.mtp_vs,
             ab.topk_blocks, pos_dev, pos_host, Bi,
-            @intFromEnum(self.kv_format), ab.attn_out_f16, ab.qkv_conv, s,
+            @intFromEnum(self.kv_format), ab.attn_out_f16, if (is_prefill_chunk) null else ab.qkv_conv, s,
         );
         cuda.q4_linear_forward(&lw.qsa.o_proj, ab.attn_out_f16, ab.block_out, ab.gemm_scratch, Bi, 0, s);
 
@@ -1308,7 +1446,7 @@ pub const Engine = struct {
                 null, null, null, null, null,
                 if (lw.on_host != 0) w.mtp_host_es13 else null,
                 if (lw.on_host != 0) w.mtp_host_es2 else null,
-                ab.prefill_stage.?, prefill_stage_bytes, ab.block_out, Bi,
+                ab.prefill_stage.?, ab.prefill_stage_bytes, ab.block_out, Bi,
                 @intCast(lw.on_host), s, self.copy_stream,
             );
         } else if (lw.on_host != 0 and self.use_cpu_moe) {
@@ -2284,7 +2422,7 @@ pub const Engine = struct {
         }
         while (tokens.len - off > cpu_tail_max) {
             const rem = tokens.len - off;
-            const take = @min(rem, @as(usize, prefill_chunk_max));
+            const take = @min(rem, @as(usize, self.prefill_chunk));
             const is_last = compute_last_logits and (off + take == tokens.len);
             var rope_scalar: i32 = 0;
             const use_mrope = self.fill_chunk_mrope(self.seq_pos, @intCast(take), images, img_rope_base, &rope_scalar);

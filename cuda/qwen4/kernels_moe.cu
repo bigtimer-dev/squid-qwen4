@@ -833,18 +833,20 @@ void q4_moe_cpu_wait_add(
         sh_dev, seq_ctr_dev, y_inout_f32, err_dev, B);
 }
 
-// Persistent host buffers & CUDA events for zero-malloc prefill staging
-static int32_t g_pf_h_ids[2048 * qwen4::TOP_K];
-static float   g_pf_h_wts[2048 * qwen4::TOP_K];
-static int32_t g_pf_flat_tok[2048 * qwen4::TOP_K];
-static float   g_pf_flat_wt[2048 * qwen4::TOP_K];
-static cudaEvent_t g_pf_ev_copy[2] = {nullptr, nullptr};
-static cudaEvent_t g_pf_ev_comp[2] = {nullptr, nullptr};
+// Persistent pinned host buffers & CUDA events for zero-malloc deep ring-buffered prefill staging
+static constexpr int PF_MAX_RING = 64;
+static int32_t* g_pf_h_ids = nullptr;
+static float*   g_pf_h_wts = nullptr;
+static int32_t* g_pf_flat_tok = nullptr;
+static float*   g_pf_flat_wt = nullptr;
+static cudaEvent_t g_pf_ev_copy[PF_MAX_RING] = {};
+static cudaEvent_t g_pf_ev_comp[PF_MAX_RING] = {};
 
-// Double-buffered PCIe expert staging for long-prompt prefill (B > 8):
+// Deep ring-buffered PCIe expert staging for long-prompt prefill (B > 8):
 //   - Reuses persistent Bank-B VRAM experts DIRECTLY with ZERO PCIe traffic!
-//   - Overlaps Bank-B GPU compute with staging the first uncached host expert on copy_stream!
-//   - Zero malloc/free and zero cudaEventCreate/Destroy per layer!
+//   - Pre-fills up to 64 host experts (~108 MiB) on copy_stream while GPU computes Bank-B experts!
+//   - Sorts host experts descending by token count so heavy Tensor Core GEMMs overlap DMA!
+//   - Zero per-layer host-blocking tail syncs; pinned host staging buffers!
 void q4_moe_prefill_staged(
     const qwen4::ExpertBank* w13_bank,
     const qwen4::ExpertBank* w2_bank,
@@ -865,6 +867,14 @@ void q4_moe_prefill_staged(
 ) {
     cudaStream_t cs = (cudaStream_t)compute_stream;
     cudaStream_t ds = copy_stream ? (cudaStream_t)copy_stream : cs;
+
+    if (!g_pf_h_ids) {
+        const size_t max_pairs = 2048 * qwen4::TOP_K;
+        Q4_CUDA_CHECK(cudaMallocHost(&g_pf_h_ids,    max_pairs * sizeof(int32_t)));
+        Q4_CUDA_CHECK(cudaMallocHost(&g_pf_h_wts,    max_pairs * sizeof(float)));
+        Q4_CUDA_CHECK(cudaMallocHost(&g_pf_flat_tok, max_pairs * sizeof(int32_t)));
+        Q4_CUDA_CHECK(cudaMallocHost(&g_pf_flat_wt,  max_pairs * sizeof(float)));
+    }
 
     const size_t total_pairs = (size_t)B * qwen4::TOP_K;
     int32_t* h_ids = g_pf_h_ids;
@@ -917,6 +927,21 @@ void q4_moe_prefill_staged(
     }
     if (running == 0) return;
 
+    // Sort host experts descending by token count so heavy Tensor Core GEMMs run early while PCIe prefetches!
+    for (int i = 1; i < n_host; ++i) {
+        int ke = host_e[i], ko = host_off[i], kc = host_cnt[i];
+        int j = i - 1;
+        while (j >= 0 && host_cnt[j] < kc) {
+            host_e[j + 1] = host_e[j];
+            host_off[j + 1] = host_off[j];
+            host_cnt[j + 1] = host_cnt[j];
+            --j;
+        }
+        host_e[j + 1] = ke;
+        host_off[j + 1] = ko;
+        host_cnt[j + 1] = kc;
+    }
+
     for (int t = 0; t < B; ++t) {
         for (int s = 0; s < qwen4::TOP_K; ++s) {
             int e = h_ids[(size_t)t * qwen4::TOP_K + s];
@@ -940,8 +965,8 @@ void q4_moe_prefill_staged(
         h_es2 = h_es2_buf;
     }
 
-    // Partition stage_vram (128 MiB):
-    //   [tok_list | wt_list | act_f32 | TC workspaces (21 MiB) | 2x expert stage slots (3.38 MiB)]
+    // Partition stage_vram (~384 MiB @ B=2048):
+    //   [tok_list | wt_list | act_f32 | TC workspaces (~42 MiB) | up to 64x expert ring slots (~108 MiB)]
     uint8_t* ptr = reinterpret_cast<uint8_t*>(stage_vram);
     int32_t* d_tok_list = reinterpret_cast<int32_t*>(ptr);
     ptr += (total_pairs * 4 + 255) & ~size_t(255);
@@ -950,19 +975,18 @@ void q4_moe_prefill_staged(
     float* d_act = reinterpret_cast<float*>(ptr);
     ptr += ((size_t)B * qwen4::INTERMEDIATE * 4 + 255) & ~size_t(255);
 
-    // Tensor Core scratch buffers inside the idle 122 MiB tail of stage_vram (0 extra VRAM!)
     __half* d_w_f16 = reinterpret_cast<__half*>(ptr);
     ptr += ((size_t)(2 * qwen4::INTERMEDIATE) * qwen4::HIDDEN * 2 + 255) & ~size_t(255); // 4 MiB
     __half* d_x_gather = reinterpret_cast<__half*>(ptr);
-    ptr += ((size_t)B * qwen4::HIDDEN * 2 + 255) & ~size_t(255); // <= 4 MiB
+    ptr += ((size_t)B * qwen4::HIDDEN * 2 + 255) & ~size_t(255); // <= 8 MiB
     float* d_gu_f32 = reinterpret_cast<float*>(ptr);
-    ptr += ((size_t)B * (2 * qwen4::INTERMEDIATE) * 4 + 255) & ~size_t(255); // <= 4 MiB
+    ptr += ((size_t)B * (2 * qwen4::INTERMEDIATE) * 4 + 255) & ~size_t(255); // <= 8 MiB
     __half* d_act_f16 = reinterpret_cast<__half*>(ptr);
-    ptr += ((size_t)B * qwen4::INTERMEDIATE * 2 + 255) & ~size_t(255); // <= 1 MiB
+    ptr += ((size_t)B * qwen4::INTERMEDIATE * 2 + 255) & ~size_t(255); // <= 2 MiB
     float* d_act_scale = reinterpret_cast<float*>(ptr);
-    ptr += ((size_t)B * 4 + 255) & ~size_t(255); // <= 4 KiB
+    ptr += ((size_t)B * 4 + 255) & ~size_t(255); // <= 8 KiB
     float* d_y_tmp = reinterpret_cast<float*>(ptr);
-    ptr += ((size_t)B * qwen4::HIDDEN * 4 + 255) & ~size_t(255); // <= 8 MiB
+    ptr += ((size_t)B * qwen4::HIDDEN * 4 + 255) & ~size_t(255); // <= 16 MiB
 
     Q4_CUDA_CHECK(cudaMemcpyAsync(d_tok_list, flat_tok, (size_t)running * 4, cudaMemcpyHostToDevice, cs));
     Q4_CUDA_CHECK(cudaMemcpyAsync(d_wt_list, flat_wt, (size_t)running * 4, cudaMemcpyHostToDevice, cs));
@@ -1013,13 +1037,15 @@ void q4_moe_prefill_staged(
                                      qwen4::kW2CodeStride + qwen4::kW2ScaleStride;
     size_t used = (size_t)(ptr - reinterpret_cast<uint8_t*>(stage_vram));
     size_t avail = (stage_bytes > used) ? (stage_bytes - used) : 0;
-    const bool can_stage = (n_host > 0) && is_on_host && (avail >= 2 * expert_slot_bytes);
+    int ring_n = (int)(avail / expert_slot_bytes);
+    if (ring_n > PF_MAX_RING) ring_n = PF_MAX_RING;
+    const bool can_stage = (n_host > 0) && is_on_host && (ring_n >= 2);
 
     if (can_stage && !g_pf_ev_copy[0]) {
-        Q4_CUDA_CHECK(cudaEventCreateWithFlags(&g_pf_ev_copy[0], cudaEventDisableTiming));
-        Q4_CUDA_CHECK(cudaEventCreateWithFlags(&g_pf_ev_copy[1], cudaEventDisableTiming));
-        Q4_CUDA_CHECK(cudaEventCreateWithFlags(&g_pf_ev_comp[0], cudaEventDisableTiming));
-        Q4_CUDA_CHECK(cudaEventCreateWithFlags(&g_pf_ev_comp[1], cudaEventDisableTiming));
+        for (int i = 0; i < PF_MAX_RING; ++i) {
+            Q4_CUDA_CHECK(cudaEventCreateWithFlags(&g_pf_ev_copy[i], cudaEventDisableTiming));
+            Q4_CUDA_CHECK(cudaEventCreateWithFlags(&g_pf_ev_comp[i], cudaEventDisableTiming));
+        }
     }
 
     auto stage_expert_async = [&](int slot, int e) {
@@ -1035,8 +1061,12 @@ void q4_moe_prefill_staged(
         Q4_CUDA_CHECK(cudaEventRecord(g_pf_ev_copy[slot], ds));
     };
 
-    // 1. Kick off first host-expert PCIe copy IMMEDIATELY so it overlaps with Bank-B VRAM experts!
-    if (can_stage) stage_expert_async(0, host_e[0]);
+    // 1. Pre-fill the entire ring buffer (up to 64 host experts!) on copy_stream IMMEDIATELY
+    //    so PCIe runs at 100% continuous line rate while GPU computes ALL Bank-B VRAM experts!
+    const int prefill_n = can_stage ? (n_host < ring_n ? n_host : ring_n) : 0;
+    for (int hi = 0; hi < prefill_n; ++hi) {
+        stage_expert_async(hi, host_e[hi]);
+    }
 
     // 2. Run ALL VRAM-resident & persistent Bank-B experts directly from VRAM (0 PCIe traffic!)
     for (int vi = 0; vi < n_vram; ++vi) {
@@ -1059,22 +1089,18 @@ void q4_moe_prefill_staged(
         run_expert_prefill(w13c, w13s, w2c, w2s, e, off, cnt);
     }
 
-    // 3. Run remaining uncached host experts with double-buffered PCIe staging
+    // 3. Consume host experts from the ring buffer & refill freed slots asynchronously
     for (int hi = 0; hi < n_host; ++hi) {
         int e = host_e[hi];
         int off = host_off[hi];
         int cnt = host_cnt[hi];
         const uint8_t *w13c, *w13s, *w2c, *w2s;
+        int slot = 0;
 
         if (can_stage) {
-            int cur = hi & 1;
-            int nxt = cur ^ 1;
-            if (hi + 1 < n_host) {
-                if (hi >= 1) Q4_CUDA_CHECK(cudaStreamWaitEvent(ds, g_pf_ev_comp[nxt], 0));
-                stage_expert_async(nxt, host_e[hi + 1]);
-            }
-            Q4_CUDA_CHECK(cudaStreamWaitEvent(cs, g_pf_ev_copy[cur], 0));
-            uint8_t* src = ptr + (size_t)cur * expert_slot_bytes;
+            slot = hi % ring_n;
+            Q4_CUDA_CHECK(cudaStreamWaitEvent(cs, g_pf_ev_copy[slot], 0));
+            uint8_t* src = ptr + (size_t)slot * expert_slot_bytes;
             w13c = src;
             w13s = w13c + qwen4::kW13CodeStride;
             w2c  = w13s + qwen4::kW13ScaleStride;
@@ -1089,13 +1115,13 @@ void q4_moe_prefill_staged(
         run_expert_prefill(w13c, w13s, w2c, w2s, e, off, cnt);
 
         if (can_stage) {
-            Q4_CUDA_CHECK(cudaEventRecord(g_pf_ev_comp[hi & 1], cs));
+            Q4_CUDA_CHECK(cudaEventRecord(g_pf_ev_comp[slot], cs));
+            int next_hi = hi + ring_n;
+            if (next_hi < n_host) {
+                Q4_CUDA_CHECK(cudaStreamWaitEvent(ds, g_pf_ev_comp[slot], 0));
+                stage_expert_async(slot, host_e[next_hi]);
+            }
         }
-    }
-
-    if (can_stage) {
-        Q4_CUDA_CHECK(cudaStreamSynchronize(cs));
-        Q4_CUDA_CHECK(cudaStreamSynchronize(ds));
     }
 }
 
