@@ -91,7 +91,14 @@ pub const CSampleConfig = extern struct {
     top_k: i32 = 0,
     min_p: f32 = 0.0,
     seed: u64 = 0,
+    presence_penalty: f32 = 0.0,
+    n_extra_seen: i32 = 0,
+    seen_bits: ?[*]const u32 = null,
+    extra_seen: [8]i32 = @splat(0),
 };
+comptime {
+    if (@sizeOf(CSampleConfig) != 72) @compileError("CSampleConfig ABI mismatch with C++ SampleConfig");
+}
 
 pub const Qwen4PleConfig = extern struct {
     layer_multipliers: [3]i64 = .{ 0, 0, 0 },

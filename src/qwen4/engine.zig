@@ -20,11 +20,28 @@ const weights_mod = @import("weights.zig");
 
 pub const TokenCallbackFn = *const fn (context: *anyopaque, token_id: i32) bool;
 
+pub const ThinkCutReason = enum(u8) {
+    none = 0,
+    budget = 1,
+    loop = 2,
+
+    pub fn name(self: ThinkCutReason) []const u8 {
+        return switch (self) {
+            .none => "none",
+            .budget => "budget",
+            .loop => "loop",
+        };
+    }
+};
+
 pub const SampleParams = struct {
     temperature: f32 = 0.0,
     top_p: f32 = 0.95,
     top_k: i32 = 20,
     min_p: f32 = 0.0,
+    presence_penalty: f32 = 0.0,
+    max_think_tokens: u32 = 0, // 0 = unlimited; >0 = force </think> once thinking hits budget
+    detect_think_loop: bool = false, // when true, force </think> on repeating n-gram loop inside <think>
     seed: u64 = 0,
 };
 
@@ -32,6 +49,8 @@ pub const GenerateStats = struct {
     prompt_tokens: u32 = 0,
     cached_tokens: u32 = 0,
     generated_tokens: u32 = 0,
+    think_tokens: u32 = 0,
+    think_cut: ThinkCutReason = .none,
     prefill_ms: f64 = 0.0,
     decode_ms: f64 = 0.0,
     spec_steps: u32 = 0,
@@ -41,6 +60,99 @@ pub const GenerateStats = struct {
     last_token_id: i32 = -1,
     vision_error: bool = false,
 };
+
+/// Zero-allocation thinking loop & budget guard.
+/// Observes generated tokens inside `<think>...</think>` and signals when to force `</think>`
+/// either because `max_think_tokens` was reached or because a 12-token n-gram repeated >= 4 times
+/// within the last 512 thinking tokens.
+pub const ThinkGuard = struct {
+    pub const ring_cap: usize = 512;
+    pub const ngram_len: usize = 12;
+    pub const min_prior_hits: u32 = 3; // 3 earlier non-overlapping matches + current tail = 4x repeat
+
+    in_think: bool = false,
+    forced: bool = false,
+    max_think_tokens: u32 = 0,
+    detect_loop: bool = false,
+    think_tokens: u32 = 0,
+    last_loop_check: u32 = 0,
+    cut_reason: ThinkCutReason = .none,
+    ring: [ring_cap]i32 = @splat(0),
+    ring_pos: usize = 0,
+
+    pub fn init(starts_in_think: bool, max_think_tokens: u32, detect_loop: bool) ThinkGuard {
+        return .{
+            .in_think = starts_in_think,
+            .max_think_tokens = max_think_tokens,
+            .detect_loop = detect_loop,
+        };
+    }
+
+    pub fn observe(self: *ThinkGuard, tok: i32) void {
+        if (tok == constants.think_close_id) {
+            self.in_think = false;
+            self.ring_pos = 0;
+            return;
+        }
+        if (tok == constants.think_open_id) {
+            self.in_think = true;
+            self.ring_pos = 0;
+            return;
+        }
+        if (!self.in_think) return;
+        self.think_tokens += 1;
+        self.ring[self.ring_pos & (ring_cap - 1)] = tok;
+        self.ring_pos += 1;
+    }
+
+    inline fn ring_at(self: *const ThinkGuard, abs_idx: usize) i32 {
+        return self.ring[abs_idx & (ring_cap - 1)];
+    }
+
+    pub fn should_force_close(self: *ThinkGuard) bool {
+        if (!self.in_think or self.forced) return false;
+        if (self.max_think_tokens > 0 and self.think_tokens >= self.max_think_tokens) {
+            self.cut_reason = .budget;
+            self.forced = true;
+            return true;
+        }
+        if (self.detect_loop and self.ring_pos >= ngram_len * (min_prior_hits + 1) and (self.think_tokens - self.last_loop_check) >= 4) {
+            self.last_loop_check = self.think_tokens;
+            const tail_start = self.ring_pos - ngram_len;
+            const win_start = if (self.ring_pos > ring_cap) (self.ring_pos - ring_cap) else 0;
+            const t0 = self.ring_at(tail_start);
+            const t_last = self.ring_at(tail_start + ngram_len - 1);
+            var hits: u32 = 0;
+            var pos: usize = win_start;
+            while (pos + ngram_len <= tail_start) {
+                if (self.ring_at(pos) == t0 and self.ring_at(pos + ngram_len - 1) == t_last) {
+                    var matched = true;
+                    var k: usize = 1;
+                    while (k + 1 < ngram_len) : (k += 1) {
+                        if (self.ring_at(pos + k) != self.ring_at(tail_start + k)) {
+                            matched = false;
+                            break;
+                        }
+                    }
+                    if (matched) {
+                        hits += 1;
+                        if (hits >= min_prior_hits) {
+                            self.cut_reason = .loop;
+                            self.forced = true;
+                            return true;
+                        }
+                        pos += ngram_len;
+                        continue;
+                    }
+                }
+                pos += 1;
+            }
+        }
+        return false;
+    }
+};
+
+const seen_bits_words: u32 = (constants.vocab_size + 31) / 32; // 7760 words = 31,040 bytes
 
 const prefill_chunk_max: u32 = 2048; // 2048-token chunks via disjoint scratch aliasing (halves PCIe bytes/tok, 0 extra VRAM!)
 const decode_batch_max: u32 = 8;    // Permanent B<=8 decode/tail activations (~7 MiB, never aliases Bank-A!)
@@ -445,6 +557,8 @@ pub const Engine = struct {
     mrope_pos_dev: [*]i32 = undefined,      // [prefill_chunk_max * 3] (t, h, w) for vision chunks
     mrope_pos_host: []i32 = &.{},           // [prefill_chunk_max * 3] host staging
     sample_cfg_dev: *cuda.CSampleConfig = undefined,
+    seen_bits_dev: [*]u32 = undefined,      // [seen_bits_words] device bitset for presence_penalty
+    seen_bits_host: ?[*]u32 = null,         // [seen_bits_words] pinned host mirror for presence_penalty
     cpu_seq_ctr: [*]u32 = undefined,        // [2]: seq + active flag
     cpu_err_dev: *i32 = undefined,
     live_counts_dev: [*]u32 = undefined,    // [40 * 256] per-expert live counts for dynamic Bank-A
@@ -545,6 +659,7 @@ pub const Engine = struct {
         total += tiger.align_up_u64(8 * 4, A); // tok_out_dev
         total += tiger.align_up_u64(B * 3 * 4, A); // mrope_pos_dev [B, 3]
         total += tiger.align_up_u64(@sizeOf(cuda.CSampleConfig), A);
+        total += tiger.align_up_u64(@as(u64, seen_bits_words) * 4, A); // seen_bits_dev
         total += tiger.align_up_u64(8, A); // cpu_seq_ctr [2]
         total += tiger.align_up_u64(4, A); // cpu_err_dev
         total += tiger.align_up_u64(constants.layer_count * constants.expert_count * 4, A); // live_counts_dev
@@ -668,6 +783,7 @@ pub const Engine = struct {
         self.tok_out_dev = self.arena.alloc_many(i32, 8);
         self.mrope_pos_dev = self.arena.alloc_many(i32, B * 3);
         self.sample_cfg_dev = self.arena.alloc_one(cuda.CSampleConfig);
+        self.seen_bits_dev = self.arena.alloc_many(u32, seen_bits_words);
         self.cpu_seq_ctr = self.arena.alloc_many(u32, 2);
         self.cpu_err_dev = self.arena.alloc_one(i32);
         self.live_counts_dev = self.arena.alloc_many(u32, constants.layer_count * constants.expert_count);
@@ -683,6 +799,14 @@ pub const Engine = struct {
             tiger.assert_cuda(cuda.q4_cuda_host_get_device_pointer(&dp, hp.?));
             self.ple_host_f16 = @ptrCast(@alignCast(hp.?));
             self.ple_dev_f16 = dp;
+        }
+        // Pinned host mirror for presence_penalty token bitset (~30 KiB)
+        {
+            var hp: ?*anyopaque = null;
+            tiger.assert_cuda(cuda.q4_cuda_malloc_host_pinned(&hp, @as(usize, seen_bits_words) * 4, 0));
+            const ptr: [*]u32 = @ptrCast(@alignCast(hp.?));
+            @memset(ptr[0..seen_bits_words], 0);
+            self.seen_bits_host = ptr;
         }
 
         // Start AVX-512 VNNI CPU MoE worker pool if any layer is on host RAM
@@ -798,6 +922,7 @@ pub const Engine = struct {
         self.dcache.deinit();
         if (self.mrope_pos_host.len > 0) tiger.free_host_slice(i32, self.mrope_pos_host);
         if (self.cpu_moe_host) |p| _ = cuda.q4_cuda_free_host(p);
+        if (self.seen_bits_host) |p| _ = cuda.q4_cuda_free_host(@ptrCast(p));
         if (self.ple_host_f16) |p| _ = cuda.q4_cuda_free_host(@ptrCast(p));
         if (self.host_kv_pinned) |p| _ = cuda.q4_cuda_free_host(p);
         if (self.stream) |s| _ = cuda.q4_cuda_stream_destroy(s);
@@ -2482,6 +2607,24 @@ pub const Engine = struct {
         return self.generate_with_images_ckpt(prompt_tokens, images, max_new_tokens, sample, stop_token_id, cb_ctx, cb, 0);
     }
 
+    fn mark_seen_token(self: *Engine, tok: i32, active: bool) void {
+        if (!active) return;
+        if (tok < 0 or tok >= constants.eos_token_id) return;
+        const u: u32 = @intCast(tok);
+        const word_idx: usize = u >> 5;
+        const bit: u32 = @as(u32, 1) << @intCast(u & 31);
+        const host = self.seen_bits_host.?;
+        if ((host[word_idx] & bit) == 0) {
+            host[word_idx] |= bit;
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(
+                @ptrCast(self.seen_bits_dev + word_idx),
+                @ptrCast(host + word_idx),
+                4,
+                self.stream,
+            ));
+        }
+    }
+
     pub fn generate_with_images_ckpt(
         self: *Engine,
         prompt_tokens: []const i32,
@@ -2572,13 +2715,22 @@ pub const Engine = struct {
             }
         }
 
-        // Upload sampling config
+        // Upload sampling config & reset presence_penalty bitset if enabled
+        const use_presence = (sample.presence_penalty != 0.0);
+        if (use_presence) {
+            @memset(self.seen_bits_host.?[0..seen_bits_words], 0);
+            tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(self.seen_bits_dev), 0, @as(usize, seen_bits_words) * 4, self.stream));
+        }
         const cfg: cuda.CSampleConfig = .{
             .inv_temp = if (sample.temperature > 1e-6) (1.0 / sample.temperature) else 0.0,
             .top_p = sample.top_p,
             .top_k = sample.top_k,
             .min_p = sample.min_p,
             .seed = if (sample.seed != 0) sample.seed else tiger.clock_monotonic_ns(),
+            .presence_penalty = sample.presence_penalty,
+            .n_extra_seen = 0,
+            .seen_bits = if (use_presence) self.seen_bits_dev else null,
+            .extra_seen = @splat(0),
         };
         tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.sample_cfg_dev), @ptrCast(&cfg), @sizeOf(cuda.CSampleConfig), self.stream));
 
@@ -2643,6 +2795,8 @@ pub const Engine = struct {
 
         // Decode loop!
         const t_dec_0 = tiger.clock_monotonic_ns();
+        const starts_in_think = (prompt_tokens.len > 0 and prompt_tokens[prompt_tokens.len - 1] == constants.think_open_id);
+        var think_guard = ThinkGuard.init(starts_in_think, sample.max_think_tokens, sample.detect_think_loop);
         var gen: u32 = 0;
         var last_adapt_gen: u32 = 0;
         while (gen < max_new_tokens) {
@@ -2658,6 +2812,9 @@ pub const Engine = struct {
             self.cached_tokens[self.cached_len] = next_tok;
             self.cached_len += 1;
             self.lookup.push(next_tok);
+            self.mark_seen_token(next_tok, use_presence);
+            think_guard.observe(next_tok);
+            const force_close_think = think_guard.should_force_close();
 
             // Dynamic online Bank-A adaptation: complete any finished async swap, and every >=16 tokens promote hot misses!
             self.dcache.poll_async_swaps(self.stream);
@@ -2669,7 +2826,7 @@ pub const Engine = struct {
             // Speculative decoding path: Prompt Lookup (0 VRAM) -> Native 1-Layer MTP!
             const rem_gen = max_new_tokens - gen;
             const rem_ctx = self.max_ctx - 1 - self.seq_pos;
-            const max_k: u32 = if (self.use_spec and rem_gen > 1 and rem_ctx >= 2)
+            const max_k: u32 = if (self.use_spec and !force_close_think and rem_gen > 1 and rem_ctx >= 2)
                 @intCast(@min(decode_batch_max - 1, @min(rem_gen - 1, rem_ctx - 1)))
             else
                 0;
@@ -2714,8 +2871,8 @@ pub const Engine = struct {
                 self.forward_pass_step_verify(verify_toks[0..B_ver], pre_seq, pre_rope);
 
                 // Exact distribution-preserving verification:
-                // When use_graphs && inv_temp <= 0, greedy argmax already ran INSIDE verify_graph_post!
-                if (cfg.inv_temp <= 0.0) {
+                // When use_graphs && inv_temp <= 0 && !use_presence, greedy argmax already ran INSIDE verify_graph_post!
+                if (cfg.inv_temp <= 0.0 and !use_presence) {
                     if (!self.use_graphs) {
                         cuda.q4_sample_logits(self.logits_f32, self.sample_cfg_dev, self.tok_out_dev, @intCast(B_ver), constants.vocab_size, self.stream);
                     }
@@ -2724,6 +2881,11 @@ pub const Engine = struct {
                     while (bi < B_ver) : (bi += 1) {
                         var sc = cfg;
                         sc.seed +%= @as(u64, gen + bi) *% 0x9E3779B97F4A7C15;
+                        if (use_presence) {
+                            sc.n_extra_seen = @intCast(bi);
+                            var ei: u32 = 0;
+                            while (ei < bi) : (ei += 1) sc.extra_seen[ei] = drafts[ei];
+                        }
                         tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.sample_cfg_dev), @ptrCast(&sc), @sizeOf(cuda.CSampleConfig), self.stream));
                         cuda.q4_sample_logits(
                             self.logits_f32 + @as(usize, bi) * constants.vocab_size,
@@ -2782,13 +2944,19 @@ pub const Engine = struct {
                     self.cached_tokens[self.cached_len] = dt;
                     self.cached_len += 1;
                     self.lookup.push(dt);
+                    self.mark_seen_token(dt, use_presence);
+                    think_guard.observe(dt);
                     if (dt == stop_token_id or dt == constants.eos_token_id or dt == constants.im_end_token_id or gen >= max_new_tokens) {
                         stopped = true;
                         break;
                     }
                 }
                 if (stopped) break;
-                next_tok = sampled[n_accept];
+                if (think_guard.should_force_close()) {
+                    next_tok = constants.think_close_id;
+                } else {
+                    next_tok = sampled[n_accept];
+                }
                 continue;
             }
 
@@ -2797,8 +2965,8 @@ pub const Engine = struct {
                 self.flush_mtp_pending_refresh();
             }
 
-            // Bump RNG seed each step for stochastic sampling
-            if (cfg.inv_temp > 0.0) {
+            // Bump RNG seed each step for stochastic sampling (and reset n_extra_seen=0 for presence_penalty)
+            if (cfg.inv_temp > 0.0 or use_presence) {
                 var sc = cfg;
                 sc.seed +%= @as(u64, gen) *% 0x9E3779B97F4A7C15;
                 tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.sample_cfg_dev), @ptrCast(&sc), @sizeOf(cuda.CSampleConfig), self.stream));
@@ -2828,10 +2996,15 @@ pub const Engine = struct {
             }
             tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(&next_tok), @ptrCast(self.tok_out_dev), 4, self.stream));
             tiger.assert_cuda(cuda.q4_cuda_stream_sync(self.stream.?));
+            if (force_close_think) {
+                next_tok = constants.think_close_id;
+            }
         }
 
         const t_dec_1 = tiger.clock_monotonic_ns();
         stats.decode_ms = @as(f64, @floatFromInt(t_dec_1 - t_dec_0)) / 1e6;
+        stats.think_tokens = think_guard.think_tokens;
+        stats.think_cut = think_guard.cut_reason;
 
         // Snapshot finished multi-turn prefix into RAM/disk PrefixStore (zero overhead for short prompts < 256!)
         if (self.mtp_pending_refresh) {

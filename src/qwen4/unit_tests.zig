@@ -2,6 +2,7 @@
 // VRAM byte sizing, and Qwen4 chat encoder anti-injection).
 const std = @import("std");
 const constants = @import("constants.zig");
+const engine_mod = @import("engine.zig");
 const server_mod = @import("server.zig");
 const tiger = @import("../tiger.zig");
 const tokenizer_mod = @import("tokenizer.zig");
@@ -517,4 +518,42 @@ test "qwen4 vision smart_resize plan, base64_decode, PNG probe, and multipart im
     try std.testing.expectEqual(constants.image_token_id, ids[s]);
     try std.testing.expectEqual(constants.image_token_id, ids[s + ic.refs[0].tokens - 1]);
     try std.testing.expectEqual(constants.vision_end_token_id, ids[s + ic.refs[0].tokens]);
+}
+
+test "ThinkGuard enforces thinking budget and catches repeating n-gram loops" {
+    // 1. Budget cap triggers cleanly once and never re-triggers after </think>
+    var g_budget = engine_mod.ThinkGuard.init(true, 10, true);
+    for (0..9) |k| {
+        g_budget.observe(@intCast(100 + k));
+        try std.testing.expect(!g_budget.should_force_close());
+    }
+    g_budget.observe(109);
+    try std.testing.expect(g_budget.should_force_close());
+    try std.testing.expectEqual(engine_mod.ThinkCutReason.budget, g_budget.cut_reason);
+    try std.testing.expect(!g_budget.should_force_close()); // never fires twice
+    g_budget.observe(constants.think_close_id);
+    try std.testing.expect(!g_budget.in_think);
+
+    // 2. Non-repeating tokens inside <think> do NOT trigger loop detector
+    var g_clean = engine_mod.ThinkGuard.init(true, 0, true);
+    for (0..300) |k| {
+        g_clean.observe(@intCast(1000 + k));
+        try std.testing.expect(!g_clean.should_force_close());
+    }
+    try std.testing.expectEqual(engine_mod.ThinkCutReason.none, g_clean.cut_reason);
+
+    // 3. Exact 16-token repeating phrase triggers loop detector by the 4th repetition
+    var g_loop = engine_mod.ThinkGuard.init(true, 0, true);
+    var triggered = false;
+    var step: usize = 0;
+    while (step < 128) : (step += 1) {
+        g_loop.observe(@intCast(500 + (step % 16)));
+        if (g_loop.should_force_close()) {
+            triggered = true;
+            break;
+        }
+    }
+    try std.testing.expect(triggered);
+    try std.testing.expectEqual(engine_mod.ThinkCutReason.loop, g_loop.cut_reason);
+    try std.testing.expect(step < 80); // triggers promptly on 4th repeat (<= 64 tokens)
 }

@@ -18,7 +18,11 @@ pub const ServerConfig = struct {
     default_top_p: f32 = 0.95,
     default_top_k: i32 = 20,
     default_min_p: f32 = 0.0,
+    default_presence_penalty: f32 = 0.0,
     default_max_tokens: u32 = 16384,
+    default_max_think_tokens: i32 = 0, // 0 = auto by effort (4096 low / 12288 high / 24576 xhigh), <0 = unlimited
+    detect_think_loop: bool = true,
+    keep_history_thinking: bool = false,
 };
 
 pub const max_messages: usize = 1024;
@@ -275,8 +279,10 @@ fn handle_client(
     var top_p: f32 = cfg.default_top_p;
     var top_k: i32 = cfg.default_top_k;
     var min_p: f32 = cfg.default_min_p;
+    var presence_penalty: f32 = cfg.default_presence_penalty;
     var max_toks_i32: i32 = @intCast(cfg.default_max_tokens);
-    var preserve: bool = true;
+    var max_think_i32: i32 = cfg.default_max_think_tokens;
+    var preserve: bool = cfg.keep_history_thinking;
     var enable_thinking: ?bool = null;
     var has_reasoning_effort: bool = false;
     var eff_buf: [32]u8 = undefined;
@@ -326,8 +332,12 @@ fn handle_client(
                 if (parse_json_i32(body, &pos)) |v| top_k = v else tokenizer_mod.skip_json_val(body, &pos);
             } else if (std.mem.eql(u8, k, "min_p")) {
                 if (parse_json_f32(body, &pos)) |v| min_p = v else tokenizer_mod.skip_json_val(body, &pos);
+            } else if (std.mem.eql(u8, k, "presence_penalty")) {
+                if (parse_json_f32(body, &pos)) |v| presence_penalty = v else tokenizer_mod.skip_json_val(body, &pos);
             } else if (std.mem.eql(u8, k, "max_tokens") or std.mem.eql(u8, k, "max_completion_tokens")) {
                 if (parse_json_i32(body, &pos)) |v| max_toks_i32 = v else tokenizer_mod.skip_json_val(body, &pos);
+            } else if (std.mem.eql(u8, k, "max_think_tokens")) {
+                if (parse_json_i32(body, &pos)) |v| max_think_i32 = v else tokenizer_mod.skip_json_val(body, &pos);
             } else if (std.mem.eql(u8, k, "preserve_thinking")) {
                 if (parse_json_bool(body, &pos)) |v| preserve = v else tokenizer_mod.skip_json_val(body, &pos);
             } else if (std.mem.eql(u8, k, "enable_thinking")) {
@@ -513,11 +523,35 @@ fn handle_client(
         }
     }
 
+    const eff_max_think: u32 = blk: {
+        if (std.mem.eql(u8, effort, "off") or max_think_i32 < 0) break :blk 0;
+        const raw_cap: u32 = if (max_think_i32 > 0)
+            @intCast(max_think_i32)
+        else if (std.mem.eql(u8, effort, "low"))
+            2048
+        else if (std.mem.eql(u8, effort, "xhigh"))
+            24576
+        else
+            12288;
+        if (eff_max >= 512) {
+            break :blk @min(raw_cap, (eff_max * 3) / 4);
+        }
+        break :blk raw_cap;
+    };
+
     const st = eng.generate_with_images_ckpt(
         bufs.tokens[0..n_prompt],
         imgs.refs[0..imgs.count],
         eff_max,
-        .{ .temperature = temp, .top_p = top_p, .top_k = top_k, .min_p = min_p },
+        .{
+            .temperature = temp,
+            .top_p = top_p,
+            .top_k = top_k,
+            .min_p = min_p,
+            .presence_penalty = presence_penalty,
+            .max_think_tokens = eff_max_think,
+            .detect_think_loop = cfg.detect_think_loop,
+        },
         tok.id_im_end,
         @ptrCast(&gctx),
         GenCtx.on_token,
@@ -556,18 +590,33 @@ fn handle_client(
         "length";
 
     const dec_tps = if (st.decode_ms > 0.0) (@as(f64, @floatFromInt(st.generated_tokens)) * 1000.0 / st.decode_ms) else 0.0;
+    const cut_tag: []const u8 = if (st.think_cut != .none) st.think_cut.name() else "";
     if (st.spec_steps > 0) {
         const acc = if (st.total_drafts > 0) (@as(f64, @floatFromInt(st.total_accepted)) * 100.0 / @as(f64, @floatFromInt(st.total_drafts))) else 0.0;
         const dl = @as(f64, @floatFromInt(st.total_accepted + st.spec_steps)) / @as(f64, @floatFromInt(st.spec_steps));
-        tiger.print_stdout(
-            "[req] prompt={d} (cached={d}) gen={d} tools={d} tc={d} spec={d:.1}%/{d:.2} | prefill={d:.1}ms | decode={d:.1}ms ({d:.1} tok/s)\n",
-            .{ st.prompt_tokens, st.cached_tokens, st.generated_tokens, n_tools, parser.tool_call_count, acc, dl, st.prefill_ms, st.decode_ms, dec_tps },
-        );
+        if (cut_tag.len > 0) {
+            tiger.print_stdout(
+                "[req] prompt={d} (cached={d}) gen={d} tools={d} tc={d} think_cut={s}({d}) spec={d:.1}%/{d:.2} | prefill={d:.1}ms | decode={d:.1}ms ({d:.1} tok/s)\n",
+                .{ st.prompt_tokens, st.cached_tokens, st.generated_tokens, n_tools, parser.tool_call_count, cut_tag, st.think_tokens, acc, dl, st.prefill_ms, st.decode_ms, dec_tps },
+            );
+        } else {
+            tiger.print_stdout(
+                "[req] prompt={d} (cached={d}) gen={d} tools={d} tc={d} spec={d:.1}%/{d:.2} | prefill={d:.1}ms | decode={d:.1}ms ({d:.1} tok/s)\n",
+                .{ st.prompt_tokens, st.cached_tokens, st.generated_tokens, n_tools, parser.tool_call_count, acc, dl, st.prefill_ms, st.decode_ms, dec_tps },
+            );
+        }
     } else {
-        tiger.print_stdout(
-            "[req] prompt={d} (cached={d}) gen={d} tools={d} tc={d} | prefill={d:.1}ms | decode={d:.1}ms ({d:.1} tok/s)\n",
-            .{ st.prompt_tokens, st.cached_tokens, st.generated_tokens, n_tools, parser.tool_call_count, st.prefill_ms, st.decode_ms, dec_tps },
-        );
+        if (cut_tag.len > 0) {
+            tiger.print_stdout(
+                "[req] prompt={d} (cached={d}) gen={d} tools={d} tc={d} think_cut={s}({d}) | prefill={d:.1}ms | decode={d:.1}ms ({d:.1} tok/s)\n",
+                .{ st.prompt_tokens, st.cached_tokens, st.generated_tokens, n_tools, parser.tool_call_count, cut_tag, st.think_tokens, st.prefill_ms, st.decode_ms, dec_tps },
+            );
+        } else {
+            tiger.print_stdout(
+                "[req] prompt={d} (cached={d}) gen={d} tools={d} tc={d} | prefill={d:.1}ms | decode={d:.1}ms ({d:.1} tok/s)\n",
+                .{ st.prompt_tokens, st.cached_tokens, st.generated_tokens, n_tools, parser.tool_call_count, st.prefill_ms, st.decode_ms, dec_tps },
+            );
+        }
     }
 
     if (stream) {

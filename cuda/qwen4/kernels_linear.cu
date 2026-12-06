@@ -499,6 +499,9 @@ sample_vocab_stage1_k(
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const float inv_temp = cfg ? cfg->inv_temp : 0.0f;
+    const float pres_pen = cfg ? cfg->presence_penalty : 0.0f;
+    const uint32_t* seen_bits = (cfg && pres_pen != 0.0f) ? cfg->seen_bits : nullptr;
+    const int n_extra = (seen_bits != nullptr) ? cfg->n_extra_seen : 0;
 
     const float* row = logits + (size_t)b * vocab;
     const int chunk = (((vocab + SAMPLE_CTAS - 1) / SAMPLE_CTAS) + 3) & ~3;
@@ -512,10 +515,21 @@ sample_vocab_stage1_k(
     for (; i + 3 < hi; i += blockDim.x * 4) {
         float4 v4 = *reinterpret_cast<const float4*>(row + i);
         float vals[4] = { v4.x, v4.y, v4.z, v4.w };
+        const uint32_t sb = (seen_bits != nullptr) ? seen_bits[i >> 5] : 0u;
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             float v = vals[k];
             int idx = i + k;
+            if (seen_bits != nullptr && idx < EOS_TOKEN) {
+                bool seen = ((sb >> (idx & 31)) & 1u) != 0u;
+                if (!seen && n_extra > 0) {
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        if (e < n_extra && cfg->extra_seen[e] == idx) { seen = true; break; }
+                    }
+                }
+                if (seen) v -= pres_pen;
+            }
             if (v > tv0) { tv1 = tv0; ti1 = ti0; tv0 = v; ti0 = idx; }
             else if (v > tv1) { tv1 = v; ti1 = idx; }
         }
@@ -523,6 +537,16 @@ sample_vocab_stage1_k(
     for (int j = lo + tid; j < hi; j += blockDim.x) {
         if (j >= lo + ((hi - lo) & ~3)) {
             float v = row[j];
+            if (seen_bits != nullptr && j < EOS_TOKEN) {
+                bool seen = ((seen_bits[j >> 5] >> (j & 31)) & 1u) != 0u;
+                if (!seen && n_extra > 0) {
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        if (e < n_extra && cfg->extra_seen[e] == j) { seen = true; break; }
+                    }
+                }
+                if (seen) v -= pres_pen;
+            }
             if (v > tv0) { tv1 = tv0; ti1 = ti0; tv0 = v; ti0 = j; }
             else if (v > tv1) { tv1 = v; ti1 = j; }
         }

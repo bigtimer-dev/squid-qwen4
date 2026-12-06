@@ -105,7 +105,12 @@ struct SampleConfig {
     int32_t top_k;
     float min_p;
     uint64_t seed;
+    float presence_penalty;
+    int32_t n_extra_seen;
+    const uint32_t* seen_bits;
+    int32_t extra_seen[8];
 };
+static_assert(sizeof(SampleConfig) == 72, "SampleConfig ABI mismatch with Zig CSampleConfig");
 
 #define Q4_CUDA_CHECK(call)                                                               \
     do {                                                                                  \
