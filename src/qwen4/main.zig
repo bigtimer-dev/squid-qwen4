@@ -37,6 +37,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var top_p: f32 = 0.95;
     var top_k: i32 = 20;
     var min_p: f32 = 0.0;
+    var presence_penalty: f32 = 0.0;
+    var max_think_tokens: i32 = 0; // 0 = auto by effort in serve, <0 = unlimited
+    var detect_think_loop: bool = true;
+    var keep_history_thinking: bool = false;
     var embed_host: bool = true;
     var kv_basin: bool = false;
     var mtp_k: u32 = 0;
@@ -75,6 +79,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         else if (std.mem.eql(u8, a, "--top-p") and i + 1 < argv.len) { i += 1; top_p = std.fmt.parseFloat(f32, std.mem.span(argv[i])) catch 0.95; }
         else if (std.mem.eql(u8, a, "--top-k") and i + 1 < argv.len) { i += 1; top_k = std.fmt.parseInt(i32, std.mem.span(argv[i]), 10) catch 20; }
         else if (std.mem.eql(u8, a, "--min-p") and i + 1 < argv.len) { i += 1; min_p = std.fmt.parseFloat(f32, std.mem.span(argv[i])) catch 0.0; }
+        else if (std.mem.eql(u8, a, "--presence-penalty") and i + 1 < argv.len) { i += 1; presence_penalty = std.fmt.parseFloat(f32, std.mem.span(argv[i])) catch 0.0; }
+        else if (std.mem.eql(u8, a, "--max-think-tokens") and i + 1 < argv.len) { i += 1; max_think_tokens = std.fmt.parseInt(i32, std.mem.span(argv[i]), 10) catch 0; }
+        else if (std.mem.eql(u8, a, "--no-think-loop-guard")) { detect_think_loop = false; }
+        else if (std.mem.eql(u8, a, "--keep-history-thinking")) { keep_history_thinking = true; }
         else if (std.mem.eql(u8, a, "--kv-basin")) { kv_basin = true; }
         else if (std.mem.eql(u8, a, "--embed-vram")) { embed_host = false; }
         else if (std.mem.eql(u8, a, "--mtp")) {
@@ -149,7 +157,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             .default_top_p = top_p,
             .default_top_k = top_k,
             .default_min_p = min_p,
+            .default_presence_penalty = presence_penalty,
             .default_max_tokens = max_tokens,
+            .default_max_think_tokens = max_think_tokens,
+            .detect_think_loop = detect_think_loop,
+            .keep_history_thinking = keep_history_thinking,
         });
         return 0;
     }
@@ -265,7 +277,15 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             prompt_ids[0..n_prompt],
             cli_imgs[0..image_count],
             max_tokens,
-            .{ .temperature = temp, .top_p = top_p, .top_k = top_k, .min_p = min_p },
+            .{
+                .temperature = temp,
+                .top_p = top_p,
+                .top_k = top_k,
+                .min_p = min_p,
+                .presence_penalty = presence_penalty,
+                .max_think_tokens = if (max_think_tokens > 0) @intCast(max_think_tokens) else 0,
+                .detect_think_loop = false,
+            },
             tok.id_im_end,
             @ptrCast(&pctx),
             PrintCtx.cb,
@@ -437,7 +457,10 @@ fn print_usage() void {
         \\  --ctx <N>                  Max context tokens (default: 65536)
         \\  --max-tokens <N>           Max generated tokens (default: 128, serve: 16384)
         \\  --effort <xhigh|high|low|off> Qwen4 reasoning effort (default: high)
-        \\  --temp <F> --top-p <F> --top-k <N> --min-p <F>  Sampling defaults (min-p 0 = off)
+        \\  --temp <F> --top-p <F> --top-k <N> --min-p <F> --presence-penalty <F>  Sampling defaults
+        \\  --max-think-tokens <N>     Thinking token budget before forcing </think> (0=auto by effort, -1=unlimited)
+        \\  --no-think-loop-guard      Disable n-gram repetition loop breaker inside <think>
+        \\  --keep-history-thinking    Preserve <think> blocks from earlier user turns (default: false)
         \\  --prompt <TEXT>            Prompt for generate/bench
         \\  --prompt-file <PATH>       Load prompt text from file (for long-context / needle tests)
         \\  --image <PATH>             Image file (PNG/JPEG/WebP, repeatable) for generate/vision-test
