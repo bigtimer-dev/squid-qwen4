@@ -35,8 +35,10 @@ A) DAILY DRIVER — 128K VRAM Q4 KV + NVFP4 + Host-MoE MTP + Prompt Lookup (Reco
    Qwen4's native 1-layer MTP drafter with host-resident NVFP4 experts (+433 MiB
    pinned RAM, reclaiming +432 MiB VRAM for target experts!) + pruned 98K draft
    vocab + zero-VRAM Prompt Lookup, caches 3,129 hottest experts across all 40
-   layers (416 dynamic Bank-A + 2,713 persistent Bank-B seeded from the 6-domain
-   routing prior), and enables the 2 GiB RAM PrefixStore (27x multi-turn TTFT).
+   layers (327 dynamic Bank-A + 2,802 persistent Bank-B seeded from the 6-domain
+   routing prior), uses B=2048 disjoint-aliased prefill + 64-slot ring-buffered
+   PCIe MoE + Tensor Core QSA indexer/attention (~1,102–1,193 tok/s prefill!),
+   and enables the 2 GiB RAM PrefixStore (27x multi-turn TTFT).
 
    Stock Qwen4-35B-A3B (via launcher / SquidCtl):
      MODEL=qwen4 QWEN4_MODE=nvfp4 QWEN4_KV=q4 QWEN4_EFFORT=high \
@@ -60,21 +62,22 @@ A) DAILY DRIVER — 128K VRAM Q4 KV + NVFP4 + Host-MoE MTP + Prompt Lookup (Reco
        --host 127.0.0.1 --port 8080
 
    Measured (RTX 4060 Laptop 8 GB, post Session 2 hill-climb 2026-12-06):
-     - Warm load time: ~19.2–20.2 s (1.33 GiB dense VRAM + 1.61 GiB runtime/KV + 3,129 cached experts = 126 MiB free)
+     - Warm load time: ~19.2–20.4 s (1.33 GiB dense VRAM + 1.46 GiB runtime/KV + 3,129 cached experts = 126 MiB free)
        First run per checkpoint creates `qwen4-dense-nvfp4-mtphost.cache` (1.4 GiB) + `qwen4-mtp-experts-nvfp4.cache` (433 MiB)
        in ~25 s; all subsequent launches hit disk cache in ~19–20 s.
      - Pinned RAM: 17.30 GiB experts (40 target + 1 MTP layer) + 0.95 GiB embed (2 MiB THP)
      - Short decode (6-prompt unseen median, `--mtp 1 --mtp-vocab 98304 --lookup`): 99.70–100.10 tok/s (peak 104.0–106.1 tok/s)
-     - Short decode (no-spec baseline, `--mtp 0`): 71.45 tok/s median; short prefill median: 211.6 ms
+     - Short decode (no-spec baseline, `--mtp 0`): 71.45 tok/s median; short prefill median: 189–212 ms
      - OBLITERATED verified (`--mtp 1 --mtp-vocab 98304 --lookup`):
          * 100.88 tok/s (`effort=off`, greedy Rust code, 96.3% acc, dl=1.96)
          *  90.94 tok/s (`effort=low`, stochastic `T=0.70, min_p=0.08, top_k=0`, 72.8% acc, dl=1.73)
-     - Long-context decode (`1K -> 64K`, `--mtp 1 --mtp-vocab 98304`): 77.15 / 77.87 / 77.09 / 76.17 tok/s (flat ~76–78 tok/s!)
-     - Long-context prefill (`1K -> 64K`): 526.5 / 663.8 / 609.2 / 569.3 tok/s (cuBLAS FP16 TC)
-     - 106,358-token dual-needle-in-a-haystack (35% & 80% depth, `--mtp 1`): 2/2 exact PASS @ 502.3 tok/s prefill, 69.90 tok/s decode (92.3% acc)
-     - 124,946-token (95.3% of 128K ctx, no-spec) stress run: clean PASS @ 516.6 tok/s prefill, 50.85 tok/s decode
+         * 16,736-token dual-needle (35% & 80% depth): 2/2 exact PASS @ 1,029.7 tok/s prefill (16.25 s), 92.3% acc
+     - Long-context decode (`1K -> 64K`, `--mtp 1 --mtp-vocab 98304`): 77.33 / 79.31 / 77.77 / 80.97 tok/s (flat ~78–81 tok/s!)
+     - Long-context prefill (`1K -> 64K`, B=2048 + TC QSA + 64-slot ring): 646.9 / 1,192.8 / 1,132.3 / 1,101.8 tok/s (64K in 59.5 s!)
+     - 121,716-token (93% of 128K ctx, `--mtp 1`): 1,041.9 tok/s prefill (116.8 s), 67.30 tok/s decode (85.3% acc)
+     - 106,358-token dual-needle-in-a-haystack (35% & 80% depth, `--mtp 1`): 2/2 exact PASS @ 69.90 tok/s decode (92.3% acc)
      - Multi-turn PrefixStore (2,335-tok system prompt): cold 4,689.2 ms -> RAM hit 166.3–172.1 ms (27x–28x) -> disk restore 660.9 ms (7.1x, bit-exact)
-     - Vision (PNG/JPEG/WebP, OpenAI `image_url` & `--image`): 0 permanent VRAM (runs in prefill scratch, fits up to 3,098 tok/img @ 128K),
+     - Vision (PNG/JPEG/WebP, OpenAI `image_url` & `--image`): 0 permanent VRAM (runs in prefill scratch, fits up to 2,360 tok/img @ 128K),
        ~855 MiB pinned RAM loaded lazily on first image (~1.35 s), 107–184 ms encode (64–300 tok), multi-turn prefix + LRU vision caching
 
 B) FAST INSTANT REPLY — 128K VRAM Q4 KV + Host-MoE MTP + Reasoning Effort Off
@@ -157,6 +160,7 @@ Environment variables:
   QWEN4_MIN_P=0.0                Default min_p truncation threshold (0.08 recommended for OBLITERATED)
   SQUID_PREFIX_RAM_MB=2048       Engine-level PrefixStore host RAM cap in MiB (0 = disable RAM store)
   SQUID_PREFIX_DIR=<DIR>         Engine-level PrefixStore disk directory (equivalent to `--cache-dir`)
+  SQUID_PREFILL_CHUNK=2048       Prefill chunk size (default: 2048 for ctx<=256K, 1024 for >256K; range 256–2048)
   SQUID_NO_WEIGHT_CACHE=1        Bypass disk-cached pre-quantized dense/MTP weight caches (force rebuild)
   SQUID_MTP_VRAM_EXPERTS=1       Escape hatch: pin MTP experts in VRAM instead of host RAM (-256 Bank-B slots)
   SQUID_CPU_MOE=1                Enable 8-thread AVX-512 VNNI i16 CPU MoE on CPUs 0–7
