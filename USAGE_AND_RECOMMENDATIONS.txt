@@ -124,6 +124,24 @@ D) ULTRA-LONG CONTEXT (256K–1M) — BasinQSA Host-Backed QSA KV + Host-MoE MTP
        and avoids PCIe reads during sparse attention).
      - Enable `QWEN4_BASIN=1` only when you need `CTX >= 262144` (256K–1M).
 
+E) DECOMPILE & CODE UNDERSTANDING — 128K VRAM Q4 KV + Low ThinkGuard + Presence Penalty
+   Benchmarked optimal configuration for binary decompilation, reverse engineering,
+   and multi-step coding agents (`pi` + `ghidra-decomp` + `fast-decompile` skill).
+   Eliminates runaway `<think>` rumination loops while preserving multi-step reasoning.
+
+   Settings (selectable as Preset 5 in SquidCtl):
+     MODEL=qwen4-obliterated QWEN4_MODE=nvfp4 QWEN4_KV=q4 QWEN4_EFFORT=low \
+     QWEN4_MTP=1 QWEN4_MTP_VOCAB=98304 QWEN4_LOOKUP=1 QWEN4_PREFIX_RAM_MB=2048 \
+     QWEN4_TEMP=1.00 QWEN4_TOP_P=0.95 QWEN4_MIN_P=0.00 QWEN4_TOP_K=20 \
+     QWEN4_PRESENCE_PENALTY=1.00 QWEN4_MAX_THINK_TOKENS=2048 MAX_OUT=16384 CTX=131072
+
+   Measured (6-run 5-tier stripped ELF DecompileBench in `pi`):
+     - `effort=low` + `max_think=2048` + `presence_penalty=1.0` + `ghidra-decomp` + `fast-decompile`:
+       **4/5 full pass (36/41 tests; 100% pass on Tiers 1–4 `-O0`/`-O2` stripped PIE binaries)**
+       at **77.6–85.0 tok/s**, zero runaway loops across ~240k generated tokens.
+     - `effort=off` is 2.4× faster on simple Tiers 1–2 (`50–89s`) but drops to **2/5** on both
+       stock and uncensored Qwen4 due to multi-step tool-call loops without `<think>`.
+
 
 --------------------------------------------------------------------------------
 2. KEY KNOBS & ENVIRONMENT VARIABLES
@@ -143,10 +161,13 @@ CLI flags (`squid-qwen4 serve <packed_model_dir>`):
   --cache-dir <DIR>              Optional disk directory for persistent `.q4kv` multi-turn PrefixStore slots
   --no-prefix-disk               Disable disk persistence for PrefixStore (RAM-only)
   --no-ple                       Disable 19 GiB NVMe PLE table (ablation/testing only)
-  --temp <F> --top-p <F> --min-p <F> --top-k <N>
-                                 Default sampling parameters (Stock: 1.0 / 0.95 / 0.0 / 20;
-                                 OBLITERATED thinking: 0.70 / 0.95 / 0.08 / 0; min_p=0 disables min-p;
-                                 clients can also pass `"min_p"` per request in OpenAI JSON)
+  --temp <F> --top-p <F> --min-p <F> --top-k <N> --presence-penalty <F>
+                                 Default sampling parameters (Stock/DealignAI: 1.0 / 0.95 / 0.0 / 20 / 1.0;
+                                 presence_penalty=1.0 prevents thinking/repetition loops with 30 KiB VRAM bitset)
+  --max-think-tokens <N>         ThinkGuard thinking token cap before injecting `</think>`
+                                 (0 = auto by effort: 2048 low / 12288 high / 24576 xhigh; -1 = unlimited)
+  --no-think-loop-guard          Disable 12-token n-gram loop breaker inside `<think>`
+  --keep-history-thinking        Preserve `<think>` blocks from earlier user turns (default: false)
   --image <PATH>                 Image file (PNG/JPEG/WebP, repeatable) for `generate` / `vision-test`
   --host <ADDR> --port <P>       Bind address (default: 127.0.0.1:8080)
 
@@ -157,7 +178,9 @@ Environment variables:
   QWEN4_LOOKUP=1                 Enable Prompt Lookup n-gram speculation in launchers / SquidCtl
   QWEN4_PREFIX_RAM_MB=2048       Multi-slot RAM PrefixStore cap in MiB in launchers / SquidCtl (0 = off)
   QWEN4_PREFIX_DIR=<DIR>         Optional disk persistence directory for PrefixStore `.q4kv` slots
-  QWEN4_MIN_P=0.0                Default min_p truncation threshold (0.08 recommended for OBLITERATED)
+  QWEN4_MIN_P=0.0                Default min_p truncation threshold
+  QWEN4_PRESENCE_PENALTY=1.0     Default GPU presence_penalty (1.0 recommended to prevent thinking loops)
+  QWEN4_MAX_THINK_TOKENS=0       ThinkGuard budget override (0 = auto: 2048 low / 12288 high / 24576 xhigh)
   SQUID_PREFIX_RAM_MB=2048       Engine-level PrefixStore host RAM cap in MiB (0 = disable RAM store)
   SQUID_PREFIX_DIR=<DIR>         Engine-level PrefixStore disk directory (equivalent to `--cache-dir`)
   SQUID_PREFILL_CHUNK=2048       Prefill chunk size (default: 2048 for ctx<=256K, 1024 for >256K; range 256–2048)
@@ -228,3 +251,9 @@ Environment variables:
    `tokenizer_config.json`, `tiktoken.model`, and `tokenizer-compat/chat_template.jinja` are
    symlinked from that folder — either delete only `model-*.safetensors` or dereference those
    small metadata symlinks before removing the whole `-hf` directory.
+10. Anti-loop & decompilation best practices (`--presence-penalty 1.0`, `ThinkGuard`, `ghidra-decomp`):
+   - Keep `QWEN4_PRESENCE_PENALTY=1.0` and default `preserve_thinking=false` (old user turns'
+     `<think>` blocks are dropped while active tool-call turns still retain reasoning).
+   - For binary decompilation in `pi`, select Preset 5 (**Decompile & Code Understanding**) in
+     SquidCtl (`effort=low`, `max_think=2048`, `max_out=16384`) and use `ghidra-decomp` (with
+     `--list` / `--func` for large binaries) + the `fast-decompile` skill.
