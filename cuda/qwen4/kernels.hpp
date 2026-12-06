@@ -124,6 +124,25 @@ void q4_ple_layer_forward(
     void* stream
 );
 
+void q4_ple_layer_forward_oop(
+    const qwen4::PleLayerWeights* ple,
+    const void* ple_emb_f16,    // [B, 2048] FP16 (mapped pinned host buffer!)
+    float* H_inout,             // [B, 8192] FP32
+    const float* conv_state_in, // [9, 8192] FP32
+    float* conv_state_out,      // [9, 8192] FP32 (may alias conv_state_in)
+    float* saved_norm_gated,    // optional [B, 8192] FP32 for speculative rollback
+    float* scratch_f32,         // [B, 4*8192 + 2048] FP32
+    int B,
+    void* stream
+);
+
+void q4_ple_conv_advance(
+    const float* saved_norm_gated, // [B, 8192] FP32
+    float* conv_state_f32,         // [9, 8192] FP32
+    int n_commit,
+    void* stream
+);
+
 // ---- Gated DeltaNet (30 layers) ----
 void q4_gdn_conv1d_silu(
     const float* qkv_in,        // [B, 8192] FP32
@@ -131,6 +150,23 @@ void q4_gdn_conv1d_silu(
     float* conv_state_f32,      // [3, 8192] FP32
     float* qkv_out,             // [B, 8192] FP32
     int B,
+    void* stream
+);
+
+void q4_gdn_conv1d_silu_oop(
+    const float* qkv_in,        // [B, 8192] FP32
+    const void* conv_w_bf16,    // [8192, 4] BF16
+    const float* conv_state_in, // [3, 8192] FP32
+    float* conv_state_out,      // [3, 8192] FP32
+    float* qkv_out,             // [B, 8192] FP32
+    int B,
+    void* stream
+);
+
+void q4_gdn_conv1d_advance(
+    const float* qkv_in,        // [B, 8192] FP32
+    float* conv_state_f32,      // [3, 8192] FP32
+    int n_commit,
     void* stream
 );
 
@@ -155,6 +191,29 @@ void q4_gdn_step(
     void* out_f16,              // [B, 4096] FP16 (input to out_proj)
     float* scratch_f32,         // chunked prefill scratch when B > 8
     int B,
+    void* stream
+);
+
+void q4_gdn_step_oop(
+    const float* qkv_conv,      // [B, 8192] FP32
+    const float* g_in,          // [B, 32] FP32
+    const float* beta_in,       // [B, 32] FP32
+    const float* z_in,          // [B, 4096] FP32
+    const void* norm_w_bf16,    // [128] BF16
+    const float* ssm_state_in,  // [32, 128, 128] FP32
+    float* ssm_state_out,       // [32, 128, 128] FP32
+    void* out_f16,              // [B, 4096] FP16
+    float* scratch_f32,
+    int B,
+    void* stream
+);
+
+void q4_gdn_ssm_replay(
+    const float* qkv_conv,      // [B, 8192] FP32
+    const float* g_in,          // [B, 32] FP32
+    const float* beta_in,       // [B, 32] FP32
+    float* ssm_state_f32,       // [32, 128, 128] FP32 (updated in-place by n_commit steps)
+    int n_commit,
     void* stream
 );
 
@@ -194,6 +253,20 @@ void q4_qsa_indexer_and_select(
     int pos_host,
     int rope_pos_host,
     const int32_t* mrope_pos_dev,
+    int B,
+    int max_blocks,
+    void* stream
+);
+
+void q4_qsa_indexer_update_kpool_only(
+    const float* idx_qk_in,     // [B, 640] FP32
+    const void* k_norm_bf16,    // [128] BF16 (zero-centered 1+w)
+    float* idx_tail_k,          // [4, 128] FP32
+    int32_t* idx_tail_pos,      // [4, 3]
+    void* idx_k_pool_fp8,       // [max_blocks, 128]
+    float* idx_k_pool_scales,   // [max_blocks]
+    int pos_host,
+    int rope_pos_host,
     int B,
     int max_blocks,
     void* stream
@@ -320,18 +393,20 @@ void q4_route_trace_accum(
 // Utility: increment device position counter inside CUDA graph
 void q4_advance_pos(int32_t* pos_dev, int delta, void* stream);
 
-// MTP fusion: H_mtp[0..3] = fc_embed(rms_norm(embed)) + fc_hidden(rms_norm(last_hidden))
+// MTP fusion: H_mtp[b, s, :] = fc_hidden(norm_h(last_hc_state)[b, s, :]) + fc_embed(norm_e(embed[next_tok[b]]))
 void q4_mtp_fuse_inputs(
     const void* embed_bf16,
     const int32_t* next_tok_dev,
-    const float* last_hidden,   // [B, 2048] FP32 (from final HC mixer)
-    const void* norm_e_bf16,    // [2048] (zero-centered 1+w)
-    const void* norm_h_bf16,    // [2048] (zero-centered 1+w)
+    const float* last_hc_state, // [B, 8192] FP32 (4 HC streams from Layer 39!)
+    const void* norm_e_bf16,    // [2048] BF16 (zero-centered 1+w)
+    const void* norm_h_bf16,    // [8192] BF16 (zero-centered 1+w across 4 HC streams)
     const qwen4::LinearWeight* fc_embed,
     const qwen4::LinearWeight* fc_hidden,
-    void* scratch_f16,
-    float* H_mtp_out,           // [B, 8192] FP32 (4 identical copies)
+    void* scratch_buf,          // >= B * (2048*2 + 8192*2 + 2048*4) bytes
+    void* gemm_scratch,         // nullable (prefill cuBLAS scratch for B > 8)
+    float* H_mtp_out,           // [B, 8192] FP32
     int B,
+    int global_h_norm,          // 0 = grouped per-stream RMSNorm, 1 = global 8192 RMSNorm
     void* stream
 );
 

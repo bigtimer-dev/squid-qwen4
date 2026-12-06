@@ -27,6 +27,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var prompt_file: []const u8 = "";
     var effort: []const u8 = "high";
     var prior_path: []const u8 = "";
+    var cache_dir: []const u8 = "";
+    var no_prefix_disk: bool = false;
     var port: u16 = 8080;
     var ctx: u32 = 65536;
     var max_tokens: u32 = if (std.mem.eql(u8, cmd, "serve")) 16384 else 128;
@@ -34,9 +36,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var temp: f32 = if (std.mem.eql(u8, cmd, "serve")) 1.0 else 0.0;
     var top_p: f32 = 0.95;
     var top_k: i32 = 20;
+    var min_p: f32 = 0.0;
     var embed_host: bool = true;
     var kv_basin: bool = false;
-    var load_mtp: bool = false;
+    var mtp_k: u32 = 0;
+    var mtp_vocab: u32 = 98304;
+    var use_lookup: bool = false;
     var enable_ple: bool = true;
     var raw_prompt: bool = false;
     var image_paths: [vision_mod.images_per_request_max][]const u8 = @splat("");
@@ -61,15 +66,33 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         }
         else if (std.mem.eql(u8, a, "--effort") and i + 1 < argv.len) { i += 1; effort = std.mem.span(argv[i]); }
         else if (std.mem.eql(u8, a, "--prior") and i + 1 < argv.len) { i += 1; prior_path = std.mem.span(argv[i]); }
+        else if (std.mem.eql(u8, a, "--cache-dir") and i + 1 < argv.len) { i += 1; cache_dir = std.mem.span(argv[i]); }
+        else if (std.mem.eql(u8, a, "--no-prefix-disk")) { no_prefix_disk = true; }
         else if (std.mem.eql(u8, a, "--host") and i + 1 < argv.len) { i += 1; host = std.mem.span(argv[i]); }
         else if (std.mem.eql(u8, a, "--port") and i + 1 < argv.len) { i += 1; port = std.fmt.parseInt(u16, std.mem.span(argv[i]), 10) catch 8080; }
         else if (std.mem.eql(u8, a, "--model-name") and i + 1 < argv.len) { i += 1; model_name = std.mem.span(argv[i]); }
         else if (std.mem.eql(u8, a, "--temp") and i + 1 < argv.len) { i += 1; temp = std.fmt.parseFloat(f32, std.mem.span(argv[i])) catch 0.0; }
         else if (std.mem.eql(u8, a, "--top-p") and i + 1 < argv.len) { i += 1; top_p = std.fmt.parseFloat(f32, std.mem.span(argv[i])) catch 0.95; }
         else if (std.mem.eql(u8, a, "--top-k") and i + 1 < argv.len) { i += 1; top_k = std.fmt.parseInt(i32, std.mem.span(argv[i]), 10) catch 20; }
+        else if (std.mem.eql(u8, a, "--min-p") and i + 1 < argv.len) { i += 1; min_p = std.fmt.parseFloat(f32, std.mem.span(argv[i])) catch 0.0; }
         else if (std.mem.eql(u8, a, "--kv-basin")) { kv_basin = true; }
         else if (std.mem.eql(u8, a, "--embed-vram")) { embed_host = false; }
-        else if (std.mem.eql(u8, a, "--mtp")) { load_mtp = true; }
+        else if (std.mem.eql(u8, a, "--mtp")) {
+            if (i + 1 < argv.len) {
+                const nxt = std.mem.span(argv[i + 1]);
+                if (nxt.len > 0 and nxt[0] >= '0' and nxt[0] <= '9') {
+                    mtp_k = std.fmt.parseInt(u32, nxt, 10) catch 1;
+                    i += 1;
+                } else {
+                    mtp_k = 1;
+                }
+            } else {
+                mtp_k = 1;
+            }
+        }
+        else if (std.mem.eql(u8, a, "--mtp-vocab") and i + 1 < argv.len) { i += 1; mtp_vocab = std.fmt.parseInt(u32, std.mem.span(argv[i]), 10) catch 65536; }
+        else if (std.mem.eql(u8, a, "--lookup")) { use_lookup = true; }
+        else if (std.mem.eql(u8, a, "--no-lookup")) { use_lookup = false; }
         else if (std.mem.eql(u8, a, "--no-ple")) { enable_ple = false; }
         else if (std.mem.eql(u8, a, "--raw")) { raw_prompt = true; }
     }
@@ -92,7 +115,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return run_vision_test(model_dir, image_paths[0..image_count]);
     }
 
-    const runtime_reserve = engine_mod.Engine.predict_runtime_vram_bytes(ctx, kv_fmt, kv_basin, load_mtp);
+    const load_mtp: bool = (mtp_k > 0);
+    const use_spec: bool = load_mtp or use_lookup;
+    const runtime_reserve = engine_mod.Engine.predict_runtime_vram_bytes(ctx, kv_fmt, kv_basin, load_mtp, use_spec);
     var weights: weights_mod.ModelWeights = .{};
     if (!weights.load(model_dir, qmode, embed_host, load_mtp, enable_ple, runtime_reserve)) {
         return 1;
@@ -106,7 +131,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     defer tok.deinit();
 
     var eng: engine_mod.Engine = .{};
-    eng.init(&weights, model_dir, ctx, kv_fmt, kv_basin, true, prior_path);
+    eng.init(&weights, model_dir, ctx, kv_fmt, kv_basin, true, prior_path, mtp_k, mtp_vocab, use_lookup);
+    if (cache_dir.len > 0 or no_prefix_disk) {
+        var ram_mb: usize = 2048;
+        if (tiger.getenv("SQUID_PREFIX_RAM_MB")) |v| ram_mb = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 2048;
+        eng.configure_prefix_store(model_dir, ram_mb, if (no_prefix_disk) "" else cache_dir);
+    }
     defer eng.deinit();
 
     if (std.mem.eql(u8, cmd, "serve")) {
@@ -118,6 +148,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             .default_temperature = temp,
             .default_top_p = top_p,
             .default_top_k = top_k,
+            .default_min_p = min_p,
             .default_max_tokens = max_tokens,
         });
         return 0;
@@ -234,7 +265,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             prompt_ids[0..n_prompt],
             cli_imgs[0..image_count],
             max_tokens,
-            .{ .temperature = temp, .top_p = top_p, .top_k = top_k },
+            .{ .temperature = temp, .top_p = top_p, .top_k = top_k, .min_p = min_p },
             tok.id_im_end,
             @ptrCast(&pctx),
             PrintCtx.cb,
@@ -245,13 +276,24 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         }
         const dtps = if (st.decode_ms > 0.0) (@as(f64, @floatFromInt(st.generated_tokens)) * 1000.0 / st.decode_ms) else 0.0;
         const ptps = if (st.prefill_ms > 0.0) (@as(f64, @floatFromInt(st.prompt_tokens)) * 1000.0 / st.prefill_ms) else 0.0;
-        tiger.print_stdout("\n\n[stats] prompt={d} tok ({d:.1} ms, {d:.1} tok/s) | gen={d} tok ({d:.1} ms, {d:.2} tok/s)\n", .{
-            st.prompt_tokens, st.prefill_ms, ptps, st.generated_tokens, st.decode_ms, dtps,
-        });
+        if (st.spec_steps > 0) {
+            const acc = if (st.total_drafts > 0) (@as(f64, @floatFromInt(st.total_accepted)) * 100.0 / @as(f64, @floatFromInt(st.total_drafts))) else 0.0;
+            const dl = @as(f64, @floatFromInt(st.total_accepted + st.spec_steps)) / @as(f64, @floatFromInt(st.spec_steps));
+            tiger.print_stdout("\n\n[stats] prompt={d} tok ({d:.1} ms, {d:.1} tok/s) | gen={d} tok ({d:.1} ms, {d:.2} tok/s) | spec={d}/{d} ({d:.1}% acc, dl={d:.2}, lookup={d}/{d})\n", .{
+                st.prompt_tokens, st.prefill_ms, ptps, st.generated_tokens, st.decode_ms, dtps,
+                st.total_accepted, st.total_drafts, acc, dl, st.lookup_steps, st.spec_steps,
+            });
+        } else {
+            tiger.print_stdout("\n\n[stats] prompt={d} tok ({d:.1} ms, {d:.1} tok/s) | gen={d} tok ({d:.1} ms, {d:.2} tok/s)\n", .{
+                st.prompt_tokens, st.prefill_ms, ptps, st.generated_tokens, st.decode_ms, dtps,
+            });
+        }
         return 0;
     }
 
     if (std.mem.eql(u8, cmd, "longctx")) {
+        // Measure true cold prefill at each sweep length without cross-length PrefixStore hits
+        eng.prefix_store.enabled = false;
         const sweep = [_]u32{ 1024, 8192, 32768, 65536 };
         var pctx: PrintCtx = .{ .tok = &tok, .print = false };
         const synth = tiger.alloc_host_zeroed(i32, ctx);
@@ -395,13 +437,18 @@ fn print_usage() void {
         \\  --ctx <N>                  Max context tokens (default: 65536)
         \\  --max-tokens <N>           Max generated tokens (default: 128, serve: 16384)
         \\  --effort <xhigh|high|low|off> Qwen4 reasoning effort (default: high)
+        \\  --temp <F> --top-p <F> --top-k <N> --min-p <F>  Sampling defaults (min-p 0 = off)
         \\  --prompt <TEXT>            Prompt for generate/bench
         \\  --prompt-file <PATH>       Load prompt text from file (for long-context / needle tests)
         \\  --image <PATH>             Image file (PNG/JPEG/WebP, repeatable) for generate/vision-test
         \\  --raw                      Skip chat template wrapper
         \\  --no-ple                   Disable NVMe PLE table (ablation/testing)
-        \\  --mtp                      Load native 1-layer MTP weights
+        \\  --mtp [K]                  Enable native 1-layer MTP speculative decoding (K=1..7, default 1)
+        \\  --mtp-vocab <N>            Pruned MTP draft LM-head vocab rows (default: 98304; 0 = full 248320)
+        \\  --lookup                   Enable zero-VRAM Prompt Lookup n-gram speculative decoding
         \\  --prior <PATH>             Routing prior binary for decode cache
+        \\  --cache-dir <DIR>          Disk directory for persistent multi-turn Prefix KV+GDN store
+        \\  --no-prefix-disk           Disable disk persistence for PrefixStore (RAM-only)
         \\  --host <ADDR> --port <P>   HTTP server bind address (default: 127.0.0.1:8080)
         \\
     , .{});

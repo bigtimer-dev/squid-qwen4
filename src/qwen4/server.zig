@@ -17,6 +17,7 @@ pub const ServerConfig = struct {
     default_temperature: f32 = 1.0,
     default_top_p: f32 = 0.95,
     default_top_k: i32 = 20,
+    default_min_p: f32 = 0.0,
     default_max_tokens: u32 = 16384,
 };
 
@@ -273,6 +274,7 @@ fn handle_client(
     var temp: f32 = cfg.default_temperature;
     var top_p: f32 = cfg.default_top_p;
     var top_k: i32 = cfg.default_top_k;
+    var min_p: f32 = cfg.default_min_p;
     var max_toks_i32: i32 = @intCast(cfg.default_max_tokens);
     var preserve: bool = true;
     var enable_thinking: ?bool = null;
@@ -322,6 +324,8 @@ fn handle_client(
                 if (parse_json_f32(body, &pos)) |v| top_p = v else tokenizer_mod.skip_json_val(body, &pos);
             } else if (std.mem.eql(u8, k, "top_k")) {
                 if (parse_json_i32(body, &pos)) |v| top_k = v else tokenizer_mod.skip_json_val(body, &pos);
+            } else if (std.mem.eql(u8, k, "min_p")) {
+                if (parse_json_f32(body, &pos)) |v| min_p = v else tokenizer_mod.skip_json_val(body, &pos);
             } else if (std.mem.eql(u8, k, "max_tokens") or std.mem.eql(u8, k, "max_completion_tokens")) {
                 if (parse_json_i32(body, &pos)) |v| max_toks_i32 = v else tokenizer_mod.skip_json_val(body, &pos);
             } else if (std.mem.eql(u8, k, "preserve_thinking")) {
@@ -494,14 +498,30 @@ fn handle_client(
         if (!send_sse_role_delta(fd, bufs.sse_buf, req_id, created, cfg.model_name)) return;
     }
 
-    const st = eng.generate_with_images(
+    // Identify end of the system+tools prefix (skipping short built-in effort header < 256 tok)
+    // for PrefixStore checkpointing so branching requests with the same system prompt hit RAM/disk cache!
+    var ckpt_pos: u32 = 0;
+    {
+        var ti: usize = 0;
+        while (ti < n_prompt) : (ti += 1) {
+            if (bufs.tokens[ti] == tok.id_im_end) {
+                if (ti + 1 >= 256 and ti + 1 + 16 < n_prompt) {
+                    ckpt_pos = @intCast(ti + 1);
+                    break;
+                }
+            }
+        }
+    }
+
+    const st = eng.generate_with_images_ckpt(
         bufs.tokens[0..n_prompt],
         imgs.refs[0..imgs.count],
         eff_max,
-        .{ .temperature = temp, .top_p = top_p, .top_k = top_k },
+        .{ .temperature = temp, .top_p = top_p, .top_k = top_k, .min_p = min_p },
         tok.id_im_end,
         @ptrCast(&gctx),
         GenCtx.on_token,
+        ckpt_pos,
     );
     if (st.vision_error) {
         if (!stream) send_json(fd, 500, "{\"error\":{\"message\":\"vision encoding failed\",\"type\":\"server_error\"}}");
@@ -536,10 +556,19 @@ fn handle_client(
         "length";
 
     const dec_tps = if (st.decode_ms > 0.0) (@as(f64, @floatFromInt(st.generated_tokens)) * 1000.0 / st.decode_ms) else 0.0;
-    tiger.print_stdout(
-        "[req] prompt={d} (cached={d}) gen={d} tools={d} tc={d} | prefill={d:.1}ms | decode={d:.1}ms ({d:.1} tok/s)\n",
-        .{ st.prompt_tokens, st.cached_tokens, st.generated_tokens, n_tools, parser.tool_call_count, st.prefill_ms, st.decode_ms, dec_tps },
-    );
+    if (st.spec_steps > 0) {
+        const acc = if (st.total_drafts > 0) (@as(f64, @floatFromInt(st.total_accepted)) * 100.0 / @as(f64, @floatFromInt(st.total_drafts))) else 0.0;
+        const dl = @as(f64, @floatFromInt(st.total_accepted + st.spec_steps)) / @as(f64, @floatFromInt(st.spec_steps));
+        tiger.print_stdout(
+            "[req] prompt={d} (cached={d}) gen={d} tools={d} tc={d} spec={d:.1}%/{d:.2} | prefill={d:.1}ms | decode={d:.1}ms ({d:.1} tok/s)\n",
+            .{ st.prompt_tokens, st.cached_tokens, st.generated_tokens, n_tools, parser.tool_call_count, acc, dl, st.prefill_ms, st.decode_ms, dec_tps },
+        );
+    } else {
+        tiger.print_stdout(
+            "[req] prompt={d} (cached={d}) gen={d} tools={d} tc={d} | prefill={d:.1}ms | decode={d:.1}ms ({d:.1} tok/s)\n",
+            .{ st.prompt_tokens, st.cached_tokens, st.generated_tokens, n_tools, parser.tool_call_count, st.prefill_ms, st.decode_ms, dec_tps },
+        );
+    }
 
     if (stream) {
         var bw = tiger.ByteWriter.init(bufs.sse_buf);

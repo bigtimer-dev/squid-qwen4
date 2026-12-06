@@ -369,6 +369,242 @@ AVX512_I16_TARGET static void compute_expert_down_i16(
     }
 }
 
+// Specialized 2-token deduplicated 2-row dot (M == 2, 99.9% of verify steps):
+// Keeps all 4 ZMM accumulators in registers (zero stack spills, zero inner loop!)
+AVX512_I16_TARGET static inline void rows2_dot_2tok_i16(
+    const uint8_t* c0, const uint8_t* s0,
+    const uint8_t* c1, const uint8_t* s1,
+    const int16_t* q16_0, const float (*sv_0)[16],
+    const int16_t* q16_1, const float (*sv_1)[16],
+    int K, float* out0_0, float* out1_0, float* out0_1, float* out1_1
+) {
+    const __m512i tbl = _mm512_loadu_si512((const void*)k_e2m1_x2_s16);
+    const __m512i sidx_a = _mm512_set_epi32(3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0);
+    const __m512i sidx_b = _mm512_set_epi32(7, 7, 7, 7, 6, 6, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4);
+    const __mmask64 m4 = 0x1111111111111111ull;
+    __m512 a00 = _mm512_setzero_ps(), a10 = _mm512_setzero_ps();
+    __m512 a01 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps();
+    const int ng = K / 64;
+    for (int q = 0; q < ng; q += 2) {
+        uint64_t s0w, s1w;
+        memcpy(&s0w, s0 + 4 * q, 8);
+        memcpy(&s1w, s1 + 4 * q, 8);
+        const __m512i sb0 = _mm512_castsi128_si512(_mm_cvtsi64_si128((long long)(s0w & 0x7f7f7f7f7f7f7f7full)));
+        const __m512i sb1 = _mm512_castsi128_si512(_mm_cvtsi64_si128((long long)(s1w & 0x7f7f7f7f7f7f7f7full)));
+#define GRP16_2T(QQ, SIDX)                                                                                         \
+    {                                                                                                              \
+        const __m512i cw0 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(c0 + 32 * (QQ))));            \
+        const __m512i cw1 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(c1 + 32 * (QQ))));            \
+        const __m512i w0e = _mm512_permutexvar_epi16(cw0, tbl);                                                    \
+        const __m512i w0o = _mm512_permutexvar_epi16(_mm512_srli_epi16(cw0, 4), tbl);                              \
+        const __m512i w1e = _mm512_permutexvar_epi16(cw1, tbl);                                                    \
+        const __m512i w1o = _mm512_permutexvar_epi16(_mm512_srli_epi16(cw1, 4), tbl);                              \
+        const __m512 e4m3_0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_maskz_permutexvar_epi8(m4, SIDX, sb0), 20)); \
+        const __m512 e4m3_1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_maskz_permutexvar_epi8(m4, SIDX, sb1), 20)); \
+        {                                                                                                          \
+            const __m512i xe = _mm512_loadu_si512((const void*)(q16_0 + 64 * (QQ)));                               \
+            const __m512i xo = _mm512_loadu_si512((const void*)(q16_0 + 64 * (QQ) + 32));                          \
+            const __m512 svv = _mm512_loadu_ps(sv_0[QQ]);                                                          \
+            __m512i d0 = _mm512_dpwssd_epi32(_mm512_setzero_si512(), w0e, xe);                                     \
+            __m512i d1 = _mm512_dpwssd_epi32(_mm512_setzero_si512(), w1e, xe);                                     \
+            d0 = _mm512_dpwssd_epi32(d0, w0o, xo);                                                                 \
+            d1 = _mm512_dpwssd_epi32(d1, w1o, xo);                                                                 \
+            a00 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), _mm512_mul_ps(e4m3_0, svv), a00);                        \
+            a10 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d1), _mm512_mul_ps(e4m3_1, svv), a10);                        \
+        }                                                                                                          \
+        {                                                                                                          \
+            const __m512i xe = _mm512_loadu_si512((const void*)(q16_1 + 64 * (QQ)));                               \
+            const __m512i xo = _mm512_loadu_si512((const void*)(q16_1 + 64 * (QQ) + 32));                          \
+            const __m512 svv = _mm512_loadu_ps(sv_1[QQ]);                                                          \
+            __m512i d0 = _mm512_dpwssd_epi32(_mm512_setzero_si512(), w0e, xe);                                     \
+            __m512i d1 = _mm512_dpwssd_epi32(_mm512_setzero_si512(), w1e, xe);                                     \
+            d0 = _mm512_dpwssd_epi32(d0, w0o, xo);                                                                 \
+            d1 = _mm512_dpwssd_epi32(d1, w1o, xo);                                                                 \
+            a01 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), _mm512_mul_ps(e4m3_0, svv), a01);                        \
+            a11 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d1), _mm512_mul_ps(e4m3_1, svv), a11);                        \
+        }                                                                                                          \
+    }
+        GRP16_2T(q, sidx_a)
+        GRP16_2T(q + 1, sidx_b)
+#undef GRP16_2T
+    }
+    *out0_0 = _mm512_reduce_add_ps(a00);
+    *out1_0 = _mm512_reduce_add_ps(a10);
+    *out0_1 = _mm512_reduce_add_ps(a01);
+    *out1_1 = _mm512_reduce_add_ps(a11);
+}
+
+// Multi-token deduplicated 2-row dot: reads NVFP4 weights (c0,s0,c1,s1) ONCE from DDR5,
+// decodes E2M1 nibbles ONCE into AVX-512 registers, and computes dots for all m=0..M-1 tokens!
+AVX512_I16_TARGET static inline void rows2_dot_multi_i16(
+    const uint8_t* c0, const uint8_t* s0,
+    const uint8_t* c1, const uint8_t* s1,
+    const int16_t* const* q16s, const float (* const* svs)[16],
+    int M, int K, float* out0, float* out1
+) {
+    const __m512i tbl = _mm512_loadu_si512((const void*)k_e2m1_x2_s16);
+    const __m512i sidx_a = _mm512_set_epi32(3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0);
+    const __m512i sidx_b = _mm512_set_epi32(7, 7, 7, 7, 6, 6, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4);
+    const __mmask64 m4 = 0x1111111111111111ull;
+    __m512 acc0[Q4_CPU_MOE_MT_MAX], acc1[Q4_CPU_MOE_MT_MAX];
+    for (int m = 0; m < M; ++m) {
+        acc0[m] = _mm512_setzero_ps();
+        acc1[m] = _mm512_setzero_ps();
+    }
+    const int ng = K / 64;
+    for (int q = 0; q < ng; q += 2) {
+        uint64_t s0w, s1w;
+        memcpy(&s0w, s0 + 4 * q, 8);
+        memcpy(&s1w, s1 + 4 * q, 8);
+        const __m512i sb0 = _mm512_castsi128_si512(_mm_cvtsi64_si128((long long)(s0w & 0x7f7f7f7f7f7f7f7full)));
+        const __m512i sb1 = _mm512_castsi128_si512(_mm_cvtsi64_si128((long long)(s1w & 0x7f7f7f7f7f7f7f7full)));
+#define GRP16_M(QQ, SIDX)                                                                                          \
+    {                                                                                                              \
+        const __m512i cw0 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(c0 + 32 * (QQ))));            \
+        const __m512i cw1 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(c1 + 32 * (QQ))));            \
+        const __m512i w0e = _mm512_permutexvar_epi16(cw0, tbl);                                                    \
+        const __m512i w0o = _mm512_permutexvar_epi16(_mm512_srli_epi16(cw0, 4), tbl);                              \
+        const __m512i w1e = _mm512_permutexvar_epi16(cw1, tbl);                                                    \
+        const __m512i w1o = _mm512_permutexvar_epi16(_mm512_srli_epi16(cw1, 4), tbl);                              \
+        const __m512 e4m3_0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_maskz_permutexvar_epi8(m4, SIDX, sb0), 20)); \
+        const __m512 e4m3_1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_maskz_permutexvar_epi8(m4, SIDX, sb1), 20)); \
+        for (int m = 0; m < M; ++m) {                                                                              \
+            const __m512i xe = _mm512_loadu_si512((const void*)(q16s[m] + 64 * (QQ)));                             \
+            const __m512i xo = _mm512_loadu_si512((const void*)(q16s[m] + 64 * (QQ) + 32));                        \
+            const __m512 svv = _mm512_loadu_ps(svs[m][QQ]);                                                        \
+            __m512i d0 = _mm512_dpwssd_epi32(_mm512_setzero_si512(), w0e, xe);                                     \
+            __m512i d1 = _mm512_dpwssd_epi32(_mm512_setzero_si512(), w1e, xe);                                     \
+            d0 = _mm512_dpwssd_epi32(d0, w0o, xo);                                                                 \
+            d1 = _mm512_dpwssd_epi32(d1, w1o, xo);                                                                 \
+            acc0[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), _mm512_mul_ps(e4m3_0, svv), acc0[m]);                \
+            acc1[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d1), _mm512_mul_ps(e4m3_1, svv), acc1[m]);                \
+        }                                                                                                          \
+    }
+        GRP16_M(q, sidx_a)
+        GRP16_M(q + 1, sidx_b)
+#undef GRP16_M
+    }
+    for (int m = 0; m < M; ++m) {
+        out0[m] = _mm512_reduce_add_ps(acc0[m]);
+        out1[m] = _mm512_reduce_add_ps(acc1[m]);
+    }
+}
+
+AVX512_I16_TARGET static void compute_expert_up_multi_i16(
+    const uint8_t* w13_c, const uint8_t* w13_s, float es_g, float es_u,
+    const XQ2048* xq_base, const uint8_t* toks, float (*act_base)[INTER], const uint8_t* job_idxs,
+    int M, int r_begin, int r_end
+) {
+    if (M == 2) {
+        const int16_t* q0 = xq_base[toks[0]].q16;
+        const float (*sv0)[16] = xq_base[toks[0]].sv;
+        const int16_t* q1 = xq_base[toks[1]].q16;
+        const float (*sv1)[16] = xq_base[toks[1]].sv;
+        float* a0 = act_base[job_idxs[0]];
+        float* a1 = act_base[job_idxs[1]];
+        for (int r = r_begin; r < r_end; ++r) {
+            const uint8_t* cg = w13_c + (size_t)r * (HIDDEN / 2);
+            const uint8_t* sg = w13_s + (size_t)r * (HIDDEN / 16);
+            const uint8_t* cu = w13_c + (size_t)(r + INTER) * (HIDDEN / 2);
+            const uint8_t* su = w13_s + (size_t)(r + INTER) * (HIDDEN / 16);
+            if (r + 2 < r_end) {
+                _mm_prefetch((const char*)(w13_c + (size_t)(r + 2) * (HIDDEN / 2)), _MM_HINT_T0);
+                _mm_prefetch((const char*)(w13_c + (size_t)(r + 2 + INTER) * (HIDDEN / 2)), _MM_HINT_T0);
+            }
+            float g0, u0, g1, u1;
+            rows2_dot_2tok_i16(cg, sg, cu, su, q0, sv0, q1, sv1, HIDDEN, &g0, &u0, &g1, &u1);
+            g0 *= es_g; u0 *= es_u;
+            g1 *= es_g; u1 *= es_u;
+            a0[r] = (g0 / (1.0f + expf(-g0))) * u0;
+            a1[r] = (g1 / (1.0f + expf(-g1))) * u1;
+        }
+        return;
+    }
+    const int16_t* q16s[Q4_CPU_MOE_MT_MAX];
+    const float (*svs[Q4_CPU_MOE_MT_MAX])[16];
+    for (int m = 0; m < M; ++m) {
+        q16s[m] = xq_base[toks[m]].q16;
+        svs[m] = xq_base[toks[m]].sv;
+    }
+    for (int r = r_begin; r < r_end; ++r) {
+        const uint8_t* cg = w13_c + (size_t)r * (HIDDEN / 2);
+        const uint8_t* sg = w13_s + (size_t)r * (HIDDEN / 16);
+        const uint8_t* cu = w13_c + (size_t)(r + INTER) * (HIDDEN / 2);
+        const uint8_t* su = w13_s + (size_t)(r + INTER) * (HIDDEN / 16);
+        if (r + 2 < r_end) {
+            _mm_prefetch((const char*)(w13_c + (size_t)(r + 2) * (HIDDEN / 2)), _MM_HINT_T0);
+            _mm_prefetch((const char*)(w13_c + (size_t)(r + 2 + INTER) * (HIDDEN / 2)), _MM_HINT_T0);
+        }
+        float gs[Q4_CPU_MOE_MT_MAX], us[Q4_CPU_MOE_MT_MAX];
+        rows2_dot_multi_i16(cg, sg, cu, su, q16s, svs, M, HIDDEN, gs, us);
+        for (int m = 0; m < M; ++m) {
+            float g = gs[m] * es_g;
+            float u = us[m] * es_u;
+            act_base[job_idxs[m]][r] = (g / (1.0f + expf(-g))) * u;
+        }
+    }
+}
+
+AVX512_I16_TARGET static void compute_expert_down_multi_i16(
+    const uint8_t* w2_c, const uint8_t* w2_s, float es2,
+    const AQ512* aq_base, const uint8_t* job_idxs, const float* weights,
+    float (*y_part)[HIDDEN], const uint8_t* toks,
+    int M, int r_begin, int r_end
+) {
+    if (M == 2) {
+        const int16_t* q0 = aq_base[job_idxs[0]].q16;
+        const float (*sv0)[16] = aq_base[job_idxs[0]].sv;
+        const int16_t* q1 = aq_base[job_idxs[1]].q16;
+        const float (*sv1)[16] = aq_base[job_idxs[1]].sv;
+        const float ws0 = weights[0] * es2;
+        const float ws1 = weights[1] * es2;
+        float* y0 = y_part[toks[0]];
+        float* y1 = y_part[toks[1]];
+        for (int r = r_begin; r < r_end; r += 2) {
+            const uint8_t* c0 = w2_c + (size_t)r * (INTER / 2);
+            const uint8_t* s0 = w2_s + (size_t)r * (INTER / 16);
+            const uint8_t* c1 = w2_c + (size_t)(r + 1) * (INTER / 2);
+            const uint8_t* s1 = w2_s + (size_t)(r + 1) * (INTER / 16);
+            if (r + 4 < r_end) {
+                _mm_prefetch((const char*)(w2_c + (size_t)(r + 4) * (INTER / 2)), _MM_HINT_T0);
+                _mm_prefetch((const char*)(w2_c + (size_t)(r + 5) * (INTER / 2)), _MM_HINT_T0);
+            }
+            float v00, v10, v01, v11;
+            rows2_dot_2tok_i16(c0, s0, c1, s1, q0, sv0, q1, sv1, INTER, &v00, &v10, &v01, &v11);
+            y0[r]     += ws0 * v00;
+            y0[r + 1] += ws0 * v10;
+            y1[r]     += ws1 * v01;
+            y1[r + 1] += ws1 * v11;
+        }
+        return;
+    }
+    const int16_t* q16s[Q4_CPU_MOE_MT_MAX];
+    const float (*svs[Q4_CPU_MOE_MT_MAX])[16];
+    float wscales[Q4_CPU_MOE_MT_MAX];
+    for (int m = 0; m < M; ++m) {
+        q16s[m] = aq_base[job_idxs[m]].q16;
+        svs[m] = aq_base[job_idxs[m]].sv;
+        wscales[m] = weights[m] * es2;
+    }
+    for (int r = r_begin; r < r_end; r += 2) {
+        const uint8_t* c0 = w2_c + (size_t)r * (INTER / 2);
+        const uint8_t* s0 = w2_s + (size_t)r * (INTER / 16);
+        const uint8_t* c1 = w2_c + (size_t)(r + 1) * (INTER / 2);
+        const uint8_t* s1 = w2_s + (size_t)(r + 1) * (INTER / 16);
+        if (r + 4 < r_end) {
+            _mm_prefetch((const char*)(w2_c + (size_t)(r + 4) * (INTER / 2)), _MM_HINT_T0);
+            _mm_prefetch((const char*)(w2_c + (size_t)(r + 5) * (INTER / 2)), _MM_HINT_T0);
+        }
+        float v0[Q4_CPU_MOE_MT_MAX], v1[Q4_CPU_MOE_MT_MAX];
+        rows2_dot_multi_i16(c0, s0, c1, s1, q16s, svs, M, INTER, v0, v1);
+        for (int m = 0; m < M; ++m) {
+            float* ya = y_part[toks[m]];
+            ya[r]     += wscales[m] * v0[m];
+            ya[r + 1] += wscales[m] * v1[m];
+        }
+    }
+}
+
 // ============================================================================
 // Worker pool with atomic work stealing & AMD FCLK keepalive
 // ============================================================================
@@ -387,18 +623,39 @@ static _Atomic int g_phase1_done = 0;
 // Shared request working state (filled by thread 0 before bumping g_gen)
 static int g_cur_layer = 0;
 static int g_cur_n_tok = 1;
-static int g_cur_n_jobs = 0; // total (tok, slot) pairs to compute
+static int g_cur_n_jobs = 0;   // total (tok, slot) pairs to compute
+static int g_cur_n_groups = 0; // unique experts (deduplicated across B tokens!)
 typedef struct {
     uint8_t tok;
     uint8_t slot;
     int16_t expert;
     float weight;
 } MoeJob;
+typedef struct {
+    int16_t expert;
+    uint8_t n_toks;
+    uint8_t toks[Q4_CPU_MOE_MT_MAX];
+    uint8_t job_idx[Q4_CPU_MOE_MT_MAX];
+    float weights[Q4_CPU_MOE_MT_MAX];
+} ExpertGroup;
 static MoeJob g_jobs[Q4_CPU_MOE_MT_MAX * TOPK];
+static ExpertGroup g_groups[Q4_CPU_MOE_MT_MAX * TOPK];
 static XQ2048 g_xq[Q4_CPU_MOE_MT_MAX];
 static float g_act[Q4_CPU_MOE_MT_MAX * TOPK][INTER] __attribute__((aligned(64)));
 static AQ512 g_aq[Q4_CPU_MOE_MT_MAX * TOPK] __attribute__((aligned(64)));
 static float g_y_partial[MAX_THREADS][Q4_CPU_MOE_MT_MAX][HIDDEN] __attribute__((aligned(64)));
+
+// Single-write AVX-512 reduction across g_y_partial[0..n_threads-1][tok] -> dst (eliminates 7x RMW on pinned memory!)
+__attribute__((target("avx512f")))
+static void reduce_partials_avx512(float* dst, int tok, int n_threads) {
+    for (int k = 0; k < HIDDEN; k += 16) {
+        __m512 acc = _mm512_load_ps(g_y_partial[0][tok] + k);
+        for (int w = 1; w < n_threads; ++w) {
+            acc = _mm512_add_ps(acc, _mm512_load_ps(g_y_partial[w][tok] + k));
+        }
+        _mm512_storeu_ps(dst + k, acc);
+    }
+}
 
 // Stats
 static _Atomic uint64_t g_stat_reqs = 0;
@@ -471,6 +728,7 @@ static void* keepalive_loop(void* unused) {
 
 static void worker_exec(int tid) {
     const int n_jobs = g_cur_n_jobs;
+    const int n_groups = g_cur_n_groups;
     const int n_tok = g_cur_n_tok;
     const int layer = g_cur_layer;
 
@@ -490,35 +748,42 @@ static void worker_exec(int tid) {
         return;
     }
 
-    // Phase 1: Up + Gate + SwiGLU across all jobs (8 tiles/job)
-    const int total_up = n_jobs * UP_TILES_PER_JOB;
+    // Phase 1: Up + Gate + SwiGLU across deduplicated expert groups (8 tiles/unique expert!)
+    const int total_up = n_groups * UP_TILES_PER_JOB;
     for (;;) {
         int idx = atomic_fetch_add_explicit(&g_up_next, 1, memory_order_relaxed);
         if (idx >= total_up) break;
-        int j = idx / UP_TILES_PER_JOB;
+        int gidx = idx / UP_TILES_PER_JOB;
         int tile = idx % UP_TILES_PER_JOB;
         int r0 = tile * UP_TILE;
-        const MoeJob job = g_jobs[j];
+        const ExpertGroup* grp = &g_groups[gidx];
         const uint8_t *w13_c, *w13_s, *w2_c, *w2_s;
         float es_g, es_u, es2;
-        get_expert_ptrs(layer, job.expert, &w13_c, &w13_s, &es_g, &es_u, &w2_c, &w2_s, &es2);
+        get_expert_ptrs(layer, grp->expert, &w13_c, &w13_s, &es_g, &es_u, &w2_c, &w2_s, &es2);
         if (g_have_vnni) {
-            compute_expert_up_i16(w13_c, w13_s, es_g, es_u, &g_xq[job.tok], g_act[j], r0, r0 + UP_TILE);
+            if (grp->n_toks == 1) {
+                compute_expert_up_i16(w13_c, w13_s, es_g, es_u, &g_xq[grp->toks[0]], g_act[grp->job_idx[0]], r0, r0 + UP_TILE);
+            } else {
+                compute_expert_up_multi_i16(w13_c, w13_s, es_g, es_u, g_xq, grp->toks, g_act, grp->job_idx, grp->n_toks, r0, r0 + UP_TILE);
+            }
         } else {
-            float xf[HIDDEN];
-            const uint16_t* xh = (g_sh->mode == Q4_CPU_MOE_MODE_MULTI) ? g_sh->mt_x[job.tok] : g_sh->x;
-            for (int k = 0; k < HIDDEN; ++k) xf[k] = f16_to_f32_scalar(xh[k]);
-            for (int r = r0; r < r0 + UP_TILE; ++r) {
-                float g = row_dot_scalar(w13_c + (size_t)r * (HIDDEN / 2), w13_s + (size_t)r * (HIDDEN / 16), xf, HIDDEN) * es_g;
-                float u = row_dot_scalar(w13_c + (size_t)(r + INTER) * (HIDDEN / 2), w13_s + (size_t)(r + INTER) * (HIDDEN / 16), xf, HIDDEN) * es_u;
-                g_act[j][r] = (g / (1.0f + expf(-g))) * u;
+            for (int m = 0; m < grp->n_toks; ++m) {
+                float xf[HIDDEN];
+                int tok = grp->toks[m];
+                int j = grp->job_idx[m];
+                const uint16_t* xh = (g_sh->mode == Q4_CPU_MOE_MODE_MULTI) ? g_sh->mt_x[tok] : g_sh->x;
+                for (int k = 0; k < HIDDEN; ++k) xf[k] = f16_to_f32_scalar(xh[k]);
+                for (int r = r0; r < r0 + UP_TILE; ++r) {
+                    float g = row_dot_scalar(w13_c + (size_t)r * (HIDDEN / 2), w13_s + (size_t)r * (HIDDEN / 16), xf, HIDDEN) * es_g;
+                    float u = row_dot_scalar(w13_c + (size_t)(r + INTER) * (HIDDEN / 2), w13_s + (size_t)(r + INTER) * (HIDDEN / 16), xf, HIDDEN) * es_u;
+                    g_act[j][r] = (g / (1.0f + expf(-g))) * u;
+                }
             }
         }
     }
 
     // Barrier after Phase 1
     if (atomic_fetch_add_explicit(&g_phase1_done, 1, memory_order_acq_rel) == g_n_threads - 1) {
-        // Last thread quantizes g_act[j] -> g_aq[j] (8 jobs x 512 elems = ~2 us)
         if (g_have_vnni) {
             for (int j = 0; j < n_jobs; ++j) quant_a512_f32(g_act[j], &g_aq[j]);
         }
@@ -534,25 +799,33 @@ static void worker_exec(int tid) {
         memset(g_y_partial[tid][t], 0, HIDDEN * sizeof(float));
     }
 
-    // Phase 2: Down projection across all jobs (16 tiles/job)
-    const int total_down = n_jobs * DOWN_TILES_PER_JOB;
+    // Phase 2: Down projection across deduplicated expert groups (16 tiles/unique expert!)
+    const int total_down = n_groups * DOWN_TILES_PER_JOB;
     for (;;) {
         int idx = atomic_fetch_add_explicit(&g_down_next, 1, memory_order_relaxed);
         if (idx >= total_down) break;
-        int j = idx / DOWN_TILES_PER_JOB;
+        int gidx = idx / DOWN_TILES_PER_JOB;
         int tile = idx % DOWN_TILES_PER_JOB;
         int r0 = tile * DOWN_TILE;
-        const MoeJob job = g_jobs[j];
+        const ExpertGroup* grp = &g_groups[gidx];
         const uint8_t *w13_c, *w13_s, *w2_c, *w2_s;
         float es_g, es_u, es2;
-        get_expert_ptrs(layer, job.expert, &w13_c, &w13_s, &es_g, &es_u, &w2_c, &w2_s, &es2);
-        const float wscale = job.weight * es2;
+        get_expert_ptrs(layer, grp->expert, &w13_c, &w13_s, &es_g, &es_u, &w2_c, &w2_s, &es2);
         if (g_have_vnni) {
-            compute_expert_down_i16(w2_c, w2_s, wscale, &g_aq[j], g_y_partial[tid][job.tok], r0, r0 + DOWN_TILE);
+            if (grp->n_toks == 1) {
+                compute_expert_down_i16(w2_c, w2_s, grp->weights[0] * es2, &g_aq[grp->job_idx[0]], g_y_partial[tid][grp->toks[0]], r0, r0 + DOWN_TILE);
+            } else {
+                compute_expert_down_multi_i16(w2_c, w2_s, es2, g_aq, grp->job_idx, grp->weights, g_y_partial[tid], grp->toks, grp->n_toks, r0, r0 + DOWN_TILE);
+            }
         } else {
-            for (int r = r0; r < r0 + DOWN_TILE; ++r) {
-                float v = row_dot_scalar(w2_c + (size_t)r * (INTER / 2), w2_s + (size_t)r * (INTER / 16), g_act[j], INTER);
-                g_y_partial[tid][job.tok][r] += wscale * v;
+            for (int m = 0; m < grp->n_toks; ++m) {
+                int tok = grp->toks[m];
+                int j = grp->job_idx[m];
+                const float wscale = grp->weights[m] * es2;
+                for (int r = r0; r < r0 + DOWN_TILE; ++r) {
+                    float v = row_dot_scalar(w2_c + (size_t)r * (INTER / 2), w2_s + (size_t)r * (INTER / 16), g_act[j], INTER);
+                    g_y_partial[tid][tok][r] += wscale * v;
+                }
             }
         }
     }
@@ -650,18 +923,44 @@ static void* worker_loop(void* argp) {
         }
         g_cur_n_jobs = n_jobs;
 
-        // Sort multi-token jobs by expert ID so tokens routing to the same expert hit L2/L3 cache!
-        if (n_jobs > TOPK) {
-            for (int i = 1; i < n_jobs; ++i) {
-                MoeJob key = g_jobs[i];
-                int j = i - 1;
-                while (j >= 0 && g_jobs[j].expert > key.expert) {
-                    g_jobs[j + 1] = g_jobs[j];
-                    j--;
+        // Deduplicate jobs into unique ExpertGroups (reads each uncached expert ONCE from DDR5 across all B tokens!)
+        int n_groups = 0;
+        if (g_cur_n_tok == 1) {
+            for (int j = 0; j < n_jobs; ++j) {
+                ExpertGroup* grp = &g_groups[n_groups++];
+                grp->expert = g_jobs[j].expert;
+                grp->n_toks = 1;
+                grp->toks[0] = 0;
+                grp->job_idx[0] = (uint8_t)j;
+                grp->weights[0] = g_jobs[j].weight;
+            }
+        } else {
+            for (int j = 0; j < n_jobs; ++j) {
+                const int16_t e = g_jobs[j].expert;
+                int found = -1;
+                for (int gi = 0; gi < n_groups; ++gi) {
+                    if (g_groups[gi].expert == e && g_groups[gi].n_toks < Q4_CPU_MOE_MT_MAX) {
+                        found = gi;
+                        break;
+                    }
                 }
-                g_jobs[j + 1] = key;
+                if (found >= 0) {
+                    ExpertGroup* grp = &g_groups[found];
+                    int m = grp->n_toks++;
+                    grp->toks[m] = g_jobs[j].tok;
+                    grp->job_idx[m] = (uint8_t)j;
+                    grp->weights[m] = g_jobs[j].weight;
+                } else {
+                    ExpertGroup* grp = &g_groups[n_groups++];
+                    grp->expert = e;
+                    grp->n_toks = 1;
+                    grp->toks[0] = g_jobs[j].tok;
+                    grp->job_idx[0] = (uint8_t)j;
+                    grp->weights[0] = g_jobs[j].weight;
+                }
             }
         }
+        g_cur_n_groups = n_groups;
 
         if (n_jobs > 0) {
             atomic_store_explicit(&g_up_next, 0, memory_order_relaxed);
@@ -684,23 +983,31 @@ static void* worker_loop(void* argp) {
                 _mm_pause();
             }
 
-            // Reduce partial outputs into g_sh->y or g_sh->mt_y
+            // Reduce partial outputs into g_sh->y or g_sh->mt_y (single-write AVX-512 when available!)
             if (g_sh->mode == Q4_CPU_MOE_MODE_MULTI) {
                 for (int t = 0; t < g_cur_n_tok; ++t) {
                     if (g_sh->mt_mask[t] == 0) continue;
                     float* dst = g_sh->mt_y[t];
-                    memcpy(dst, g_y_partial[0][t], HIDDEN * sizeof(float));
-                    for (int w = 1; w < g_n_threads; ++w) {
-                        const float* src = g_y_partial[w][t];
-                        for (int k = 0; k < HIDDEN; ++k) dst[k] += src[k];
+                    if (g_have_vnni) {
+                        reduce_partials_avx512(dst, t, g_n_threads);
+                    } else {
+                        memcpy(dst, g_y_partial[0][t], HIDDEN * sizeof(float));
+                        for (int w = 1; w < g_n_threads; ++w) {
+                            const float* src = g_y_partial[w][t];
+                            for (int k = 0; k < HIDDEN; ++k) dst[k] += src[k];
+                        }
                     }
                 }
             } else {
                 float* dst = g_sh->y;
-                memcpy(dst, g_y_partial[0][0], HIDDEN * sizeof(float));
-                for (int w = 1; w < g_n_threads; ++w) {
-                    const float* src = g_y_partial[w][0];
-                    for (int k = 0; k < HIDDEN; ++k) dst[k] += src[k];
+                if (g_have_vnni) {
+                    reduce_partials_avx512(dst, 0, g_n_threads);
+                } else {
+                    memcpy(dst, g_y_partial[0][0], HIDDEN * sizeof(float));
+                    for (int w = 1; w < g_n_threads; ++w) {
+                        const float* src = g_y_partial[w][0];
+                        for (int k = 0; k < HIDDEN; ++k) dst[k] += src[k];
+                    }
                 }
             }
         } else {

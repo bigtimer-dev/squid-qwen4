@@ -189,7 +189,11 @@ pub extern "c" fn mmap(addr: ?*anyopaque, length: usize, prot: i32, flags: i32, 
 pub extern "c" fn munmap(addr: *anyopaque, length: usize) i32;
 pub extern "c" fn malloc(size: usize) ?*anyopaque;
 pub extern "c" fn calloc(count: usize, size: usize) ?*anyopaque;
+pub extern "c" fn posix_memalign(memptr: *?*anyopaque, alignment: usize, size: usize) i32;
 pub extern "c" fn free(ptr: ?*anyopaque) void;
+pub const PthreadFn = *const fn (?*anyopaque) callconv(.c) ?*anyopaque;
+pub extern "c" fn pthread_create(thread: *usize, attr: ?*const anyopaque, start_routine: PthreadFn, arg: ?*anyopaque) i32;
+pub extern "c" fn pthread_join(thread: usize, retval: ?*?*anyopaque) i32;
 pub extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 pub extern "c" fn clock_gettime(clock_id: i32, tp: *Timespec) i32;
 pub extern "c" fn socket(domain: i32, sock_type: i32, protocol: i32) i32;

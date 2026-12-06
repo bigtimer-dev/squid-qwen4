@@ -13,6 +13,69 @@ const safetensors = @import("safetensors.zig");
 const tiger = @import("../tiger.zig");
 const vram_arena = @import("vram_arena.zig");
 
+const dense_cache_magic: [8]u8 = "Q4WTC001".*;
+const dense_cache_version: u32 = 1;
+const dense_cache_header_page: usize = 4096;
+const dense_cache_max_scales: usize = (dense_cache_header_page - 128) / @sizeOf(f32); // 992
+
+const DenseCacheHeader = extern struct {
+    magic: [8]u8 = dense_cache_magic,
+    version: u32 = dense_cache_version,
+    quant_mode: u32 = 0,
+    embed_on_host: u32 = 0,
+    has_mtp: u32 = 0,
+    host_layer_mask: u64 = 0,
+    sf_file_bytes: u64 = 0,
+    sf_header_hash: u64 = 0,
+    arena_bytes: u64 = 0,
+    scale_count: u32 = 0,
+    reserved: [68]u8 = @splat(0),
+};
+
+comptime {
+    if (@sizeOf(DenseCacheHeader) != 128) {
+        @compileError("DenseCacheHeader must be exactly 128 bytes");
+    }
+}
+
+const ScaleTracker = struct {
+    replay: bool = false,
+    count: u32 = 0,
+    expected: u32 = 0,
+    values: [dense_cache_max_scales]f32 = @splat(1.0),
+
+    fn record(self: *ScaleTracker, s: f32) void {
+        tiger.assert(!self.replay);
+        tiger.assert(self.count < dense_cache_max_scales);
+        self.values[self.count] = s;
+        self.count += 1;
+    }
+
+    fn next(self: *ScaleTracker) f32 {
+        tiger.assert(self.replay);
+        tiger.assert(self.count < self.expected);
+        const v = self.values[self.count];
+        self.count += 1;
+        return v;
+    }
+};
+
+const HostJobList = struct {
+    items: [constants.layer_count * 6 + 4]safetensors.SafetensorsFile.HostCopyJob = undefined,
+    len: usize = 0,
+
+    fn add(self: *HostJobList, sf: *const safetensors.SafetensorsFile, info: *const safetensors.TensorInfo, dst: [*]u8, bytes: u64) void {
+        tiger.assert(bytes <= info.byte_length);
+        tiger.assert(self.len < self.items.len);
+        self.items[self.len] = .{
+            .file_off = sf.data_base_offset + info.data_offset,
+            .dst = dst,
+            .len = bytes,
+        };
+        self.len += 1;
+    }
+};
+
 pub const ModelWeights = struct {
     mode: constants.QuantMode = .nvfp4,
     arena: vram_arena.VRAMArena = .{},
@@ -46,6 +109,9 @@ pub const ModelWeights = struct {
 
     layers: [constants.layer_count]cuda.CLayerWeights = @splat(.{}),
     mtp: cuda.CMtpWeights = .{},
+    mtp_on_host: bool = false,
+    mtp_host_es13: ?[*]const f32 = null,
+    mtp_host_es2: ?[*]const f32 = null,
 
     pub fn deinit(self: *ModelWeights) void {
         if (self.ple_enabled) {
@@ -99,24 +165,28 @@ pub const ModelWeights = struct {
 
         // Pass 0: Decide how many of the 40 MoE layers fit in VRAM!
         const all_host_mask: u64 = (@as(u64, 1) << constants.layer_count) - 1;
-        const base_vram = compute_vram_bytes(dense_kind, embed_on_host, has_mtp, all_host_mask);
+        const force_mtp_vram = tiger.env_flag_enabled("SQUID_MTP_VRAM_EXPERTS");
+        const base_vram = compute_vram_bytes(dense_kind, embed_on_host, has_mtp, has_mtp and !force_mtp_vram, all_host_mask);
         // Temporary staging buffer for lm_head BF16 [248320, 2048] (~970 MiB -> chunked or staged in 128 MiB)
         // We pack lm_head in 32768-row chunks (128 MiB stage) so peak load scratch is only 128 MiB!
         const stage_bytes: u64 = 128 * 1024 * 1024;
         self.host_layer_mask = plan_host_layers(base_vram, @max(runtime_reserve_bytes, stage_bytes));
+        self.mtp_on_host = has_mtp and (self.host_layer_mask != 0) and !force_mtp_vram;
 
+        const t_alloc0 = tiger.clock_monotonic_ns();
         // Pass 1: Exact VRAM arena capacity
-        const total_vram = compute_vram_bytes(dense_kind, embed_on_host, has_mtp, self.host_layer_mask);
+        const total_vram = compute_vram_bytes(dense_kind, embed_on_host, has_mtp, self.mtp_on_host, self.host_layer_mask);
         self.arena = vram_arena.VRAMArena.init(total_vram);
 
-        // Allocate pinned host buffer for host-resident MoE layers
+        // Allocate pinned host buffer for host-resident MoE layers (+ optional MTP experts on host!)
         var n_host_layers: u32 = 0;
         var l: u32 = 0;
         while (l < constants.layer_count) : (l += 1) {
             if (is_layer_on_host(self.host_layer_mask, l)) n_host_layers += 1;
         }
-        if (n_host_layers > 0) {
-            self.host_expert_capacity = @as(u64, n_host_layers) * constants.expert_layer_vram_bytes();
+        const total_host_banks: u32 = n_host_layers + @as(u32, @intFromBool(self.mtp_on_host));
+        if (total_host_banks > 0) {
+            self.host_expert_capacity = @as(u64, total_host_banks) * constants.expert_layer_vram_bytes();
             var hptr: ?*anyopaque = null;
             var dptr: ?*anyopaque = null;
             if (cuda.q4_cuda_malloc_host_thp(&hptr, &dptr, @intCast(self.host_expert_capacity)) == 0 and hptr != null and dptr != null) {
@@ -131,15 +201,42 @@ pub const ModelWeights = struct {
                 self.host_experts_thp = false;
             }
         }
+        const t_alloc1 = tiger.clock_monotonic_ns();
 
-        // Load scratch on GPU (128 MiB BF16 staging + 4 B amax)
+        // Check for valid pre-quantized dense VRAM arena disk cache!
+        const use_cache = !tiger.env_flag_enabled("SQUID_NO_WEIGHT_CACHE");
+        var cache_path_buf: [1024]u8 = undefined;
+        var cache_tmp_buf: [1040]u8 = undefined;
+        const cache_path_z = format_dense_cache_path(&cache_path_buf, model_dir, quant_mode, has_mtp, self.mtp_on_host, embed_on_host);
+        const cache_tmp_z = format_dense_cache_tmp_path(&cache_tmp_buf, std.mem.span(cache_path_z));
+
+        var scales: ScaleTracker = .{};
+        const expected_hdr: DenseCacheHeader = .{
+            .quant_mode = @intFromEnum(quant_mode),
+            .embed_on_host = @intFromBool(embed_on_host),
+            .has_mtp = if (!has_mtp) 0 else if (self.mtp_on_host) 2 else 1,
+            .host_layer_mask = self.host_layer_mask,
+            .sf_file_bytes = sf.file_bytes,
+            .sf_header_hash = sf.header_hash(),
+            .arena_bytes = self.arena.capacity_bytes,
+            .scale_count = 0,
+        };
+        const cache_hit = use_cache and try_open_dense_cache_header(cache_path_z, &expected_hdr, &scales);
+
+        // Load scratch on GPU (only needed on cache miss!)
         var d_stage_raw: ?*anyopaque = null;
-        tiger.assert_cuda(cuda.q4_cuda_malloc(&d_stage_raw, @intCast(stage_bytes)));
-        defer _ = cuda.q4_cuda_free(d_stage_raw.?);
         var d_amax_raw: ?*anyopaque = null;
-        tiger.assert_cuda(cuda.q4_cuda_malloc(&d_amax_raw, 256));
-        defer _ = cuda.q4_cuda_free(d_amax_raw.?);
-        const d_amax: *f32 = @ptrCast(@alignCast(d_amax_raw.?));
+        if (!cache_hit) {
+            tiger.assert_cuda(cuda.q4_cuda_malloc(&d_stage_raw, @intCast(stage_bytes)));
+            tiger.assert_cuda(cuda.q4_cuda_malloc(&d_amax_raw, 256));
+        }
+        defer if (d_stage_raw) |p| { _ = cuda.q4_cuda_free(p); };
+        defer if (d_amax_raw) |p| { _ = cuda.q4_cuda_free(p); };
+        const d_stage_or_dummy: *anyopaque = d_stage_raw orelse @ptrCast(self.arena.base_ptr.?);
+        const d_amax_or_dummy: *f32 = if (d_amax_raw) |p| @ptrCast(@alignCast(p)) else @ptrCast(@alignCast(self.arena.base_ptr.?));
+
+        var host_jobs: HostJobList = .{};
+        const t_dense0 = tiger.clock_monotonic_ns();
 
         // 1. embed_tokens [248320, 2048] BF16 (host pinned by default -> saves 970 MiB VRAM!)
         {
@@ -151,31 +248,31 @@ pub const ModelWeights = struct {
                 var dptr: ?*anyopaque = null;
                 tiger.assert_cuda(cuda.q4_cuda_malloc_host_pinned(&hptr, @intCast(emb_bytes), 2));
                 tiger.assert_cuda(cuda.q4_cuda_host_get_device_pointer(&dptr, hptr.?));
-                sf.copy_to_host(ei, @ptrCast(hptr.?), emb_bytes);
+                host_jobs.add(&sf, ei, @ptrCast(hptr.?), emb_bytes);
                 self.pinned_host_embed = hptr;
                 self.embed_dev = dptr;
             } else {
                 const dst = self.arena.alloc_raw(emb_bytes);
-                sf.copy_to_device(ei, dst, emb_bytes);
+                if (!cache_hit) sf.copy_to_device(ei, dst, emb_bytes);
                 self.embed_dev = dst;
             }
         }
 
-        // 2. lm_head [248320, 2048] (packed in 32768-row chunks if FP8/BF16, or full amax + chunked NVFP4!)
-        self.lm_head = self.load_large_linear(&sf, "lm_head.weight", constants.vocab_size, constants.hidden_dim, dense_kind, d_stage_raw.?, stage_bytes, d_amax);
+        // 2. lm_head [248320, 2048]
+        self.lm_head = self.load_large_linear(&sf, "lm_head.weight", constants.vocab_size, constants.hidden_dim, dense_kind, d_stage_or_dummy, stage_bytes, d_amax_or_dummy, &scales);
 
         // 3. Final hyper-connection mixer
-        self.final_hc = self.load_hc(&sf, "model.language_model.hyper_connection_mixer", false, dense_kind, d_stage_raw.?, d_amax);
+        self.final_hc = self.load_hc(&sf, "model.language_model.hyper_connection_mixer", false, dense_kind, d_stage_or_dummy, d_amax_or_dummy, &scales);
 
         // 4. Layer-1 PLE weights + flat NVMe ple.fp8 table
         {
             const pfx = "model.language_model.layers.1.ple";
-            self.ple_layer.key_proj = self.upload_bf16_fmt(&sf, "{s}.key_proj.weight", .{pfx}, @as(u64, constants.hc_dim) * constants.ple_embed_dim);
-            self.ple_layer.value_proj = self.upload_bf16_fmt(&sf, "{s}.value_proj.weight", .{pfx}, @as(u64, constants.hidden_dim) * constants.ple_embed_dim);
-            self.ple_layer.norm_key = self.upload_bf16_fmt(&sf, "{s}.norm_key.weight", .{pfx}, constants.hc_dim);
-            self.ple_layer.norm_query = self.upload_bf16_fmt(&sf, "{s}.norm_query.weight", .{pfx}, constants.hc_dim);
-            self.ple_layer.norm_conv = self.upload_bf16_fmt(&sf, "{s}.norm_conv.weight", .{pfx}, constants.hc_dim);
-            self.ple_layer.conv1d = self.upload_bf16_fmt(&sf, "{s}.conv1d.weight", .{pfx}, @as(u64, constants.hc_dim) * constants.ple_conv_kernel);
+            self.ple_layer.key_proj = self.upload_bf16_fmt(&sf, "{s}.key_proj.weight", .{pfx}, @as(u64, constants.hc_dim) * constants.ple_embed_dim, cache_hit);
+            self.ple_layer.value_proj = self.upload_bf16_fmt(&sf, "{s}.value_proj.weight", .{pfx}, @as(u64, constants.hidden_dim) * constants.ple_embed_dim, cache_hit);
+            self.ple_layer.norm_key = self.upload_bf16_fmt(&sf, "{s}.norm_key.weight", .{pfx}, constants.hc_dim, cache_hit);
+            self.ple_layer.norm_query = self.upload_bf16_fmt(&sf, "{s}.norm_query.weight", .{pfx}, constants.hc_dim, cache_hit);
+            self.ple_layer.norm_conv = self.upload_bf16_fmt(&sf, "{s}.norm_conv.weight", .{pfx}, constants.hc_dim, cache_hit);
+            self.ple_layer.conv1d = self.upload_bf16_fmt(&sf, "{s}.conv1d.weight", .{pfx}, @as(u64, constants.hc_dim) * constants.ple_conv_kernel, cache_hit);
 
             if (enable_ple) {
                 self.init_ple_reader(&sf, model_dir);
@@ -185,29 +282,52 @@ pub const ModelWeights = struct {
         // 5. All 40 decoder layers
         l = 0;
         while (l < constants.layer_count) : (l += 1) {
-            self.load_decoder_layer(&sf, l, dense_kind, d_stage_raw.?, d_amax);
+            self.load_decoder_layer(&sf, l, dense_kind, d_stage_or_dummy, d_amax_or_dummy, &scales, &host_jobs);
         }
 
-        // 6. Optional native 1-layer MTP (quantized to NVFP4/FP8 like dense!)
+        // 6. Optional native 1-layer MTP (dense in VRAM; experts on host pinned RAM when 40L are on host -> +256 Bank-B slots!)
         if (has_mtp) {
-            self.load_mtp_weights(&sf, dense_kind, d_stage_raw.?, d_amax);
+            self.load_mtp_weights(&sf, model_dir, use_cache, dense_kind, d_stage_or_dummy, d_amax_or_dummy, &scales);
         }
 
-        tiger.assert_cuda(cuda.q4_cuda_device_sync());
         self.arena.assert_exact_fill();
         tiger.assert(self.host_expert_offset == self.host_expert_capacity);
+        if (cache_hit) {
+            tiger.assert(scales.count == scales.expected);
+            load_dense_arena_from_cache(cache_path_z, self.arena.base_ptr.?, self.arena.capacity_bytes, sf.bounce);
+        } else {
+            tiger.assert_cuda(cuda.q4_cuda_device_sync());
+            if (use_cache) {
+                var save_hdr = expected_hdr;
+                save_hdr.scale_count = scales.count;
+                save_dense_arena_to_cache(cache_tmp_z, cache_path_z, &save_hdr, scales.values[0..scales.count], self.arena.base_ptr.?, self.arena.capacity_bytes, sf.bounce);
+            }
+        }
+        const t_dense1 = tiger.clock_monotonic_ns();
+
+        // 7. Parallel multi-threaded O_DIRECT load for embed_tokens + all host-resident MoE layers!
+        const t_host0 = tiger.clock_monotonic_ns();
+        sf.copy_jobs_to_host_parallel(host_jobs.items[0..host_jobs.len]);
+        const t_host1 = tiger.clock_monotonic_ns();
+
+        tiger.assert_cuda(cuda.q4_cuda_device_sync());
 
         const dt_s = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t0)) / 1e9;
+        const dt_alloc = @as(f64, @floatFromInt(t_alloc1 - t_alloc0)) / 1e9;
+        const dt_dense = @as(f64, @floatFromInt(t_dense1 - t_dense0)) / 1e9;
+        const dt_host = @as(f64, @floatFromInt(t_host1 - t_host0)) / 1e9;
         const vram_gib = @as(f64, @floatFromInt(self.arena.capacity_bytes)) / (1024.0 * 1024.0 * 1024.0);
         const host_gib = @as(f64, @floatFromInt(self.host_expert_capacity)) / (1024.0 * 1024.0 * 1024.0);
         tiger.print_stdout(
-            "[weights] Qwen4-35B-A3B loaded mode={s} in {d:.2}s | VRAM={d:.2} GiB ({d}/40 MoE layers in VRAM, {d} in pinned RAM {d:.2} GiB, THP={s}) | PLE={s} | MTP={s}\n",
+            "[weights] Qwen4-35B-A3B loaded mode={s} in {d:.2}s (alloc={d:.2}s dense={d:.2}s host={d:.2}s cache={s}) | VRAM={d:.2} GiB ({d}/40 MoE layers in VRAM, {d} in pinned RAM {d:.2} GiB, THP={s}) | PLE={s} | MTP={s}\n",
             .{
-                quant_mode.name(), dt_s, vram_gib,
+                quant_mode.name(), dt_s, dt_alloc, dt_dense, dt_host,
+                if (cache_hit) "hit" else if (use_cache) "miss+saved" else "off",
+                vram_gib,
                 constants.layer_count - n_host_layers, n_host_layers, host_gib,
                 if (self.host_experts_thp) "on" else "off",
                 if (self.ple_enabled) "nvme-fp8" else "off",
-                if (self.mtp.loaded != 0) "on" else "off",
+                if (self.mtp.loaded == 0) "off" else if (self.mtp_on_host) "on(host-moe)" else "on",
             },
         );
         return true;
@@ -257,7 +377,10 @@ pub const ModelWeights = struct {
         dense_kind: constants.WeightKind,
         d_stage: *anyopaque,
         d_amax: *f32,
+        scales: *ScaleTracker,
+        host_jobs: *HostJobList,
     ) void {
+        const skip_copy = scales.replay;
         var pfx_buf: [96]u8 = undefined;
         const pfx = std.fmt.bufPrint(&pfx_buf, "model.language_model.layers.{d}", .{l}) catch unreachable;
         const lw = &self.layers[l];
@@ -267,44 +390,51 @@ pub const ModelWeights = struct {
 
         var hc_buf: [128]u8 = undefined;
         const attn_hc_pfx = std.fmt.bufPrint(&hc_buf, "{s}.attn_hyper_connection", .{pfx}) catch unreachable;
-        lw.attn_hc = self.load_hc(sf, attn_hc_pfx, true, dense_kind, d_stage, d_amax);
+        lw.attn_hc = self.load_hc(sf, attn_hc_pfx, true, dense_kind, d_stage, d_amax, scales);
         const mlp_hc_pfx = std.fmt.bufPrint(&hc_buf, "{s}.mlp_hyper_connection", .{pfx}) catch unreachable;
-        lw.mlp_hc = self.load_hc(sf, mlp_hc_pfx, true, dense_kind, d_stage, d_amax);
+        lw.mlp_hc = self.load_hc(sf, mlp_hc_pfx, true, dense_kind, d_stage, d_amax, scales);
 
         if (full_attn) {
-            lw.qsa.q_proj = self.load_linear_fmt(sf, "{s}.self_attn.q_proj.weight", .{pfx}, constants.qsa_qgate_dim, constants.hidden_dim, dense_kind, d_stage, d_amax);
-            lw.qsa.k_proj = self.load_linear_fmt(sf, "{s}.self_attn.k_proj.weight", .{pfx}, constants.qsa_kv_dim, constants.hidden_dim, dense_kind, d_stage, d_amax);
-            lw.qsa.v_proj = self.load_linear_fmt(sf, "{s}.self_attn.v_proj.weight", .{pfx}, constants.qsa_kv_dim, constants.hidden_dim, dense_kind, d_stage, d_amax);
-            lw.qsa.o_proj = self.load_linear_fmt(sf, "{s}.self_attn.o_proj.weight", .{pfx}, constants.hidden_dim, constants.qsa_q_dim, dense_kind, d_stage, d_amax);
-            lw.qsa.q_norm = self.upload_bf16_fmt(sf, "{s}.self_attn.q_norm.weight", .{pfx}, constants.qsa_head_dim);
-            lw.qsa.k_norm = self.upload_bf16_fmt(sf, "{s}.self_attn.k_norm.weight", .{pfx}, constants.qsa_head_dim);
-            lw.qsa.idx_qk_proj = self.upload_bf16_fmt(sf, "{s}.self_attn.indexer.index_qk_proj.weight", .{pfx}, @as(u64, constants.idx_qk_dim) * constants.hidden_dim);
-            lw.qsa.idx_q_norm = self.upload_bf16_fmt(sf, "{s}.self_attn.indexer.q_layernorm.weight", .{pfx}, constants.idx_head_dim);
-            lw.qsa.idx_k_norm = self.upload_bf16_fmt(sf, "{s}.self_attn.indexer.k_layernorm.weight", .{pfx}, constants.idx_head_dim);
+            lw.qsa.q_proj = self.load_linear_fmt(sf, "{s}.self_attn.q_proj.weight", .{pfx}, constants.qsa_qgate_dim, constants.hidden_dim, dense_kind, d_stage, d_amax, scales);
+            lw.qsa.k_proj = self.load_linear_fmt(sf, "{s}.self_attn.k_proj.weight", .{pfx}, constants.qsa_kv_dim, constants.hidden_dim, dense_kind, d_stage, d_amax, scales);
+            lw.qsa.v_proj = self.load_linear_fmt(sf, "{s}.self_attn.v_proj.weight", .{pfx}, constants.qsa_kv_dim, constants.hidden_dim, dense_kind, d_stage, d_amax, scales);
+            lw.qsa.o_proj = self.load_linear_fmt(sf, "{s}.self_attn.o_proj.weight", .{pfx}, constants.hidden_dim, constants.qsa_q_dim, dense_kind, d_stage, d_amax, scales);
+            lw.qsa.q_norm = self.upload_bf16_fmt(sf, "{s}.self_attn.q_norm.weight", .{pfx}, constants.qsa_head_dim, skip_copy);
+            lw.qsa.k_norm = self.upload_bf16_fmt(sf, "{s}.self_attn.k_norm.weight", .{pfx}, constants.qsa_head_dim, skip_copy);
+            lw.qsa.idx_qk_proj = self.upload_bf16_fmt(sf, "{s}.self_attn.indexer.index_qk_proj.weight", .{pfx}, @as(u64, constants.idx_qk_dim) * constants.hidden_dim, skip_copy);
+            lw.qsa.idx_q_norm = self.upload_bf16_fmt(sf, "{s}.self_attn.indexer.q_layernorm.weight", .{pfx}, constants.idx_head_dim, skip_copy);
+            lw.qsa.idx_k_norm = self.upload_bf16_fmt(sf, "{s}.self_attn.indexer.k_layernorm.weight", .{pfx}, constants.idx_head_dim, skip_copy);
         } else {
-            lw.gdn.in_proj_qkv = self.load_linear_fmt(sf, "{s}.linear_attn.in_proj_qkv.weight", .{pfx}, constants.gdn_conv_dim, constants.hidden_dim, dense_kind, d_stage, d_amax);
-            lw.gdn.in_proj_z = self.load_linear_fmt(sf, "{s}.linear_attn.in_proj_z.weight", .{pfx}, constants.gdn_value_dim, constants.hidden_dim, dense_kind, d_stage, d_amax);
-            lw.gdn.in_proj_a = self.upload_bf16_fmt(sf, "{s}.linear_attn.in_proj_a.weight", .{pfx}, @as(u64, constants.gdn_num_v_heads) * constants.hidden_dim);
-            lw.gdn.in_proj_b = self.upload_bf16_fmt(sf, "{s}.linear_attn.in_proj_b.weight", .{pfx}, @as(u64, constants.gdn_num_v_heads) * constants.hidden_dim);
-            lw.gdn.conv1d = self.upload_bf16_fmt(sf, "{s}.linear_attn.conv1d.weight", .{pfx}, @as(u64, constants.gdn_conv_dim) * constants.gdn_conv_kernel);
-            lw.gdn.a_log = self.upload_as_f32_fmt(sf, "{s}.linear_attn.A_log", .{pfx}, constants.gdn_num_v_heads, d_stage);
-            lw.gdn.dt_bias = self.upload_as_f32_fmt(sf, "{s}.linear_attn.dt_bias", .{pfx}, constants.gdn_num_v_heads, d_stage);
-            lw.gdn.norm = self.upload_bf16_fmt(sf, "{s}.linear_attn.norm.weight", .{pfx}, constants.gdn_head_dim);
-            lw.gdn.out_proj = self.load_linear_fmt(sf, "{s}.linear_attn.out_proj.weight", .{pfx}, constants.hidden_dim, constants.gdn_value_dim, dense_kind, d_stage, d_amax);
+            lw.gdn.in_proj_qkv = self.load_linear_fmt(sf, "{s}.linear_attn.in_proj_qkv.weight", .{pfx}, constants.gdn_conv_dim, constants.hidden_dim, dense_kind, d_stage, d_amax, scales);
+            lw.gdn.in_proj_z = self.load_linear_fmt(sf, "{s}.linear_attn.in_proj_z.weight", .{pfx}, constants.gdn_value_dim, constants.hidden_dim, dense_kind, d_stage, d_amax, scales);
+            lw.gdn.in_proj_a = self.upload_bf16_fmt(sf, "{s}.linear_attn.in_proj_a.weight", .{pfx}, @as(u64, constants.gdn_num_v_heads) * constants.hidden_dim, skip_copy);
+            lw.gdn.in_proj_b = self.upload_bf16_fmt(sf, "{s}.linear_attn.in_proj_b.weight", .{pfx}, @as(u64, constants.gdn_num_v_heads) * constants.hidden_dim, skip_copy);
+            lw.gdn.conv1d = self.upload_bf16_fmt(sf, "{s}.linear_attn.conv1d.weight", .{pfx}, @as(u64, constants.gdn_conv_dim) * constants.gdn_conv_kernel, skip_copy);
+            lw.gdn.a_log = self.upload_as_f32_fmt(sf, "{s}.linear_attn.A_log", .{pfx}, constants.gdn_num_v_heads, d_stage, skip_copy);
+            lw.gdn.dt_bias = self.upload_as_f32_fmt(sf, "{s}.linear_attn.dt_bias", .{pfx}, constants.gdn_num_v_heads, d_stage, skip_copy);
+            lw.gdn.norm = self.upload_bf16_fmt(sf, "{s}.linear_attn.norm.weight", .{pfx}, constants.gdn_head_dim, skip_copy);
+            lw.gdn.out_proj = self.load_linear_fmt(sf, "{s}.linear_attn.out_proj.weight", .{pfx}, constants.hidden_dim, constants.gdn_value_dim, dense_kind, d_stage, d_amax, scales);
         }
 
         // Router & Shared Expert
-        lw.router_w = self.upload_bf16_fmt(sf, "{s}.mlp.gate.weight", .{pfx}, @as(u64, constants.expert_count) * constants.hidden_dim);
-        lw.shared_gate = self.load_linear_fmt(sf, "{s}.mlp.shared_expert.gate_proj.weight", .{pfx}, constants.shared_intermediate_dim, constants.hidden_dim, dense_kind, d_stage, d_amax);
-        lw.shared_up = self.load_linear_fmt(sf, "{s}.mlp.shared_expert.up_proj.weight", .{pfx}, constants.shared_intermediate_dim, constants.hidden_dim, dense_kind, d_stage, d_amax);
-        lw.shared_down = self.load_linear_fmt(sf, "{s}.mlp.shared_expert.down_proj.weight", .{pfx}, constants.hidden_dim, constants.shared_intermediate_dim, dense_kind, d_stage, d_amax);
-        lw.shared_s_gate = self.upload_bf16_fmt(sf, "{s}.mlp.shared_expert_gate.weight", .{pfx}, constants.hidden_dim);
+        lw.router_w = self.upload_bf16_fmt(sf, "{s}.mlp.gate.weight", .{pfx}, @as(u64, constants.expert_count) * constants.hidden_dim, skip_copy);
+        lw.shared_gate = self.load_linear_fmt(sf, "{s}.mlp.shared_expert.gate_proj.weight", .{pfx}, constants.shared_intermediate_dim, constants.hidden_dim, dense_kind, d_stage, d_amax, scales);
+        lw.shared_up = self.load_linear_fmt(sf, "{s}.mlp.shared_expert.up_proj.weight", .{pfx}, constants.shared_intermediate_dim, constants.hidden_dim, dense_kind, d_stage, d_amax, scales);
+        lw.shared_down = self.load_linear_fmt(sf, "{s}.mlp.shared_expert.down_proj.weight", .{pfx}, constants.hidden_dim, constants.shared_intermediate_dim, dense_kind, d_stage, d_amax, scales);
+        lw.shared_s_gate = self.upload_bf16_fmt(sf, "{s}.mlp.shared_expert_gate.weight", .{pfx}, constants.hidden_dim, skip_copy);
 
         // Stacked NVFP4 Expert Banks (VRAM or pinned host RAM!)
-        self.load_expert_layer_banks(sf, l, lw);
+        self.load_expert_layer_banks(sf, l, lw, skip_copy, host_jobs);
     }
 
-    fn load_expert_layer_banks(self: *ModelWeights, sf: *const safetensors.SafetensorsFile, l: u32, lw: *cuda.CLayerWeights) void {
+    fn load_expert_layer_banks(
+        self: *ModelWeights,
+        sf: *const safetensors.SafetensorsFile,
+        l: u32,
+        lw: *cuda.CLayerWeights,
+        skip_vram_copy: bool,
+        host_jobs: *HostJobList,
+    ) void {
         var nb: [96]u8 = undefined;
         const n_w13_c = std.fmt.bufPrint(&nb, "model.layers.{d}.w13.weight", .{l}) catch unreachable;
         const i_w13_c = sf.lookup(n_w13_c);
@@ -339,12 +469,12 @@ pub const ModelWeights = struct {
             const w2s = self.alloc_host_expert(sz_w2_s);
             const w2e = self.alloc_host_expert(sz_w2_e);
 
-            sf.copy_to_host(i_w13_c, w13c.host, sz_w13_c);
-            sf.copy_to_host(i_w13_s, w13s.host, sz_w13_s);
-            sf.copy_to_host(i_w13_e, w13e.host, sz_w13_e);
-            sf.copy_to_host(i_w2_c, w2c.host, sz_w2_c);
-            sf.copy_to_host(i_w2_s, w2s.host, sz_w2_s);
-            sf.copy_to_host(i_w2_e, w2e.host, sz_w2_e);
+            host_jobs.add(sf, i_w13_c, w13c.host, sz_w13_c);
+            host_jobs.add(sf, i_w13_s, w13s.host, sz_w13_s);
+            host_jobs.add(sf, i_w13_e, w13e.host, sz_w13_e);
+            host_jobs.add(sf, i_w2_c, w2c.host, sz_w2_c);
+            host_jobs.add(sf, i_w2_s, w2s.host, sz_w2_s);
+            host_jobs.add(sf, i_w2_e, w2e.host, sz_w2_e);
 
             lw.w13.data = w13c.dev;
             lw.w13.scales = w13s.dev;
@@ -373,12 +503,14 @@ pub const ModelWeights = struct {
             const w2s = self.arena.alloc_many(u8, sz_w2_s);
             const w2e = self.arena.alloc_many(f32, constants.expert_count);
 
-            sf.copy_to_device(i_w13_c, @ptrCast(w13c), sz_w13_c);
-            sf.copy_to_device(i_w13_s, @ptrCast(w13s), sz_w13_s);
-            sf.copy_to_device(i_w13_e, @ptrCast(w13e), sz_w13_e);
-            sf.copy_to_device(i_w2_c, @ptrCast(w2c), sz_w2_c);
-            sf.copy_to_device(i_w2_s, @ptrCast(w2s), sz_w2_s);
-            sf.copy_to_device(i_w2_e, @ptrCast(w2e), sz_w2_e);
+            if (!skip_vram_copy) {
+                sf.copy_to_device(i_w13_c, @ptrCast(w13c), sz_w13_c);
+                sf.copy_to_device(i_w13_s, @ptrCast(w13s), sz_w13_s);
+                sf.copy_to_device(i_w13_e, @ptrCast(w13e), sz_w13_e);
+                sf.copy_to_device(i_w2_c, @ptrCast(w2c), sz_w2_c);
+                sf.copy_to_device(i_w2_s, @ptrCast(w2s), sz_w2_s);
+                sf.copy_to_device(i_w2_e, @ptrCast(w2e), sz_w2_e);
+            }
 
             lw.w13.data = w13c;
             lw.w13.scales = w13s;
@@ -392,42 +524,159 @@ pub const ModelWeights = struct {
     fn load_mtp_weights(
         self: *ModelWeights,
         sf: *const safetensors.SafetensorsFile,
+        model_dir: []const u8,
+        use_cache: bool,
         dense_kind: constants.WeightKind,
         d_stage: *anyopaque,
         d_amax: *f32,
+        scales: *ScaleTracker,
     ) void {
+        const skip_copy = scales.replay;
         self.mtp.loaded = 1;
-        self.mtp.pre_fc_norm_embed = self.upload_bf16(sf, "mtp.pre_fc_norm_embedding.weight", constants.hidden_dim);
-        self.mtp.pre_fc_norm_hidden = self.upload_bf16(sf, "mtp.pre_fc_norm_hidden.weight", constants.hidden_dim);
-        self.mtp.fc_embed = self.load_linear(sf, "mtp.fc_embedding.weight", constants.hidden_dim, constants.hidden_dim, dense_kind, d_stage, d_amax);
-        self.mtp.fc_hidden = self.load_linear(sf, "mtp.fc_hidden.weight", constants.hidden_dim, constants.hidden_dim, dense_kind, d_stage, d_amax);
-        self.mtp.final_hc = self.load_hc(sf, "mtp.hyper_connection_mixer", false, dense_kind, d_stage, d_amax);
+        self.mtp.pre_fc_norm_embed = self.upload_bf16(sf, "mtp.pre_fc_norm_embedding.weight", constants.hidden_dim, skip_copy);
+        self.mtp.pre_fc_norm_hidden = self.upload_bf16(sf, "mtp.pre_fc_norm_hidden.weight", constants.hc_dim, skip_copy);
+        self.mtp.fc_embed = self.load_linear(sf, "mtp.fc_embedding.weight", constants.hidden_dim, constants.hidden_dim, dense_kind, d_stage, d_amax, scales);
+        self.mtp.fc_hidden = self.load_linear(sf, "mtp.fc_hidden.weight", constants.hidden_dim, constants.hidden_dim, dense_kind, d_stage, d_amax, scales);
+        self.mtp.final_hc = self.load_hc(sf, "mtp.hyper_connection_mixer", false, dense_kind, d_stage, d_amax, scales);
 
         const lw = &self.mtp.layer;
         lw.is_full_attn = 1;
-        lw.on_host = 0;
-        lw.attn_hc = self.load_hc(sf, "mtp.layers.0.attn_hyper_connection", true, dense_kind, d_stage, d_amax);
-        lw.mlp_hc = self.load_hc(sf, "mtp.layers.0.mlp_hyper_connection", true, dense_kind, d_stage, d_amax);
-        lw.qsa.q_proj = self.load_linear(sf, "mtp.layers.0.self_attn.q_proj.weight", constants.qsa_qgate_dim, constants.hidden_dim, dense_kind, d_stage, d_amax);
-        lw.qsa.k_proj = self.load_linear(sf, "mtp.layers.0.self_attn.k_proj.weight", constants.qsa_kv_dim, constants.hidden_dim, dense_kind, d_stage, d_amax);
-        lw.qsa.v_proj = self.load_linear(sf, "mtp.layers.0.self_attn.v_proj.weight", constants.qsa_kv_dim, constants.hidden_dim, dense_kind, d_stage, d_amax);
-        lw.qsa.o_proj = self.load_linear(sf, "mtp.layers.0.self_attn.o_proj.weight", constants.hidden_dim, constants.qsa_q_dim, dense_kind, d_stage, d_amax);
-        lw.qsa.q_norm = self.upload_bf16(sf, "mtp.layers.0.self_attn.q_norm.weight", constants.qsa_head_dim);
-        lw.qsa.k_norm = self.upload_bf16(sf, "mtp.layers.0.self_attn.k_norm.weight", constants.qsa_head_dim);
-        lw.qsa.idx_qk_proj = self.upload_bf16(sf, "mtp.layers.0.self_attn.indexer.index_qk_proj.weight", @as(u64, constants.idx_qk_dim) * constants.hidden_dim);
-        lw.qsa.idx_q_norm = self.upload_bf16(sf, "mtp.layers.0.self_attn.indexer.q_layernorm.weight", constants.idx_head_dim);
-        lw.qsa.idx_k_norm = self.upload_bf16(sf, "mtp.layers.0.self_attn.indexer.k_layernorm.weight", constants.idx_head_dim);
-        lw.router_w = self.upload_bf16(sf, "mtp.layers.0.mlp.gate.weight", @as(u64, constants.expert_count) * constants.hidden_dim);
-        lw.shared_gate = self.load_linear(sf, "mtp.layers.0.mlp.shared_expert.gate_proj.weight", constants.shared_intermediate_dim, constants.hidden_dim, dense_kind, d_stage, d_amax);
-        lw.shared_up = self.load_linear(sf, "mtp.layers.0.mlp.shared_expert.up_proj.weight", constants.shared_intermediate_dim, constants.hidden_dim, dense_kind, d_stage, d_amax);
-        lw.shared_down = self.load_linear(sf, "mtp.layers.0.mlp.shared_expert.down_proj.weight", constants.hidden_dim, constants.shared_intermediate_dim, dense_kind, d_stage, d_amax);
-        lw.shared_s_gate = self.upload_bf16(sf, "mtp.layers.0.mlp.shared_expert_gate.weight", constants.hidden_dim);
+        lw.on_host = @intFromBool(self.mtp_on_host);
+        lw.attn_hc = self.load_hc(sf, "mtp.layers.0.attn_hyper_connection", true, dense_kind, d_stage, d_amax, scales);
+        lw.mlp_hc = self.load_hc(sf, "mtp.layers.0.mlp_hyper_connection", true, dense_kind, d_stage, d_amax, scales);
+        lw.qsa.q_proj = self.load_linear(sf, "mtp.layers.0.self_attn.q_proj.weight", constants.qsa_qgate_dim, constants.hidden_dim, dense_kind, d_stage, d_amax, scales);
+        lw.qsa.k_proj = self.load_linear(sf, "mtp.layers.0.self_attn.k_proj.weight", constants.qsa_kv_dim, constants.hidden_dim, dense_kind, d_stage, d_amax, scales);
+        lw.qsa.v_proj = self.load_linear(sf, "mtp.layers.0.self_attn.v_proj.weight", constants.qsa_kv_dim, constants.hidden_dim, dense_kind, d_stage, d_amax, scales);
+        lw.qsa.o_proj = self.load_linear(sf, "mtp.layers.0.self_attn.o_proj.weight", constants.hidden_dim, constants.qsa_q_dim, dense_kind, d_stage, d_amax, scales);
+        lw.qsa.q_norm = self.upload_bf16(sf, "mtp.layers.0.self_attn.q_norm.weight", constants.qsa_head_dim, skip_copy);
+        lw.qsa.k_norm = self.upload_bf16(sf, "mtp.layers.0.self_attn.k_norm.weight", constants.qsa_head_dim, skip_copy);
+        lw.qsa.idx_qk_proj = self.upload_bf16(sf, "mtp.layers.0.self_attn.indexer.index_qk_proj.weight", @as(u64, constants.idx_qk_dim) * constants.hidden_dim, skip_copy);
+        lw.qsa.idx_q_norm = self.upload_bf16(sf, "mtp.layers.0.self_attn.indexer.q_layernorm.weight", constants.idx_head_dim, skip_copy);
+        lw.qsa.idx_k_norm = self.upload_bf16(sf, "mtp.layers.0.self_attn.indexer.k_layernorm.weight", constants.idx_head_dim, skip_copy);
+        lw.router_w = self.upload_bf16(sf, "mtp.layers.0.mlp.gate.weight", @as(u64, constants.expert_count) * constants.hidden_dim, skip_copy);
+        lw.shared_gate = self.load_linear(sf, "mtp.layers.0.mlp.shared_expert.gate_proj.weight", constants.shared_intermediate_dim, constants.hidden_dim, dense_kind, d_stage, d_amax, scales);
+        lw.shared_up = self.load_linear(sf, "mtp.layers.0.mlp.shared_expert.up_proj.weight", constants.shared_intermediate_dim, constants.hidden_dim, dense_kind, d_stage, d_amax, scales);
+        lw.shared_down = self.load_linear(sf, "mtp.layers.0.mlp.shared_expert.down_proj.weight", constants.hidden_dim, constants.shared_intermediate_dim, dense_kind, d_stage, d_amax, scales);
+        lw.shared_s_gate = self.upload_bf16(sf, "mtp.layers.0.mlp.shared_expert_gate.weight", constants.hidden_dim, skip_copy);
 
-        // Quantize MTP BF16 3D experts [256, 1024, 2048] and [256, 2048, 512] -> NVFP4 in VRAM (~432 MiB)!
         const sz_w13_c = constants.expert_count * constants.expert_w13_code_stride;
         const sz_w13_s = constants.expert_count * constants.expert_w13_scale_stride;
         const sz_w2_c = constants.expert_count * constants.expert_w2_code_stride;
         const sz_w2_s = constants.expert_count * constants.expert_w2_scale_stride;
+
+        if (self.mtp_on_host) {
+            // Place MTP's 256 NVFP4 experts in contiguous pinned host RAM (+432 MiB VRAM reclaimed for +256 Target Bank-B slots!)
+            const base_off = self.host_expert_offset;
+            const w13c = self.alloc_host_expert(sz_w13_c);
+            const w13s = self.alloc_host_expert(sz_w13_s);
+            const w13e = self.alloc_host_expert(constants.expert_count * 2 * 4);
+            const w2c = self.alloc_host_expert(sz_w2_c);
+            const w2s = self.alloc_host_expert(sz_w2_s);
+            const w2e = self.alloc_host_expert(constants.expert_count * 4);
+            const region_bytes: usize = @intCast(self.host_expert_offset - base_off);
+            const region_ptr: [*]u8 = @as([*]u8, @ptrCast(self.pinned_host_experts.?)) + @as(usize, @intCast(base_off));
+
+            const MtpHostCacheHdr = extern struct {
+                magic: u64 = 0x51344D5450485354, // "Q4MTPHST"
+                sf_file_bytes: u64,
+                sf_header_hash: u64,
+                region_bytes: u64,
+            };
+            const exp_h: MtpHostCacheHdr = .{
+                .sf_file_bytes = sf.file_bytes,
+                .sf_header_hash = sf.header_hash(),
+                .region_bytes = region_bytes,
+            };
+            var pbuf: [1024]u8 = undefined;
+            var tbuf: [1040]u8 = undefined;
+            const p_slice = std.fmt.bufPrint(&pbuf, "{s}/qwen4-mtp-experts-nvfp4.cache\x00", .{model_dir}) catch unreachable;
+            const p_z: [*:0]const u8 = @ptrCast(p_slice.ptr);
+            const t_slice = std.fmt.bufPrint(&tbuf, "{s}/qwen4-mtp-experts-nvfp4.cache.tmp\x00", .{model_dir}) catch unreachable;
+            const t_z: [*:0]const u8 = @ptrCast(t_slice.ptr);
+
+            var host_hit = false;
+            if (use_cache) {
+                const fd = tiger.open(p_z, tiger.O_RDONLY, @as(u32, 0));
+                if (fd >= 0) {
+                    defer _ = tiger.close(fd);
+                    var got_h: MtpHostCacheHdr = undefined;
+                    if (tiger.read_fd_exact(fd, std.mem.asBytes(&got_h)) and
+                        got_h.magic == exp_h.magic and
+                        got_h.sf_file_bytes == exp_h.sf_file_bytes and
+                        got_h.sf_header_hash == exp_h.sf_header_hash and
+                        got_h.region_bytes == exp_h.region_bytes and
+                        tiger.read_fd_exact(fd, region_ptr[0..region_bytes]))
+                    {
+                        host_hit = true;
+                    }
+                }
+            }
+
+            if (!host_hit) {
+                const gu_e_bytes: u64 = @as(u64, 2 * constants.intermediate_dim) * constants.hidden_dim * 2;
+                const dn_e_bytes: u64 = @as(u64, constants.hidden_dim) * constants.intermediate_dim * 2;
+                var tmp_bf16: ?*anyopaque = null;
+                var tmp_c: ?*anyopaque = null;
+                var tmp_s: ?*anyopaque = null;
+                var tmp_amax: ?*anyopaque = null;
+                tiger.assert_cuda(cuda.q4_cuda_malloc(&tmp_bf16, @intCast(@max(gu_e_bytes, dn_e_bytes))));
+                defer _ = cuda.q4_cuda_free(tmp_bf16.?);
+                tiger.assert_cuda(cuda.q4_cuda_malloc(&tmp_c, @intCast(@max(constants.expert_w13_code_stride, constants.expert_w2_code_stride))));
+                defer _ = cuda.q4_cuda_free(tmp_c.?);
+                tiger.assert_cuda(cuda.q4_cuda_malloc(&tmp_s, @intCast(@max(constants.expert_w13_scale_stride, constants.expert_w2_scale_stride))));
+                defer _ = cuda.q4_cuda_free(tmp_s.?);
+                tiger.assert_cuda(cuda.q4_cuda_malloc(&tmp_amax, 256));
+                defer _ = cuda.q4_cuda_free(tmp_amax.?);
+                const amax_p: *f32 = @ptrCast(@alignCast(tmp_amax.?));
+
+                const info_gu = sf.lookup("mtp.layers.0.mlp.experts.gate_up_proj");
+                const info_dn = sf.lookup("mtp.layers.0.mlp.experts.down_proj");
+                const gu_slice = sf.data_slice(info_gu);
+                const dn_slice = sf.data_slice(info_dn);
+                const h_es13: [*]f32 = @ptrCast(@alignCast(w13e.host));
+                const h_es2: [*]f32 = @ptrCast(@alignCast(w2e.host));
+
+                var e: u32 = 0;
+                while (e < constants.expert_count) : (e += 1) {
+                    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(tmp_bf16.?, @ptrCast(gu_slice.ptr + @as(usize, e) * @as(usize, @intCast(gu_e_bytes))), @intCast(gu_e_bytes)));
+                    const gs = cuda.q4_pack_bf16_to_nvfp4(tmp_bf16.?, tmp_c.?, @ptrCast(tmp_s.?), amax_p, 2 * constants.intermediate_dim, constants.hidden_dim);
+                    h_es13[2 * e + 0] = gs;
+                    h_es13[2 * e + 1] = gs;
+                    tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h(@ptrCast(w13c.host + @as(usize, e) * @as(usize, @intCast(constants.expert_w13_code_stride))), tmp_c.?, @intCast(constants.expert_w13_code_stride)));
+                    tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h(@ptrCast(w13s.host + @as(usize, e) * @as(usize, @intCast(constants.expert_w13_scale_stride))), tmp_s.?, @intCast(constants.expert_w13_scale_stride)));
+
+                    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(tmp_bf16.?, @ptrCast(dn_slice.ptr + @as(usize, e) * @as(usize, @intCast(dn_e_bytes))), @intCast(dn_e_bytes)));
+                    h_es2[e] = cuda.q4_pack_bf16_to_nvfp4(tmp_bf16.?, tmp_c.?, @ptrCast(tmp_s.?), amax_p, constants.hidden_dim, constants.intermediate_dim);
+                    tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h(@ptrCast(w2c.host + @as(usize, e) * @as(usize, @intCast(constants.expert_w2_code_stride))), tmp_c.?, @intCast(constants.expert_w2_code_stride)));
+                    tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h(@ptrCast(w2s.host + @as(usize, e) * @as(usize, @intCast(constants.expert_w2_scale_stride))), tmp_s.?, @intCast(constants.expert_w2_scale_stride)));
+                }
+
+                if (use_cache) {
+                    const wfd = tiger.open(t_z, tiger.O_WRONLY | tiger.O_CREAT | tiger.O_TRUNC, @as(u32, 0o644));
+                    if (wfd >= 0) {
+                        const ok = tiger.write_fd_exact(wfd, std.mem.asBytes(&exp_h)) and tiger.write_fd_exact(wfd, region_ptr[0..region_bytes]);
+                        _ = tiger.close(wfd);
+                        if (ok) {
+                            if (tiger.rename(t_z, p_z) != 0) _ = tiger.unlink(t_z);
+                        } else {
+                            _ = tiger.unlink(t_z);
+                        }
+                    }
+                }
+            }
+
+            const h_es13_c: [*]const f32 = @ptrCast(@alignCast(w13e.host));
+            const h_es2_c: [*]const f32 = @ptrCast(@alignCast(w2e.host));
+            self.mtp_host_es13 = h_es13_c;
+            self.mtp_host_es2 = h_es2_c;
+            cuda.q4_cpu_moe_set_layer(constants.layer_count, w13c.host, w13s.host, h_es13_c, w2c.host, w2s.host, h_es2_c);
+
+            lw.w13 = .{ .rows = 2 * constants.intermediate_dim, .cols = constants.hidden_dim, .data = w13c.dev, .scales = w13s.dev, .expert_scales = @ptrCast(@alignCast(w13e.dev)) };
+            lw.w2 = .{ .rows = constants.hidden_dim, .cols = constants.intermediate_dim, .data = w2c.dev, .scales = w2s.dev, .expert_scales = @ptrCast(@alignCast(w2e.dev)) };
+            return;
+        }
+
+        // Quantize MTP BF16 3D experts [256, 1024, 2048] and [256, 2048, 512] -> NVFP4 in VRAM (~432 MiB)!
         const w13c = self.arena.alloc_many(u8, sz_w13_c);
         const w13s = self.arena.alloc_many(u8, sz_w13_s);
         const w13e = self.arena.alloc_many(f32, constants.expert_count * 2);
@@ -435,41 +684,43 @@ pub const ModelWeights = struct {
         const w2s = self.arena.alloc_many(u8, sz_w2_s);
         const w2e = self.arena.alloc_many(f32, constants.expert_count);
 
-        const info_gu = sf.lookup("mtp.layers.0.mlp.experts.gate_up_proj");
-        const info_dn = sf.lookup("mtp.layers.0.mlp.experts.down_proj");
-        var h_es13: [constants.expert_count * 2]f32 = undefined;
-        var h_es2: [constants.expert_count]f32 = undefined;
-        const gu_e_bytes: u64 = @as(u64, 2 * constants.intermediate_dim) * constants.hidden_dim * 2;
-        const dn_e_bytes: u64 = @as(u64, constants.hidden_dim) * constants.intermediate_dim * 2;
-        const gu_slice = sf.data_slice(info_gu);
-        const dn_slice = sf.data_slice(info_dn);
+        if (!skip_copy) {
+            const info_gu = sf.lookup("mtp.layers.0.mlp.experts.gate_up_proj");
+            const info_dn = sf.lookup("mtp.layers.0.mlp.experts.down_proj");
+            var h_es13: [constants.expert_count * 2]f32 = undefined;
+            var h_es2: [constants.expert_count]f32 = undefined;
+            const gu_e_bytes: u64 = @as(u64, 2 * constants.intermediate_dim) * constants.hidden_dim * 2;
+            const dn_e_bytes: u64 = @as(u64, constants.hidden_dim) * constants.intermediate_dim * 2;
+            const gu_slice = sf.data_slice(info_gu);
+            const dn_slice = sf.data_slice(info_dn);
 
-        var e: u32 = 0;
-        while (e < constants.expert_count) : (e += 1) {
-            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(d_stage, @ptrCast(gu_slice.ptr + @as(usize, e) * @as(usize, @intCast(gu_e_bytes))), @intCast(gu_e_bytes)));
-            const gs = cuda.q4_pack_bf16_to_nvfp4(
-                d_stage,
-                @ptrCast(w13c + @as(usize, e) * @as(usize, @intCast(constants.expert_w13_code_stride))),
-                w13s + @as(usize, e) * @as(usize, @intCast(constants.expert_w13_scale_stride)),
-                d_amax,
-                2 * constants.intermediate_dim,
-                constants.hidden_dim,
-            );
-            h_es13[2 * e + 0] = gs;
-            h_es13[2 * e + 1] = gs;
+            var e: u32 = 0;
+            while (e < constants.expert_count) : (e += 1) {
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(d_stage, @ptrCast(gu_slice.ptr + @as(usize, e) * @as(usize, @intCast(gu_e_bytes))), @intCast(gu_e_bytes)));
+                const gs = cuda.q4_pack_bf16_to_nvfp4(
+                    d_stage,
+                    @ptrCast(w13c + @as(usize, e) * @as(usize, @intCast(constants.expert_w13_code_stride))),
+                    w13s + @as(usize, e) * @as(usize, @intCast(constants.expert_w13_scale_stride)),
+                    d_amax,
+                    2 * constants.intermediate_dim,
+                    constants.hidden_dim,
+                );
+                h_es13[2 * e + 0] = gs;
+                h_es13[2 * e + 1] = gs;
 
-            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(d_stage, @ptrCast(dn_slice.ptr + @as(usize, e) * @as(usize, @intCast(dn_e_bytes))), @intCast(dn_e_bytes)));
-            h_es2[e] = cuda.q4_pack_bf16_to_nvfp4(
-                d_stage,
-                @ptrCast(w2c + @as(usize, e) * @as(usize, @intCast(constants.expert_w2_code_stride))),
-                w2s + @as(usize, e) * @as(usize, @intCast(constants.expert_w2_scale_stride)),
-                d_amax,
-                constants.hidden_dim,
-                constants.intermediate_dim,
-            );
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(d_stage, @ptrCast(dn_slice.ptr + @as(usize, e) * @as(usize, @intCast(dn_e_bytes))), @intCast(dn_e_bytes)));
+                h_es2[e] = cuda.q4_pack_bf16_to_nvfp4(
+                    d_stage,
+                    @ptrCast(w2c + @as(usize, e) * @as(usize, @intCast(constants.expert_w2_code_stride))),
+                    w2s + @as(usize, e) * @as(usize, @intCast(constants.expert_w2_scale_stride)),
+                    d_amax,
+                    constants.hidden_dim,
+                    constants.intermediate_dim,
+                );
+            }
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(@ptrCast(w13e), @ptrCast(&h_es13), @sizeOf(@TypeOf(h_es13))));
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(@ptrCast(w2e), @ptrCast(&h_es2), @sizeOf(@TypeOf(h_es2))));
         }
-        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(@ptrCast(w13e), @ptrCast(&h_es13), @sizeOf(@TypeOf(h_es13))));
-        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(@ptrCast(w2e), @ptrCast(&h_es2), @sizeOf(@TypeOf(h_es2))));
 
         lw.w13 = .{ .rows = 2 * constants.intermediate_dim, .cols = constants.hidden_dim, .data = w13c, .scales = w13s, .expert_scales = w13e };
         lw.w2 = .{ .rows = constants.hidden_dim, .cols = constants.intermediate_dim, .data = w2c, .scales = w2s, .expert_scales = w2e };
@@ -494,43 +745,48 @@ pub const ModelWeights = struct {
         dense_kind: constants.WeightKind,
         d_stage: *anyopaque,
         d_amax: *f32,
+        scales: *ScaleTracker,
     ) cuda.CHyperConnWeights {
         var hc: cuda.CHyperConnWeights = .{};
-        hc.hc_norm = self.upload_bf16_fmt(sf, "{s}.hc_norm.weight", .{prefix}, constants.hc_dim);
-        hc.down = self.load_linear_fmt(sf, "{s}.input_mix_weight_down.weight", .{prefix}, constants.hc_lowrank, constants.hc_dim, dense_kind, d_stage, d_amax);
-        hc.up = self.load_linear_fmt(sf, "{s}.input_mix_weight_up.weight", .{prefix}, constants.hc_dim, constants.hc_lowrank, dense_kind, d_stage, d_amax);
+        hc.hc_norm = self.upload_bf16_fmt(sf, "{s}.hc_norm.weight", .{prefix}, constants.hc_dim, scales.replay);
+        hc.down = self.load_linear_fmt(sf, "{s}.input_mix_weight_down.weight", .{prefix}, constants.hc_lowrank, constants.hc_dim, dense_kind, d_stage, d_amax, scales);
+        hc.up = self.load_linear_fmt(sf, "{s}.input_mix_weight_up.weight", .{prefix}, constants.hc_dim, constants.hc_lowrank, dense_kind, d_stage, d_amax, scales);
         if (has_inject) {
-            hc.inject = self.upload_bf16_fmt(sf, "{s}.block_inject_weight.weight", .{prefix}, @as(u64, constants.hc_count) * constants.hc_dim);
+            hc.inject = self.upload_bf16_fmt(sf, "{s}.block_inject_weight.weight", .{prefix}, @as(u64, constants.hc_count) * constants.hc_dim, scales.replay);
         }
         return hc;
     }
 
-    fn upload_bf16(self: *ModelWeights, sf: *const safetensors.SafetensorsFile, name: []const u8, elems: u64) *anyopaque {
-        const info = sf.lookup(name);
+    fn upload_bf16(self: *ModelWeights, sf: *const safetensors.SafetensorsFile, name: []const u8, elems: u64, skip_copy: bool) *anyopaque {
         const bytes = elems * 2;
-        tiger.assert(info.byte_length == bytes);
         const dst = self.arena.alloc_raw(bytes);
-        sf.copy_to_device(info, dst, bytes);
+        if (!skip_copy) {
+            const info = sf.lookup(name);
+            tiger.assert(info.byte_length == bytes);
+            sf.copy_to_device(info, dst, bytes);
+        }
         return dst;
     }
 
-    fn upload_bf16_fmt(self: *ModelWeights, sf: *const safetensors.SafetensorsFile, comptime fmt: []const u8, args: anytype, elems: u64) *anyopaque {
+    fn upload_bf16_fmt(self: *ModelWeights, sf: *const safetensors.SafetensorsFile, comptime fmt: []const u8, args: anytype, elems: u64, skip_copy: bool) *anyopaque {
         var buf: [160]u8 = undefined;
         const name = std.fmt.bufPrint(&buf, fmt, args) catch unreachable;
-        return self.upload_bf16(sf, name, elems);
+        return self.upload_bf16(sf, name, elems, skip_copy);
     }
 
-    fn upload_as_f32_fmt(self: *ModelWeights, sf: *const safetensors.SafetensorsFile, comptime fmt: []const u8, args: anytype, elems: u64, d_stage: *anyopaque) [*]f32 {
-        var buf: [160]u8 = undefined;
-        const name = std.fmt.bufPrint(&buf, fmt, args) catch unreachable;
-        const info = sf.lookup(name);
+    fn upload_as_f32_fmt(self: *ModelWeights, sf: *const safetensors.SafetensorsFile, comptime fmt: []const u8, args: anytype, elems: u64, d_stage: *anyopaque, skip_copy: bool) [*]f32 {
         const dst = self.arena.alloc_many(f32, elems);
-        if (info.dtype == .f32) {
-            sf.copy_to_device(info, @ptrCast(dst), elems * 4);
-        } else {
-            tiger.assert(info.dtype == .bf16);
-            sf.copy_to_device(info, d_stage, elems * 2);
-            cuda.q4_convert_bf16_to_f32(d_stage, dst, @intCast(elems), null);
+        if (!skip_copy) {
+            var buf: [160]u8 = undefined;
+            const name = std.fmt.bufPrint(&buf, fmt, args) catch unreachable;
+            const info = sf.lookup(name);
+            if (info.dtype == .f32) {
+                sf.copy_to_device(info, @ptrCast(dst), elems * 4);
+            } else {
+                tiger.assert(info.dtype == .bf16);
+                sf.copy_to_device(info, d_stage, elems * 2);
+                cuda.q4_convert_bf16_to_f32(d_stage, dst, @intCast(elems), null);
+            }
         }
         return dst;
     }
@@ -544,10 +800,9 @@ pub const ModelWeights = struct {
         kind: constants.WeightKind,
         d_stage: *anyopaque,
         d_amax: *f32,
+        scales: *ScaleTracker,
     ) cuda.CLinearWeight {
-        const info = sf.lookup(name);
         const raw_bytes = @as(u64, rows) * cols * 2;
-        tiger.assert(info.byte_length == raw_bytes);
         var lw: cuda.CLinearWeight = .{
             .kind = @intFromEnum(kind),
             .rows = @intCast(rows),
@@ -557,22 +812,37 @@ pub const ModelWeights = struct {
         switch (kind) {
             .bf16 => {
                 const dst = self.arena.alloc_raw(raw_bytes);
-                sf.copy_to_device(info, dst, raw_bytes);
+                if (!scales.replay) {
+                    const info = sf.lookup(name);
+                    tiger.assert(info.byte_length == raw_bytes);
+                    sf.copy_to_device(info, dst, raw_bytes);
+                }
                 lw.data = dst;
             },
             .fp8 => {
-                sf.copy_to_device(info, d_stage, raw_bytes);
                 const dst = self.arena.alloc_raw(@as(u64, rows) * cols);
                 const rs = self.arena.alloc_many(f32, rows);
-                cuda.q4_pack_bf16_to_fp8(d_stage, dst, rs, @intCast(rows), @intCast(cols));
+                if (!scales.replay) {
+                    const info = sf.lookup(name);
+                    tiger.assert(info.byte_length == raw_bytes);
+                    sf.copy_to_device(info, d_stage, raw_bytes);
+                    cuda.q4_pack_bf16_to_fp8(d_stage, dst, rs, @intCast(rows), @intCast(cols));
+                }
                 lw.data = dst;
                 lw.row_scales = rs;
             },
             .nvfp4 => {
-                sf.copy_to_device(info, d_stage, raw_bytes);
                 const dst = self.arena.alloc_raw(@as(u64, rows) * (cols / 2));
                 const sc = self.arena.alloc_many(u8, @as(u64, rows) * (cols / 16));
-                lw.global_scale = cuda.q4_pack_bf16_to_nvfp4(d_stage, dst, sc, d_amax, @intCast(rows), @intCast(cols));
+                if (scales.replay) {
+                    lw.global_scale = scales.next();
+                } else {
+                    const info = sf.lookup(name);
+                    tiger.assert(info.byte_length == raw_bytes);
+                    sf.copy_to_device(info, d_stage, raw_bytes);
+                    lw.global_scale = cuda.q4_pack_bf16_to_nvfp4(d_stage, dst, sc, d_amax, @intCast(rows), @intCast(cols));
+                    scales.record(lw.global_scale);
+                }
                 lw.data = dst;
                 lw.scales = sc;
             },
@@ -590,10 +860,11 @@ pub const ModelWeights = struct {
         kind: constants.WeightKind,
         d_stage: *anyopaque,
         d_amax: *f32,
+        scales: *ScaleTracker,
     ) cuda.CLinearWeight {
         var buf: [160]u8 = undefined;
         const name = std.fmt.bufPrint(&buf, fmt, args) catch unreachable;
-        return self.load_linear(sf, name, rows, cols, kind, d_stage, d_amax);
+        return self.load_linear(sf, name, rows, cols, kind, d_stage, d_amax, scales);
     }
 
     // Chunked packer for huge matrices (lm_head [248320, 2048] = 970 MiB BF16) using 128 MiB stage!
@@ -607,10 +878,9 @@ pub const ModelWeights = struct {
         d_stage: *anyopaque,
         stage_bytes: u64,
         d_amax: *f32,
+        scales: *ScaleTracker,
     ) cuda.CLinearWeight {
-        const info = sf.lookup(name);
         const raw_bytes = @as(u64, rows) * cols * 2;
-        tiger.assert(info.byte_length == raw_bytes);
         var lw: cuda.CLinearWeight = .{
             .kind = @intFromEnum(kind),
             .rows = @intCast(rows),
@@ -619,43 +889,44 @@ pub const ModelWeights = struct {
         };
         if (kind == .bf16) {
             const dst = self.arena.alloc_raw(raw_bytes);
-            sf.copy_to_device(info, dst, raw_bytes);
+            if (!scales.replay) {
+                const info = sf.lookup(name);
+                tiger.assert(info.byte_length == raw_bytes);
+                sf.copy_to_device(info, dst, raw_bytes);
+            }
             lw.data = dst;
             return lw;
         }
-        // For FP8 (per-row scales!), packing in chunks is 100% exact!
-        // For NVFP4, lm_head in FP8 is 485 MiB (vs 273 MiB NVFP4) — actually lm_head is super sensitive
-        // to quantization AND 273 MiB NVFP4 fits via 1-pass global amax or chunked FP8.
-        // Let's support exact chunked FP8 for .fp8, and for .nvfp4 compute exact global_scale via chunked pack!
-        const chunk_rows: u32 = @intCast(@min(@as(u64, rows), stage_bytes / (@as(u64, cols) * 2)));
-        const raw_slice = sf.data_slice(info);
         if (kind == .fp8) {
             const dst: [*]u8 = @ptrCast(self.arena.alloc_raw(@as(u64, rows) * cols));
             const rs = self.arena.alloc_many(f32, rows);
-            var r0: u32 = 0;
-            while (r0 < rows) : (r0 += chunk_rows) {
-                const nr = @min(chunk_rows, rows - r0);
-                const nb = @as(usize, nr) * cols * 2;
-                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(d_stage, @ptrCast(raw_slice.ptr + @as(usize, r0) * cols * 2), nb));
-                cuda.q4_pack_bf16_to_fp8(d_stage, @ptrCast(dst + @as(usize, r0) * cols), rs + r0, @intCast(nr), @intCast(cols));
+            if (!scales.replay) {
+                const info = sf.lookup(name);
+                tiger.assert(info.byte_length == raw_bytes);
+                const chunk_rows: u32 = @intCast(@min(@as(u64, rows), stage_bytes / (@as(u64, cols) * 2)));
+                const raw_slice = sf.data_slice(info);
+                var r0: u32 = 0;
+                while (r0 < rows) : (r0 += chunk_rows) {
+                    const nr = @min(chunk_rows, rows - r0);
+                    const nb = @as(usize, nr) * cols * 2;
+                    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(d_stage, @ptrCast(raw_slice.ptr + @as(usize, r0) * cols * 2), nb));
+                    cuda.q4_pack_bf16_to_fp8(d_stage, @ptrCast(dst + @as(usize, r0) * cols), rs + r0, @intCast(nr), @intCast(cols));
+                }
             }
             lw.data = dst;
             lw.row_scales = rs;
             return lw;
         }
-        // NVFP4 lm_head: use FP8 per-row quantization? No — exact NVFP4!
-        // Since lm_head is 970 MiB and we may want exact NVFP4 (273 MiB):
-        // Scan chunk maxes? Better: pack lm_head as FP8 when VRAM permits? No, keep Pass 1 == Pass 2!
-        // Pass 1 reserves NVFP4 size for lm_head when dense_kind == .nvfp4, so let's pack lm_head cleanly
-        // with a quick host pass for global amax (or pack per-chunk? No, single global_scale across rows:
-        // we can find amax across BF16 on CPU in ~30 ms or just stage into VRAM if free >= 1 GiB!).
         const dst: [*]u8 = @ptrCast(self.arena.alloc_raw(@as(u64, rows) * (cols / 2)));
         const sc = self.arena.alloc_many(u8, @as(u64, rows) * (cols / 16));
-        // Notice: q4_pack_bf16_to_nvfp4 computes its own global_scale per call; if all chunks share the same
-        // lm_head matrix, we need ONE global_scale. Let's check if 1 GiB temporary stage fits; if not,
-        // use FP8? No, keep exact size! Let's pack chunk 0..N using max global_scale — wait: simpler & 100%
-        // exact: if we allocate a single temporary 970 MiB buffer ONLY BEFORE arena init? Even simpler:
-        // lm_head rows are independent in FP8 (0.47 GiB), OR let's just check free VRAM:
+        if (scales.replay) {
+            lw.global_scale = scales.next();
+            lw.data = dst;
+            lw.scales = sc;
+            return lw;
+        }
+        const info = sf.lookup(name);
+        tiger.assert(info.byte_length == raw_bytes);
         var free_b: u64 = 0;
         var tot_b: u64 = 0;
         _ = cuda.q4_cuda_get_mem_info(&free_b, &tot_b);
@@ -666,13 +937,8 @@ pub const ModelWeights = struct {
             sf.copy_to_device(info, tmp_dev.?, raw_bytes);
             lw.global_scale = cuda.q4_pack_bf16_to_nvfp4(tmp_dev.?, @ptrCast(dst), sc, d_amax, @intCast(rows), @intCast(cols));
         } else {
-            // Chunked fallback: pack each chunk and warn if global scales differ slightly (lm_head rows have
-            // very uniform max ~0.3-0.5, so we compute exact global_scale across chunks on CPU in 20 ms!)
-            // Wait: q4_pack_bf16_to_nvfp4 doesn't take an explicit global_scale yet, so using FP8 for lm_head
-            // or chunked packing: we'll ensure `plan_host_layers` leaves >= 1.1 GiB free during load OR
-            // pack lm_head BEFORE allocating MoE VRAM layers!
-            // Actually with runtime_reserve >= 1.2 GiB on 8 GB GPU, `free_b` IS > 1.2 GiB right here!
-            // Still handle fallback safely by packing chunk-by-chunk with max scale = chunk 0 scale:
+            const chunk_rows: u32 = @intCast(@min(@as(u64, rows), stage_bytes / (@as(u64, cols) * 2)));
+            const raw_slice = sf.data_slice(info);
             var r0: u32 = 0;
             var gscale: f32 = 1.0;
             while (r0 < rows) : (r0 += chunk_rows) {
@@ -691,11 +957,160 @@ pub const ModelWeights = struct {
             }
             lw.global_scale = gscale;
         }
+        scales.record(lw.global_scale);
         lw.data = dst;
         lw.scales = sc;
         return lw;
     }
 };
+
+fn format_dense_cache_path(buf: []u8, model_dir: []const u8, mode: constants.QuantMode, has_mtp: bool, mtp_on_host: bool, embed_on_host: bool) [*:0]const u8 {
+    const s = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}/qwen4-dense-{s}{s}{s}.cache", .{
+        model_dir,
+        mode.name(),
+        if (!has_mtp) "" else if (mtp_on_host) "-mtphost" else "-mtp",
+        if (!embed_on_host) "-evram" else "",
+    }) catch unreachable;
+    buf[s.len] = 0;
+    return @ptrCast(buf[0 .. s.len + 1].ptr);
+}
+
+fn format_dense_cache_tmp_path(buf: []u8, path: []const u8) [*:0]const u8 {
+    const s = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}.tmp.{d}", .{ path, tiger.getpid() }) catch unreachable;
+    buf[s.len] = 0;
+    return @ptrCast(buf[0 .. s.len + 1].ptr);
+}
+
+fn try_open_dense_cache_header(path_z: [*:0]const u8, exp: *const DenseCacheHeader, scales: *ScaleTracker) bool {
+    const fd = tiger.open(path_z, tiger.O_RDONLY);
+    if (fd < 0) return false;
+    defer _ = tiger.close(fd);
+
+    const fsz = tiger.lseek(fd, 0, tiger.SEEK_END);
+    if (fsz < @as(i64, @intCast(dense_cache_header_page + exp.arena_bytes))) return false;
+    if (tiger.lseek(fd, 0, tiger.SEEK_SET) != 0) return false;
+
+    var page: [dense_cache_header_page]u8 align(8) = undefined;
+    if (!tiger.read_fd_exact(fd, &page)) return false;
+
+    const hdr: *const DenseCacheHeader = @ptrCast(@alignCast(&page[0]));
+    if (!std.mem.eql(u8, &hdr.magic, &dense_cache_magic)) return false;
+    if (hdr.version != dense_cache_version) return false;
+    if (hdr.quant_mode != exp.quant_mode) return false;
+    if (hdr.embed_on_host != exp.embed_on_host) return false;
+    if (hdr.has_mtp != exp.has_mtp) return false;
+    if (hdr.host_layer_mask != exp.host_layer_mask) return false;
+    if (hdr.sf_file_bytes != exp.sf_file_bytes) return false;
+    if (hdr.sf_header_hash != exp.sf_header_hash) return false;
+    if (hdr.arena_bytes != exp.arena_bytes) return false;
+    if (hdr.scale_count > dense_cache_max_scales) return false;
+
+    const sc_bytes = @as(usize, hdr.scale_count) * @sizeOf(f32);
+    if (sc_bytes > 0) {
+        @memcpy(std.mem.asBytes(&scales.values)[0..sc_bytes], page[@sizeOf(DenseCacheHeader)..][0..sc_bytes]);
+    }
+    scales.replay = true;
+    scales.count = 0;
+    scales.expected = hdr.scale_count;
+    return true;
+}
+
+fn load_dense_arena_from_cache(path_z: [*:0]const u8, arena_dev: [*]u8, arena_bytes: u64, pinned_bounce: ?[*]u8) void {
+    var fd = tiger.open(path_z, tiger.O_RDONLY | tiger.O_DIRECT);
+    var use_dio = true;
+    if (fd < 0) {
+        fd = tiger.open(path_z, tiger.O_RDONLY);
+        use_dio = false;
+    }
+    tiger.assert(fd >= 0);
+    defer _ = tiger.close(fd);
+
+    const chunk_cap: usize = 32 * 1024 * 1024;
+    var owned_buf: ?*anyopaque = null;
+    const buf: [*]u8 = if (pinned_bounce) |b| b else blk: {
+        tiger.assert(tiger.posix_memalign(&owned_buf, 4096, chunk_cap) == 0 and owned_buf != null);
+        break :blk @ptrCast(owned_buf.?);
+    };
+    defer if (owned_buf) |p| tiger.free(p);
+
+    var done: u64 = 0;
+    while (done < arena_bytes) {
+        const rem = arena_bytes - done;
+        const n: u64 = @min(rem, @as(u64, chunk_cap));
+        const read_n: usize = if (use_dio) @intCast(tiger.align_up_u64(n, 4096)) else @intCast(n);
+        const foff: i64 = @intCast(@as(u64, dense_cache_header_page) + done);
+        var got: usize = 0;
+        while (got < @as(usize, @intCast(n))) {
+            const r = tiger.pread(fd, buf + got, read_n - got, foff + @as(i64, @intCast(got)));
+            if (r < 0) {
+                if (tiger.get_errno() == tiger.EINTR) continue;
+                @panic("Failed reading dense weight cache");
+            }
+            if (r == 0) break;
+            got += @intCast(r);
+        }
+        tiger.assert(got >= @as(usize, @intCast(n)));
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(@ptrCast(arena_dev + @as(usize, @intCast(done))), @ptrCast(buf), @intCast(n)));
+        done += n;
+    }
+}
+
+fn save_dense_arena_to_cache(
+    tmp_path_z: [*:0]const u8,
+    final_path_z: [*:0]const u8,
+    hdr: *const DenseCacheHeader,
+    scales: []const f32,
+    arena_dev: [*]const u8,
+    arena_bytes: u64,
+    pinned_bounce: ?[*]u8,
+) void {
+    const fd = tiger.open(tmp_path_z, tiger.O_WRONLY | tiger.O_CREAT | tiger.O_TRUNC, @as(u32, 0o644));
+    if (fd < 0) return;
+
+    var ok = true;
+    var page: [dense_cache_header_page]u8 align(8) = @splat(0);
+    @memcpy(page[0..@sizeOf(DenseCacheHeader)], std.mem.asBytes(hdr));
+    const sc_bytes = scales.len * @sizeOf(f32);
+    if (sc_bytes > 0) {
+        @memcpy(page[@sizeOf(DenseCacheHeader)..][0..sc_bytes], std.mem.sliceAsBytes(scales));
+    }
+    if (!tiger.write_fd_exact(fd, &page)) ok = false;
+
+    const chunk_cap: usize = 32 * 1024 * 1024;
+    var owned_buf: ?*anyopaque = null;
+    const buf: [*]u8 = if (pinned_bounce) |b| b else blk: {
+        tiger.assert(tiger.posix_memalign(&owned_buf, 4096, chunk_cap) == 0 and owned_buf != null);
+        break :blk @ptrCast(owned_buf.?);
+    };
+    defer if (owned_buf) |p| tiger.free(p);
+
+    var done: u64 = 0;
+    while (ok and done < arena_bytes) {
+        const n: usize = @intCast(@min(arena_bytes - done, @as(u64, chunk_cap)));
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h(@ptrCast(buf), @ptrCast(arena_dev + @as(usize, @intCast(done))), n));
+        if (!tiger.write_fd_exact(fd, buf[0..n])) {
+            ok = false;
+            break;
+        }
+        done += n;
+    }
+    if (ok) {
+        // Pad file to 4K boundary for O_DIRECT reads!
+        const rem_pad: usize = @intCast((4096 - (arena_bytes & 4095)) & 4095);
+        if (rem_pad > 0) {
+            var zpad: [4096]u8 = @splat(0);
+            if (!tiger.write_fd_exact(fd, zpad[0..rem_pad])) ok = false;
+        }
+    }
+    _ = tiger.close(fd);
+    if (ok) {
+        if (tiger.rename(tmp_path_z, final_path_z) != 0) {
+            _ = tiger.unlink(tmp_path_z);
+        }
+    } else {
+        _ = tiger.unlink(tmp_path_z);
+    }
+}
 
 pub inline fn is_layer_on_host(mask: u64, layer: u32) bool {
     return (mask & (@as(u64, 1) << @intCast(layer))) != 0;
@@ -715,6 +1130,7 @@ pub fn compute_vram_bytes(
     dense_kind: constants.WeightKind,
     embed_on_host: bool,
     has_mtp: bool,
+    mtp_on_host: bool,
     host_layer_mask: u64,
 ) u64 {
     var total: u64 = 0;
@@ -764,7 +1180,8 @@ pub fn compute_vram_bytes(
     }
 
     if (has_mtp) {
-        total += 2 * tiger.align_up_u64(constants.hidden_dim * 2, constants.vram_alignment_bytes);
+        total += tiger.align_up_u64(constants.hidden_dim * 2, constants.vram_alignment_bytes);
+        total += tiger.align_up_u64(constants.hc_dim * 2, constants.vram_alignment_bytes);
         total += 2 * constants.linear_weight_vram_bytes(constants.hidden_dim, constants.hidden_dim, dense_kind);
         total += hc_vram_bytes(false, dense_kind);
         total += 2 * hc_vram_bytes(true, dense_kind);
@@ -780,7 +1197,9 @@ pub fn compute_vram_bytes(
         total += constants.linear_weight_vram_bytes(constants.shared_intermediate_dim, constants.hidden_dim, dense_kind);
         total += constants.linear_weight_vram_bytes(constants.hidden_dim, constants.shared_intermediate_dim, dense_kind);
         total += tiger.align_up_u64(constants.hidden_dim * 2, constants.vram_alignment_bytes);
-        total += constants.expert_layer_vram_bytes();
+        if (!mtp_on_host) {
+            total += constants.expert_layer_vram_bytes();
+        }
     }
 
     return total;

@@ -89,7 +89,7 @@ pub const CSampleConfig = extern struct {
     inv_temp: f32 = 0.0,
     top_p: f32 = 0.95,
     top_k: i32 = 0,
-    pad: u32 = 0,
+    min_p: f32 = 0.0,
     seed: u64 = 0,
 };
 
@@ -157,13 +157,30 @@ pub extern "c" fn q4_ple_layer_forward(
     ple: *const CPleLayerWeights, ple_emb_f16: *const anyopaque, H_inout: [*]f32,
     conv_state_f32: [*]f32, scratch_f32: [*]f32, B: i32, stream: ?*anyopaque,
 ) void;
+pub extern "c" fn q4_ple_layer_forward_oop(
+    ple: *const CPleLayerWeights, ple_emb_f16: *const anyopaque, H_inout: [*]f32,
+    conv_state_in: [*]const f32, conv_state_out: [*]f32, saved_norm_gated: ?[*]f32,
+    scratch_f32: [*]f32, B: i32, stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_ple_conv_advance(saved_norm_gated: [*]const f32, conv_state_f32: [*]f32, n_commit: i32, stream: ?*anyopaque) void;
 
 pub extern "c" fn q4_gdn_conv1d_silu(qkv_in: [*]const f32, conv_w_bf16: *const anyopaque, conv_state_f32: [*]f32, qkv_out: [*]f32, B: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_gdn_conv1d_silu_oop(qkv_in: [*]const f32, conv_w_bf16: *const anyopaque, conv_state_in: [*]const f32, conv_state_out: [*]f32, qkv_out: [*]f32, B: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_gdn_conv1d_advance(qkv_in: [*]const f32, conv_state_f32: [*]f32, n_commit: i32, stream: ?*anyopaque) void;
 pub extern "c" fn q4_gdn_compute_gates(a_in: [*]const f32, b_in: [*]const f32, a_log: [*]const f32, dt_bias: [*]const f32, g_out: [*]f32, beta_out: [*]f32, B: i32, stream: ?*anyopaque) void;
 pub extern "c" fn q4_gdn_step(
     qkv_conv: [*]const f32, g_in: [*]const f32, beta_in: [*]const f32, z_in: [*]const f32,
     norm_w_bf16: *const anyopaque, ssm_state_f32: [*]f32, out_f16: *anyopaque,
     scratch_f32: [*]f32, B: i32, stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_gdn_step_oop(
+    qkv_conv: [*]const f32, g_in: [*]const f32, beta_in: [*]const f32, z_in: [*]const f32,
+    norm_w_bf16: *const anyopaque, ssm_state_in: [*]const f32, ssm_state_out: [*]f32, out_f16: *anyopaque,
+    scratch_f32: [*]f32, B: i32, stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_gdn_ssm_replay(
+    qkv_conv: [*]const f32, g_in: [*]const f32, beta_in: [*]const f32,
+    ssm_state_f32: [*]f32, n_commit: i32, stream: ?*anyopaque,
 ) void;
 
 pub extern "c" fn q4_qsa_prep_store_kv(
@@ -181,6 +198,12 @@ pub extern "c" fn q4_qsa_indexer_and_select(
     scores_scratch: [*]f32, topk_blocks_out: [*]i32,
     pos_dev: ?[*]const i32, pos_host: i32, rope_pos_host: i32, mrope_pos_dev: ?[*]const i32,
     B: i32, max_blocks: i32, stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_qsa_indexer_update_kpool_only(
+    idx_qk_in: [*]const f32, k_norm_bf16: *const anyopaque,
+    idx_tail_k: [*]f32, idx_tail_pos: [*]i32,
+    idx_k_pool_fp8: *anyopaque, idx_k_pool_scales: [*]f32,
+    pos_host: i32, rope_pos_host: i32, B: i32, max_blocks: i32, stream: ?*anyopaque,
 ) void;
 pub extern "c" fn q4_qsa_attention(
     q_in: [*]const f32, gate_in: [*]const f32,
@@ -230,10 +253,11 @@ pub extern "c" fn q4_moe_prefill_staged(
 pub extern "c" fn q4_route_trace_accum(topk_ids: [*]const i32, counts_dev: [*]u32, B: i32, stream: ?*anyopaque) void;
 pub extern "c" fn q4_advance_pos(pos_dev: [*]i32, delta: i32, stream: ?*anyopaque) void;
 pub extern "c" fn q4_mtp_fuse_inputs(
-    embed_bf16: *const anyopaque, next_tok_dev: [*]const i32, last_hidden: [*]const f32,
+    embed_bf16: *const anyopaque, next_tok_dev: [*]const i32, last_hc_state: [*]const f32,
     norm_e_bf16: *const anyopaque, norm_h_bf16: *const anyopaque,
     fc_embed: *const CLinearWeight, fc_hidden: *const CLinearWeight,
-    scratch_f16: *anyopaque, H_mtp_out: [*]f32, B: i32, stream: ?*anyopaque,
+    scratch_buf: *anyopaque, gemm_scratch: ?*anyopaque, H_mtp_out: [*]f32,
+    B: i32, global_h_norm: i32, stream: ?*anyopaque,
 ) void;
 
 // ---- CPU AVX-512 VNNI MoE ----

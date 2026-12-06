@@ -142,6 +142,118 @@ pub const SafetensorsFile = struct {
         return base[off .. off + @as(usize, @intCast(info.byte_length))];
     }
 
+    pub fn header_hash(self: *const SafetensorsFile) u64 {
+        const hdr = self.mapped_ptr.?[8 .. 8 + @as(usize, @intCast(self.header_bytes))];
+        return tiger.hash_bytes_u64(hdr);
+    }
+
+    pub const HostCopyJob = struct {
+        file_off: u64,
+        dst: [*]u8,
+        len: u64,
+    };
+
+    const ParallelCtx = struct {
+        fd: i32,
+        mapped: ?[*]const u8,
+        chunks: []const HostCopyJob,
+        next_idx: std.atomic.Value(usize),
+    };
+
+    fn parallel_worker(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+        const ctx: *ParallelCtx = @ptrCast(@alignCast(arg.?));
+        const sub_max: usize = 8 * 1024 * 1024;
+        const buf_cap: usize = sub_max + 2 * dio_align;
+        var raw_buf: ?*anyopaque = null;
+        if (ctx.fd >= 0) {
+            tiger.assert(tiger.posix_memalign(&raw_buf, dio_align, buf_cap) == 0 and raw_buf != null);
+        }
+        defer if (raw_buf) |p| tiger.free(p);
+        const buf: ?[*]u8 = if (raw_buf) |p| @ptrCast(p) else null;
+
+        while (true) {
+            const idx = ctx.next_idx.fetchAdd(1, .monotonic);
+            if (idx >= ctx.chunks.len) break;
+            const c = ctx.chunks[idx];
+            if (ctx.fd < 0 or buf == null) {
+                const src = ctx.mapped.?[@intCast(c.file_off)..][0..@intCast(c.len)];
+                @memcpy(c.dst[0..@intCast(c.len)], src);
+                continue;
+            }
+            const a0: u64 = c.file_off & ~(dio_align - 1);
+            const end: u64 = c.file_off + c.len;
+            const a1: u64 = tiger.align_up_u64(end, dio_align);
+            const span: usize = @intCast(a1 - a0);
+            var got: usize = 0;
+            while (got < span) {
+                const r: isize = tiger.pread(ctx.fd, buf.? + got, span - got, @intCast(a0 + got));
+                if (r < 0) {
+                    if (tiger.get_errno() == tiger.EINTR) continue;
+                    break;
+                }
+                if (r == 0) break;
+                got += @intCast(r);
+            }
+            tiger.assert(a0 + got >= end);
+            const skip: usize = @intCast(c.file_off - a0);
+            @memcpy(c.dst[0..@intCast(c.len)], buf.?[skip .. skip + @as(usize, @intCast(c.len))]);
+        }
+        return null;
+    }
+
+    pub fn copy_jobs_to_host_parallel(self: *const SafetensorsFile, jobs: []const HostCopyJob) void {
+        if (jobs.len == 0) return;
+        const sub_max: u64 = 8 * 1024 * 1024;
+        var total_chunks: usize = 0;
+        for (jobs) |j| {
+            if (j.len == 0) continue;
+            total_chunks += @intCast((j.len + sub_max - 1) / sub_max);
+        }
+        if (total_chunks == 0) return;
+
+        const chunks = tiger.alloc_host_zeroed(HostCopyJob, total_chunks);
+        defer tiger.free_host_slice(HostCopyJob, chunks);
+
+        var k: usize = 0;
+        for (jobs) |j| {
+            var off: u64 = 0;
+            while (off < j.len) {
+                const n = @min(j.len - off, sub_max);
+                chunks[k] = .{
+                    .file_off = j.file_off + off,
+                    .dst = j.dst + @as(usize, @intCast(off)),
+                    .len = n,
+                };
+                k += 1;
+                off += n;
+            }
+        }
+        std.sort.pdq(HostCopyJob, chunks[0..k], {}, struct {
+            fn lt(_: void, a: HostCopyJob, b: HostCopyJob) bool {
+                return a.file_off < b.file_off;
+            }
+        }.lt);
+
+        var ctx: ParallelCtx = .{
+            .fd = self.direct_fd,
+            .mapped = self.mapped_ptr,
+            .chunks = chunks[0..k],
+            .next_idx = std.atomic.Value(usize).init(0),
+        };
+
+        const n_threads: usize = @min(4, k);
+        var threads: [4]usize = @splat(0);
+        var t: usize = 0;
+        while (t + 1 < n_threads) : (t += 1) {
+            tiger.assert(tiger.pthread_create(&threads[t], null, parallel_worker, @ptrCast(&ctx)) == 0);
+        }
+        _ = parallel_worker(@ptrCast(&ctx));
+        t = 0;
+        while (t + 1 < n_threads) : (t += 1) {
+            _ = tiger.pthread_join(threads[t], null);
+        }
+    }
+
     pub fn copy_to_host(self: *const SafetensorsFile, info: *const TensorInfo, dst: [*]u8, len: u64) void {
         tiger.assert(len <= info.byte_length);
         if (self.bounce == null) {

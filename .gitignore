@@ -1,6 +1,8 @@
 .zig-cache/
 zig-out/
 *.o
+*.so
 *.log
 __pycache__/
 *.pyc
+tools/eval/results_*.jsonl
