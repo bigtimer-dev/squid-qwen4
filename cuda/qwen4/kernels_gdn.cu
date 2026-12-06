@@ -8,12 +8,13 @@
 namespace qwen4 {
 namespace {
 
-// Causal depthwise conv1d (kernel=4, dim=8192) + SiLU, updating conv_state[3, 8192].
+// Causal depthwise conv1d (kernel=4, dim=8192) + SiLU, reading conv_state_in and writing conv_state_out.
 __global__ void gdn_conv1d_silu_k(
-    const float* __restrict__ qkv_in,    // [B, 8192]
-    const __nv_bfloat16* __restrict__ w, // [8192, 4]
-    float* __restrict__ conv_state,      // [3, 8192]
-    float* __restrict__ qkv_out,         // [B, 8192]
+    const float* __restrict__ qkv_in,        // [B, 8192]
+    const __nv_bfloat16* __restrict__ w,     // [8192, 4]
+    const float* __restrict__ conv_state_in, // [3, 8192]
+    float* __restrict__ conv_state_out,      // [3, 8192] (may alias conv_state_in)
+    float* __restrict__ qkv_out,             // [B, 8192]
     int B
 ) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -24,9 +25,9 @@ __global__ void gdn_conv1d_silu_k(
     const float w2 = __bfloat162float(w[(size_t)c * 4 + 2]);
     const float w3 = __bfloat162float(w[(size_t)c * 4 + 3]);
 
-    float h0 = conv_state[0 * GDN_CONV_DIM + c];
-    float h1 = conv_state[1 * GDN_CONV_DIM + c];
-    float h2 = conv_state[2 * GDN_CONV_DIM + c];
+    float h0 = conv_state_in[0 * GDN_CONV_DIM + c];
+    float h1 = conv_state_in[1 * GDN_CONV_DIM + c];
+    float h2 = conv_state_in[2 * GDN_CONV_DIM + c];
 
     for (int t = 0; t < B; ++t) {
         float xt = qkv_in[(size_t)t * GDN_CONV_DIM + c];
@@ -37,6 +38,27 @@ __global__ void gdn_conv1d_silu_k(
         h2 = xt;
     }
 
+    conv_state_out[0 * GDN_CONV_DIM + c] = h0;
+    conv_state_out[1 * GDN_CONV_DIM + c] = h1;
+    conv_state_out[2 * GDN_CONV_DIM + c] = h2;
+}
+
+// Advance conv_state[3, 8192] in-place by n_commit tokens from saved qkv_in[B, 8192] (for speculative rollback).
+__global__ void gdn_conv1d_advance_k(
+    const float* __restrict__ qkv_in,
+    float* __restrict__ conv_state,
+    int n_commit
+) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= GDN_CONV_DIM) return;
+    float h0 = conv_state[0 * GDN_CONV_DIM + c];
+    float h1 = conv_state[1 * GDN_CONV_DIM + c];
+    float h2 = conv_state[2 * GDN_CONV_DIM + c];
+    for (int t = 0; t < n_commit; ++t) {
+        h0 = h1;
+        h1 = h2;
+        h2 = qkv_in[(size_t)t * GDN_CONV_DIM + c];
+    }
     conv_state[0 * GDN_CONV_DIM + c] = h0;
     conv_state[1 * GDN_CONV_DIM + c] = h1;
     conv_state[2 * GDN_CONV_DIM + c] = h2;
@@ -75,11 +97,12 @@ __global__ void gdn_gates_k(
 // Also writes core_attn_out [B, 32, 128] FP32 so RMSNormGated(sigmoid) runs right after.
 __global__ void __launch_bounds__(128)
 gdn_register_recurrent_k(
-    const float* __restrict__ qkv_conv, // [B, 8192]: Q[16,128] | K[16,128] | V[32,128]
-    const float* __restrict__ g_in,     // [B, 32]
-    const float* __restrict__ beta_in,  // [B, 32]
-    float* __restrict__ ssm_state,      // [32, 128, 128] FP32 (row-major [vh, k, v])
-    float* __restrict__ core_out,       // [B, 4096] FP32
+    const float* __restrict__ qkv_conv,   // [B, 8192]: Q[16,128] | K[16,128] | V[32,128]
+    const float* __restrict__ g_in,       // [B, 32]
+    const float* __restrict__ beta_in,    // [B, 32]
+    const float* __restrict__ ssm_in,     // [32, 128, 128] FP32
+    float* __restrict__ ssm_out,          // [32, 128, 128] FP32 (may alias ssm_in)
+    float* __restrict__ core_out,         // [B, 4096] FP32 (nullable for state-only replay!)
     int B
 ) {
     const int vh = blockIdx.x;    // 0..31
@@ -91,11 +114,12 @@ gdn_register_recurrent_k(
     const int k_base = warp * 32;
 
     // Load 32 state elements S[k_base + r, v_col] into registers (coalesced across 32 lanes!)
-    float* S_head = ssm_state + (size_t)vh * (GDN_HEAD_DIM * GDN_HEAD_DIM);
+    const float* S_in_head = ssm_in + (size_t)vh * (GDN_HEAD_DIM * GDN_HEAD_DIM);
+    float* S_out_head = ssm_out + (size_t)vh * (GDN_HEAD_DIM * GDN_HEAD_DIM);
     float s_reg[32];
     #pragma unroll
     for (int r = 0; r < 32; ++r) {
-        s_reg[r] = S_head[(size_t)(k_base + r) * GDN_HEAD_DIM + v_col];
+        s_reg[r] = S_in_head[(size_t)(k_base + r) * GDN_HEAD_DIM + v_col];
     }
 
     __shared__ float sq[GDN_HEAD_DIM];
@@ -172,7 +196,7 @@ gdn_register_recurrent_k(
         red[warp][lane] = o_part;
         __syncthreads();
 
-        if (warp == 0) {
+        if (warp == 0 && core_out != nullptr) {
             float o_val = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
             core_out[(size_t)t * GDN_VALUE_DIM + (size_t)vh * GDN_HEAD_DIM + v_col] = o_val;
         }
@@ -182,7 +206,7 @@ gdn_register_recurrent_k(
     // Write final updated state back to VRAM
     #pragma unroll
     for (int r = 0; r < 32; ++r) {
-        S_head[(size_t)(k_base + r) * GDN_HEAD_DIM + v_col] = s_reg[r];
+        S_out_head[(size_t)(k_base + r) * GDN_HEAD_DIM + v_col] = s_reg[r];
     }
 }
 
@@ -230,7 +254,22 @@ void q4_gdn_conv1d_silu(
     float* qkv_out, int B, void* stream
 ) {
     qwen4::gdn_conv1d_silu_k<<<(qwen4::GDN_CONV_DIM + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
-        qkv_in, reinterpret_cast<const __nv_bfloat16*>(conv_w_bf16), conv_state_f32, qkv_out, B);
+        qkv_in, reinterpret_cast<const __nv_bfloat16*>(conv_w_bf16), conv_state_f32, conv_state_f32, qkv_out, B);
+}
+
+void q4_gdn_conv1d_silu_oop(
+    const float* qkv_in, const void* conv_w_bf16, const float* conv_state_in, float* conv_state_out,
+    float* qkv_out, int B, void* stream
+) {
+    qwen4::gdn_conv1d_silu_k<<<(qwen4::GDN_CONV_DIM + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        qkv_in, reinterpret_cast<const __nv_bfloat16*>(conv_w_bf16), conv_state_in, conv_state_out, qkv_out, B);
+}
+
+void q4_gdn_conv1d_advance(
+    const float* qkv_in, float* conv_state_f32, int n_commit, void* stream
+) {
+    qwen4::gdn_conv1d_advance_k<<<(qwen4::GDN_CONV_DIM + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        qkv_in, conv_state_f32, n_commit);
 }
 
 void q4_gdn_compute_gates(
@@ -247,15 +286,33 @@ void q4_gdn_step(
     const float* z_in, const void* norm_w_bf16, float* ssm_state_f32,
     void* out_f16, float* scratch_f32, int B, void* stream
 ) {
+    q4_gdn_step_oop(qkv_conv, g_in, beta_in, z_in, norm_w_bf16, ssm_state_f32, ssm_state_f32, out_f16, scratch_f32, B, stream);
+}
+
+void q4_gdn_step_oop(
+    const float* qkv_conv, const float* g_in, const float* beta_in,
+    const float* z_in, const void* norm_w_bf16, const float* ssm_state_in, float* ssm_state_out,
+    void* out_f16, float* scratch_f32, int B, void* stream
+) {
     cudaStream_t s = (cudaStream_t)stream;
     dim3 grid_rec(qwen4::GDN_NUM_V_HEADS, 4);
     qwen4::gdn_register_recurrent_k<<<grid_rec, 128, 0, s>>>(
-        qkv_conv, g_in, beta_in, ssm_state_f32, scratch_f32, B);
+        qkv_conv, g_in, beta_in, ssm_state_in, ssm_state_out, scratch_f32, B);
 
     dim3 grid_norm(qwen4::GDN_NUM_V_HEADS, B);
     qwen4::gdn_rms_norm_gated_sigmoid_k<<<grid_norm, qwen4::GDN_HEAD_DIM, 0, s>>>(
         scratch_f32, z_in, reinterpret_cast<const __nv_bfloat16*>(norm_w_bf16),
         reinterpret_cast<__half*>(out_f16), B);
+}
+
+void q4_gdn_ssm_replay(
+    const float* qkv_conv, const float* g_in, const float* beta_in,
+    float* ssm_state_f32, int n_commit, void* stream
+) {
+    cudaStream_t s = (cudaStream_t)stream;
+    dim3 grid_rec(qwen4::GDN_NUM_V_HEADS, 4);
+    qwen4::gdn_register_recurrent_k<<<grid_rec, 128, 0, s>>>(
+        qkv_conv, g_in, beta_in, ssm_state_f32, ssm_state_f32, nullptr, n_commit);
 }
 
 } // extern "C"

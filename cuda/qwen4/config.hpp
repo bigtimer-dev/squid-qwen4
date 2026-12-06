@@ -103,7 +103,7 @@ struct SampleConfig {
     float inv_temp;
     float top_p;
     int32_t top_k;
-    uint32_t pad;
+    float min_p;
     uint64_t seed;
 };
 

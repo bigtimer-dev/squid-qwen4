@@ -301,45 +301,49 @@ __global__ void qsa_indexer_update_kpool_k(
     }
 }
 
-// Step 2a (B = 1 decode fast path): 24 CTAs x 8 warps = 192 warps score all completed blocks
+// Step 2a (B = 1..8 decode/verify fast path): 24 CTAs x B tokens x 8 warps score all completed blocks
 // with 100% coalesced 128-byte warp reads (4 FP8 bytes per lane x 32 lanes).
 // CUDA Graph safe: reads pos_dev dynamically; exits immediately if complete_groups <= 512.
 static constexpr int IDX_B1_CTAS = 24;
 
 __global__ void __launch_bounds__(256)
-qsa_indexer_score_b1_k(
-    const float* __restrict__ idx_qk_in,        // [1, 640]
+qsa_indexer_score_smallb_k(
+    const float* __restrict__ idx_qk_in,        // [B, 640]
     const __nv_bfloat16* __restrict__ q_norm_w, // [128]
     const uint8_t* __restrict__ k_pool_fp8,     // [max_blocks, 128]
     const float* __restrict__ k_pool_scales,    // [max_blocks]
-    float* __restrict__ scores_buf,             // [max_blocks]
+    float* __restrict__ scores_buf,             // [B, max_blocks]
     const int32_t* pos_dev,
     int pos_host,
     int rope_pos_host,
-    const int32_t* __restrict__ mrope_pos_dev
+    const int32_t* __restrict__ mrope_pos_dev,
+    int max_blocks
 ) {
-    const int kv_pos = (pos_host >= 0) ? pos_host : pos_dev[0];
+    const int b = blockIdx.y;
+    const int kv_pos = ((pos_host >= 0) ? pos_host : pos_dev[0]) + b;
     const int complete_groups = (kv_pos + 1) >> 2;
     if (complete_groups <= IDX_BUDGET_BLOCKS) return;
 
     int pt, ph, pw;
     if (mrope_pos_dev != nullptr) {
-        pt = mrope_pos_dev[0];
-        ph = mrope_pos_dev[1];
-        pw = mrope_pos_dev[2];
+        pt = mrope_pos_dev[b * 3 + 0];
+        ph = mrope_pos_dev[b * 3 + 1];
+        pw = mrope_pos_dev[b * 3 + 2];
     } else {
-        pt = ph = pw = (rope_pos_host >= 0) ? rope_pos_host : pos_dev[1];
+        pt = ph = pw = ((rope_pos_host >= 0) ? rope_pos_host : pos_dev[1]) + b;
     }
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const float* qk_b = idx_qk_in + (size_t)b * IDX_QK_DIM;
+    float* sc_b = scores_buf + (size_t)b * max_blocks;
 
     __shared__ float sq[IDX_NUM_Q_HEADS][IDX_HEAD_DIM];
     __shared__ float sm[4];
     for (int h = 0; h < IDX_NUM_Q_HEADS; ++h) {
         if (tid < IDX_HEAD_DIM) {
-            float v = idx_qk_in[(size_t)h * IDX_HEAD_DIM + tid];
+            float v = qk_b[(size_t)h * IDX_HEAD_DIM + tid];
             float s2 = warp_sum(v * v);
             if (lane == 0) sm[warp] = s2;
             sq[h][tid] = v;
@@ -373,8 +377,8 @@ qsa_indexer_score_b1_k(
         float d3 = warp_sum(fmaf(q30, k01.x, fmaf(q31, k01.y, fmaf(q32, k23.x, q33 * k23.y))));
         if (lane == 0) {
             float ksc = k_pool_scales[blk];
-            scores_buf[blk] = (fmaxf(d0 * ksc, 0.0f) + fmaxf(d1 * ksc, 0.0f) +
-                               fmaxf(d2 * ksc, 0.0f) + fmaxf(d3 * ksc, 0.0f)) * INV_SQRT_IDX_HD;
+            sc_b[blk] = (fmaxf(d0 * ksc, 0.0f) + fmaxf(d1 * ksc, 0.0f) +
+                         fmaxf(d2 * ksc, 0.0f) + fmaxf(d3 * ksc, 0.0f)) * INV_SQRT_IDX_HD;
         }
     }
 }
@@ -484,22 +488,25 @@ __device__ __forceinline__ void select_top512_from_scores(
 }
 
 __global__ void __launch_bounds__(256)
-qsa_indexer_select_b1_k(
+qsa_indexer_select_smallb_k(
     const float* __restrict__ scores_buf,
     int32_t* __restrict__ topk_blocks_out,
     const int32_t* pos_dev,
-    int pos_host
+    int pos_host,
+    int max_blocks
 ) {
+    const int b = blockIdx.x;
     const int tid = threadIdx.x;
-    const int pos = (pos_host >= 0) ? pos_host : *pos_dev;
+    const int pos = ((pos_host >= 0) ? pos_host : *pos_dev) + b;
     const int complete_groups = (pos + 1) >> 2;
+    int32_t* out = topk_blocks_out + (size_t)b * IDX_BUDGET_BLOCKS;
     if (complete_groups <= IDX_BUDGET_BLOCKS) {
         for (int i = tid; i < IDX_BUDGET_BLOCKS; i += blockDim.x) {
-            topk_blocks_out[i] = (i < complete_groups) ? i : -1;
+            out[i] = (i < complete_groups) ? i : -1;
         }
         return;
     }
-    select_top512_from_scores(scores_buf, topk_blocks_out, complete_groups, tid);
+    select_top512_from_scores(scores_buf + (size_t)b * max_blocks, out, complete_groups, tid);
 }
 
 // Step 2b (B > 1 prefill/verify): 1 CTA per token, 8 warps cooperatively score blocks with
@@ -740,49 +747,54 @@ qsa_sparse_attn_k(
     }
 }
 
-// 16-way Split-K GQA-8 FlashDecoding for B = 1 decode:
-// Launches 2 KV heads x 16 splits = 32 GQA-8 CTAs (saturates all 24 RTX 4060 SMs with 8x less KV reads!)
+// Split-K GQA-8 FlashDecoding for B = 1..8 decode/verify:
+// Launches 2 KV heads x n_splits x B tokens = 20..32 GQA-8 CTAs (saturates all 24 RTX 4060 SMs!)
+// Fits in the exact same 66,560-float scratch buffer (B * n_splits <= 16, zero extra VRAM!).
 static constexpr int QSA_DECODE_SPLITS = 16;
 
 __global__ void __launch_bounds__(256)
 qsa_sparse_attn_split_k(
-    const float* __restrict__ q_in,          // [16, 256]
+    const float* __restrict__ q_in,          // [B, 16, 256]
     const void* __restrict__ k_cache,
     const void* __restrict__ v_cache,
     const void* __restrict__ k_scales,
     const void* __restrict__ v_scales,
-    const int32_t* __restrict__ topk_blocks, // [512]
+    const int32_t* __restrict__ topk_blocks, // [B, 512]
     const int32_t* pos_dev,
     int pos_host,
     int kv_format,
-    float* __restrict__ split_o,             // [16, 16, 256]
-    float* __restrict__ split_ml             // [16, 16, 2] (m, l)
+    int n_splits,
+    float* __restrict__ split_o,             // [B, 16, n_splits, 256]
+    float* __restrict__ split_ml             // [B, 16, n_splits, 2] (m, l)
 ) {
     const int kv_h = blockIdx.x; // 0 or 1
-    const int sp = blockIdx.y;   // 0..15
+    const int sp = blockIdx.y;   // 0..n_splits-1
+    const int b = blockIdx.z;    // 0..B-1
     const int tid = threadIdx.x; // 0..255
-    if (kv_h >= QSA_NUM_KV_HEADS || sp >= QSA_DECODE_SPLITS) return;
+    if (kv_h >= QSA_NUM_KV_HEADS || sp >= n_splits) return;
 
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int qh = kv_h * QSA_GQA_RATIO + warp;
 
-    const int pos = (pos_host >= 0) ? pos_host : *pos_dev;
+    const int pos = ((pos_host >= 0) ? pos_host : *pos_dev) + b;
     const int complete_groups = (pos + 1) >> 2;
     const int n_blocks = min(complete_groups, IDX_BUDGET_BLOCKS);
     const int tail_start = complete_groups << 2;
     const int tail_len = (pos + 1) - tail_start;
 
-    const int blk_per_sp = (n_blocks + QSA_DECODE_SPLITS - 1) / QSA_DECODE_SPLITS;
+    const int blk_per_sp = (n_blocks + n_splits - 1) / n_splits;
     const int b_begin = sp * blk_per_sp;
     const int b_end = min(b_begin + blk_per_sp, n_blocks);
 
+    const float* q_b = q_in + (size_t)b * QSA_Q_DIM;
+    const int32_t* topk_b = topk_blocks + (size_t)b * IDX_BUDGET_BLOCKS;
     const size_t q_off = (size_t)qh * QSA_HEAD_DIM;
     float qv[8];
     float o_acc[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        qv[j] = q_in[q_off + lane + j * 32] * INV_SQRT_QSA_HD;
+        qv[j] = q_b[q_off + lane + j * 32] * INV_SQRT_QSA_HD;
         o_acc[j] = 0.0f;
     }
     float m_run = -1e30f;
@@ -792,7 +804,7 @@ qsa_sparse_attn_split_k(
     __shared__ float s_v[4][QSA_HEAD_DIM];
 
     for (int bi = b_begin; bi < b_end; ++bi) {
-        int blk = topk_blocks[bi];
+        int blk = topk_b[bi];
         if (blk < 0) continue;
         int t0 = blk << 2;
         #pragma unroll
@@ -848,7 +860,7 @@ qsa_sparse_attn_split_k(
         }
     }
 
-    const size_t slot = (size_t)qh * QSA_DECODE_SPLITS + sp;
+    const size_t slot = ((size_t)b * QSA_NUM_Q_HEADS + qh) * n_splits + sp;
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         split_o[slot * QSA_HEAD_DIM + lane + j * 32] = o_acc[j];
@@ -861,36 +873,37 @@ qsa_sparse_attn_split_k(
 
 __global__ void __launch_bounds__(256)
 qsa_sparse_attn_merge_k(
-    const float* __restrict__ split_o,   // [16, 16, 256]
-    const float* __restrict__ split_ml,  // [16, 16, 2]
-    const float* __restrict__ gate_in,   // [16, 256]
-    __half* __restrict__ o_gated_f16     // [16, 256]
+    const float* __restrict__ split_o,   // [B, 16, n_splits, 256]
+    const float* __restrict__ split_ml,  // [B, 16, n_splits, 2]
+    const float* __restrict__ gate_in,   // [B, 16, 256]
+    int n_splits,
+    __half* __restrict__ o_gated_f16     // [B, 16, 256]
 ) {
     const int qh = blockIdx.x;
+    const int b = blockIdx.y;
     const int d = threadIdx.x;
     if (qh >= QSA_NUM_Q_HEADS) return;
 
     float m_max = -1e30f;
     float ms[QSA_DECODE_SPLITS], ls[QSA_DECODE_SPLITS];
-    #pragma unroll
-    for (int sp = 0; sp < QSA_DECODE_SPLITS; ++sp) {
-        size_t slot = (size_t)qh * QSA_DECODE_SPLITS + sp;
+    const size_t base_slot = ((size_t)b * QSA_NUM_Q_HEADS + qh) * n_splits;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        size_t slot = base_slot + sp;
         ms[sp] = split_ml[slot * 2 + 0];
         ls[sp] = split_ml[slot * 2 + 1];
         if (ls[sp] > 0.0f) m_max = fmaxf(m_max, ms[sp]);
     }
     float l_tot = 0.0f;
     float o_tot = 0.0f;
-    #pragma unroll
-    for (int sp = 0; sp < QSA_DECODE_SPLITS; ++sp) {
+    for (int sp = 0; sp < n_splits; ++sp) {
         if (ls[sp] > 0.0f) {
             float w = __expf(ms[sp] - m_max);
             l_tot += ls[sp] * w;
-            size_t slot = (size_t)qh * QSA_DECODE_SPLITS + sp;
+            size_t slot = base_slot + sp;
             o_tot += split_o[slot * QSA_HEAD_DIM + d] * w;
         }
     }
-    size_t q_off = (size_t)qh * QSA_HEAD_DIM + d;
+    size_t q_off = (size_t)b * QSA_Q_DIM + (size_t)qh * QSA_HEAD_DIM + d;
     float out_v = (l_tot > 0.0f) ? (o_tot / l_tot) : 0.0f;
     o_gated_f16[q_off] = f32_to_f16_safe(out_v * sigmoid_f32(gate_in[q_off]));
 }
@@ -935,19 +948,34 @@ void q4_qsa_indexer_and_select(
         reinterpret_cast<uint8_t*>(idx_k_pool_fp8), idx_k_pool_scales,
         pos_dev, pos_host, rope_pos_host, mrope_pos_dev, B, max_blocks);
 
-    if (B == 1) {
-        qwen4::qsa_indexer_score_b1_k<<<qwen4::IDX_B1_CTAS, 256, 0, s>>>(
+    if (B >= 1 && B <= 8) {
+        dim3 g_sc(qwen4::IDX_B1_CTAS, B);
+        qwen4::qsa_indexer_score_smallb_k<<<g_sc, 256, 0, s>>>(
             idx_qk_in, reinterpret_cast<const __nv_bfloat16*>(q_norm_bf16),
             reinterpret_cast<const uint8_t*>(idx_k_pool_fp8), idx_k_pool_scales,
-            scores_scratch, pos_dev, pos_host, rope_pos_host, mrope_pos_dev);
-        qwen4::qsa_indexer_select_b1_k<<<1, 256, 0, s>>>(
-            scores_scratch, topk_blocks_out, pos_dev, pos_host);
+            scores_scratch, pos_dev, pos_host, rope_pos_host, mrope_pos_dev, max_blocks);
+        qwen4::qsa_indexer_select_smallb_k<<<B, 256, 0, s>>>(
+            scores_scratch, topk_blocks_out, pos_dev, pos_host, max_blocks);
     } else {
         qwen4::qsa_indexer_score_select_k<<<B, 256, 0, s>>>(
             idx_qk_in, reinterpret_cast<const __nv_bfloat16*>(q_norm_bf16),
             reinterpret_cast<const uint8_t*>(idx_k_pool_fp8), idx_k_pool_scales,
             scores_scratch, topk_blocks_out, pos_dev, pos_host, rope_pos_host, mrope_pos_dev, B, max_blocks);
     }
+}
+
+void q4_qsa_indexer_update_kpool_only(
+    const float* idx_qk_in, const void* k_norm_bf16,
+    float* idx_tail_k, int32_t* idx_tail_pos,
+    void* idx_k_pool_fp8, float* idx_k_pool_scales,
+    int pos_host, int rope_pos_host, int B, int max_blocks, void* stream
+) {
+    cudaStream_t s = (cudaStream_t)stream;
+    qwen4::qsa_indexer_update_kpool_k<<<1, qwen4::IDX_HEAD_DIM, 0, s>>>(
+        idx_qk_in, reinterpret_cast<const __nv_bfloat16*>(k_norm_bf16),
+        idx_tail_k, idx_tail_pos,
+        reinterpret_cast<uint8_t*>(idx_k_pool_fp8), idx_k_pool_scales,
+        nullptr, pos_host, rope_pos_host, nullptr, B, max_blocks);
 }
 
 void q4_qsa_attention(
@@ -957,15 +985,17 @@ void q4_qsa_attention(
     void* o_gated_f16, float* split_scratch, void* stream
 ) {
     cudaStream_t s = (cudaStream_t)stream;
-    if (B == 1 && split_scratch != nullptr) {
-        float* split_o = split_scratch; // 16 * 16 * 256 = 65,536 floats
-        float* split_ml = split_scratch + (qwen4::QSA_NUM_Q_HEADS * qwen4::QSA_DECODE_SPLITS * qwen4::QSA_HEAD_DIM);
-        dim3 g_sp(qwen4::QSA_NUM_KV_HEADS, qwen4::QSA_DECODE_SPLITS);
+    if (B >= 1 && B <= 8 && split_scratch != nullptr) {
+        const int n_splits = (B == 1) ? 16 : (B == 2 ? 8 : (B <= 4 ? 4 : 2));
+        float* split_o = split_scratch; // [B, 16, n_splits, 256] <= 65,536 floats
+        float* split_ml = split_scratch + ((size_t)B * qwen4::QSA_NUM_Q_HEADS * n_splits * qwen4::QSA_HEAD_DIM);
+        dim3 g_sp(qwen4::QSA_NUM_KV_HEADS, n_splits, B);
         qwen4::qsa_sparse_attn_split_k<<<g_sp, qwen4::QSA_HEAD_DIM, 0, s>>>(
             q_in, k_cache, v_cache, k_scales, v_scales, topk_blocks,
-            pos_dev, pos_host, kv_format, split_o, split_ml);
-        qwen4::qsa_sparse_attn_merge_k<<<qwen4::QSA_NUM_Q_HEADS, qwen4::QSA_HEAD_DIM, 0, s>>>(
-            split_o, split_ml, gate_in, reinterpret_cast<__half*>(o_gated_f16));
+            pos_dev, pos_host, kv_format, n_splits, split_o, split_ml);
+        dim3 g_mg(qwen4::QSA_NUM_Q_HEADS, B);
+        qwen4::qsa_sparse_attn_merge_k<<<g_mg, qwen4::QSA_HEAD_DIM, 0, s>>>(
+            split_o, split_ml, gate_in, n_splits, reinterpret_cast<__half*>(o_gated_f16));
         return;
     }
     dim3 grid(qwen4::QSA_NUM_KV_HEADS, B);

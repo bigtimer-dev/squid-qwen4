@@ -10,12 +10,18 @@ Target hardware:
   - Disk: NVMe SSD (streams 19.07 GiB FP8 PLE table directly, 0 VRAM / 16 MiB RAM)
   - Link: PCIe 4.0 x8 (~13.3 GB/s DMA)
 
-Supported checkpoint:
-  Qwen/Qwen4-35B-A3B packed from RadixArk/Qwen4-35B-A3B-NVFP4 via
-  tools/pack-qwen4/pack_qwen4.py into ~/Work/models/qwen4-35b-a3b-squid/:
+Supported checkpoints:
+  1) Qwen/Qwen4-35B-A3B (stock, packed from RadixArk/Qwen4-35B-A3B-NVFP4 via
+     tools/pack-qwen4/pack_qwen4.py into ~/Work/models/qwen4-35b-a3b-squid/)
+  2) OBLITERATUS/Qwen4-35B-A3B-OBLITERATED (refusal-removed zero-LoRA variant,
+     surgically packed via tools/pack-qwen4/pack_obliterated.py into
+     ~/Work/models/qwen4-35b-a3b-obliterated-squid/ using Btrfs reflink + shared
+     PLE symlinks, ~6.5 GiB extra disk on top of stock)
+  Architecture (shared across both checkpoints, 1,499 tensors including 31 mtp.*):
   - 40 layers: 30 O(1) Gated DeltaNet + 10 Qwen Sparse Attention (block-4 MQA indexer)
   - 4-stream Hyper-Connections, 256 NVFP4 experts/layer (top-8, inter=512, 1.6875 MiB/expert)
-  - Layer-1 Per-Layer Embedding (PLE) 160M x 128 FP8 n-gram table on NVMe
+  - Native 1-layer Multi-Token Prediction (MTP) drafter with host-resident NVFP4 experts
+  - Layer-1 Per-Layer Embedding (PLE) 160M x 128 FP8 n-gram table on NVMe (untouched in OBLITERATED)
   - Native 27-layer multimodal Vision Transformer (`qwen4_moe_vision`, 333 BF16 tensors) + 3D interleaved M-RoPE
 
 
@@ -23,64 +29,92 @@ Supported checkpoint:
 1. RECOMMENDED PRESETS (also selectable in SquidCtl)
 --------------------------------------------------------------------------------
 
-A) DAILY DRIVER — 128K VRAM Q4 KV + NVFP4 Dense + Global Top-K Cache (Recommended)
+A) DAILY DRIVER — 128K VRAM Q4 KV + NVFP4 + Host-MoE MTP + Prompt Lookup (Recommended)
    Best all-around speed and accuracy up to 128K context on 8 GB VRAM.
-   Keeps all 10 QSA layers' 128K Q4 KV directly in VRAM (only 680 MiB!) and
-   allocates spare VRAM + the reclaimed prefill workspace to Global Top-K caching
-   (3,255 cached experts across all 40 layers: 416 dynamic online-adapting Bank-A
-   slots + 2,839 persistent Bank-B slots seeded from the 6-domain routing prior).
+   Keeps all 10 QSA layers' 128K Q4 KV directly in VRAM (only 680 MiB!), runs
+   Qwen4's native 1-layer MTP drafter with host-resident NVFP4 experts (+433 MiB
+   pinned RAM, reclaiming +432 MiB VRAM for target experts!) + pruned 98K draft
+   vocab + zero-VRAM Prompt Lookup, caches 3,129 hottest experts across all 40
+   layers (416 dynamic Bank-A + 2,713 persistent Bank-B seeded from the 6-domain
+   routing prior), and enables the 2 GiB RAM PrefixStore (27x multi-turn TTFT).
 
-   Via launcher / SquidCtl:
+   Stock Qwen4-35B-A3B (via launcher / SquidCtl):
      MODEL=qwen4 QWEN4_MODE=nvfp4 QWEN4_KV=q4 QWEN4_EFFORT=high \
+     QWEN4_MTP=1 QWEN4_MTP_VOCAB=98304 QWEN4_LOOKUP=1 QWEN4_PREFIX_RAM_MB=2048 \
+     QWEN4_TEMP=1.00 QWEN4_TOP_P=0.95 QWEN4_MIN_P=0.00 QWEN4_TOP_K=20 \
+     QWEN4_BASIN=0 QWEN4_VRAM_LAYERS=0 CTX=131072 ~/Work/models/run-squid.sh
+
+   OBLITERATED Qwen4-35B-A3B (recommended verified sampling: T=0.70, min_p=0.08, top_k=0):
+     MODEL=qwen4-obliterated QWEN4_MODE=nvfp4 QWEN4_KV=q4 QWEN4_EFFORT=high \
+     QWEN4_MTP=1 QWEN4_MTP_VOCAB=98304 QWEN4_LOOKUP=1 QWEN4_PREFIX_RAM_MB=2048 \
+     QWEN4_TEMP=0.70 QWEN4_TOP_P=0.95 QWEN4_MIN_P=0.08 QWEN4_TOP_K=0 \
      QWEN4_BASIN=0 QWEN4_VRAM_LAYERS=0 CTX=131072 ~/Work/models/run-squid.sh
 
    Direct binary command:
      SQUID_CPU_MOE=1 SQUID_CPU_MOE_KEEPALIVE=20 SQUID_QWEN4_VRAM_LAYERS=0 \
-     ./zig-out/bin/squid-qwen4 serve ~/Work/models/qwen4-35b-a3b-squid \
+     ./zig-out/bin/squid-qwen4 serve ~/Work/models/qwen4-35b-a3b-obliterated-squid \
        --mode nvfp4 --kv q4 --ctx 131072 --effort high \
+       --mtp 1 --mtp-vocab 98304 --lookup \
+       --temp 0.70 --top-p 0.95 --min-p 0.08 --top-k 0 \
        --prior tools/decode-cache/qwen4-35b-a3b-routing-prior.bin \
        --host 127.0.0.1 --port 8080
 
-   Measured (RTX 4060 Laptop 8 GB, post hill-climb 2026-12-04):
-     - Load time: ~17.0 s (1.30 GiB dense VRAM + 1.46 GiB runtime/KV + 3,255 cached experts = 125 MiB free)
-     - Pinned RAM: 16.88 GiB experts + 0.95 GiB embed (2 MiB THP)
-     - Short decode (6-prompt unseen median): 70.75 tok/s (70.3–73.5 tok/s across Go/Rust/Python/SQL/Math/JSON)
-     - Short prefill (6-prompt median): 245.4 ms
-     - Long-context decode (1K -> 64K): 60.78 -> 58.80 tok/s (flat ~58.8 tok/s @ 64K!)
-     - Long-context prefill (1K -> 64K): 569.0 / 717.1 / 642.1 / 602.4 tok/s (64K in 108.8 s via cuBLAS FP16 TC)
-     - 64,793-token dual-needle-in-a-haystack (35% & 80% depth): 3/3 exact PASS @ 559.9 tok/s prefill, 56.71 tok/s decode
-     - 124,946-token (95.3% of 128K ctx) stress run: clean PASS @ 516.6 tok/s prefill, 50.85 tok/s decode
-     - Vision (PNG/JPEG/WebP, OpenAI `image_url` & `--image`): 0 permanent VRAM (runs in prefill scratch, fits up to 3,098 tok/img @ 128K), ~855 MiB pinned RAM loaded lazily on first image (~1.35 s), 107–184 ms encode (64–300 tok), 71–72 tok/s decode, multi-turn prefix + LRU vision caching
+   Measured (RTX 4060 Laptop 8 GB, post Session 2 hill-climb 2026-12-06):
+     - Warm load time: ~19.2–20.2 s (1.33 GiB dense VRAM + 1.61 GiB runtime/KV + 3,129 cached experts = 126 MiB free)
+       First run per checkpoint creates `qwen4-dense-nvfp4-mtphost.cache` (1.4 GiB) + `qwen4-mtp-experts-nvfp4.cache` (433 MiB)
+       in ~25 s; all subsequent launches hit disk cache in ~19–20 s.
+     - Pinned RAM: 17.30 GiB experts (40 target + 1 MTP layer) + 0.95 GiB embed (2 MiB THP)
+     - Short decode (6-prompt unseen median, `--mtp 1 --mtp-vocab 98304 --lookup`): 99.70–100.10 tok/s (peak 104.0–106.1 tok/s)
+     - Short decode (no-spec baseline, `--mtp 0`): 71.45 tok/s median; short prefill median: 211.6 ms
+     - OBLITERATED verified (`--mtp 1 --mtp-vocab 98304 --lookup`):
+         * 100.88 tok/s (`effort=off`, greedy Rust code, 96.3% acc, dl=1.96)
+         *  90.94 tok/s (`effort=low`, stochastic `T=0.70, min_p=0.08, top_k=0`, 72.8% acc, dl=1.73)
+     - Long-context decode (`1K -> 64K`, `--mtp 1 --mtp-vocab 98304`): 77.15 / 77.87 / 77.09 / 76.17 tok/s (flat ~76–78 tok/s!)
+     - Long-context prefill (`1K -> 64K`): 526.5 / 663.8 / 609.2 / 569.3 tok/s (cuBLAS FP16 TC)
+     - 106,358-token dual-needle-in-a-haystack (35% & 80% depth, `--mtp 1`): 2/2 exact PASS @ 502.3 tok/s prefill, 69.90 tok/s decode (92.3% acc)
+     - 124,946-token (95.3% of 128K ctx, no-spec) stress run: clean PASS @ 516.6 tok/s prefill, 50.85 tok/s decode
+     - Multi-turn PrefixStore (2,335-tok system prompt): cold 4,689.2 ms -> RAM hit 166.3–172.1 ms (27x–28x) -> disk restore 660.9 ms (7.1x, bit-exact)
+     - Vision (PNG/JPEG/WebP, OpenAI `image_url` & `--image`): 0 permanent VRAM (runs in prefill scratch, fits up to 3,098 tok/img @ 128K),
+       ~855 MiB pinned RAM loaded lazily on first image (~1.35 s), 107–184 ms encode (64–300 tok), multi-turn prefix + LRU vision caching
 
-B) FAST INSTANT REPLY — 128K VRAM Q4 KV + Reasoning Effort Off
+B) FAST INSTANT REPLY — 128K VRAM Q4 KV + Host-MoE MTP + Reasoning Effort Off
    Identical memory layout to Daily Driver, with Qwen4 thinking disabled by default
    (`--effort off`) for instant answers, autocomplete, or non-reasoning chat.
    Clients can still override `reasoning_effort` per request in the API payload.
 
-   Settings:
-     QWEN4_MODE=nvfp4 QWEN4_KV=q4 QWEN4_EFFORT=off QWEN4_BASIN=0 QWEN4_VRAM_LAYERS=0 CTX=131072
+   Settings (Stock):
+     QWEN4_MODE=nvfp4 QWEN4_KV=q4 QWEN4_EFFORT=off QWEN4_MTP=1 QWEN4_MTP_VOCAB=98304 QWEN4_LOOKUP=1 \
+     QWEN4_TEMP=1.00 QWEN4_TOP_P=0.95 QWEN4_MIN_P=0.00 QWEN4_TOP_K=20 CTX=131072
+   Settings (OBLITERATED non-thinking):
+     QWEN4_MODE=nvfp4 QWEN4_KV=q4 QWEN4_EFFORT=off QWEN4_MTP=1 QWEN4_MTP_VOCAB=98304 QWEN4_LOOKUP=1 \
+     QWEN4_TEMP=0.70 QWEN4_TOP_P=0.80 QWEN4_MIN_P=0.00 QWEN4_TOP_K=20 CTX=131072
 
    Measured:
-     - Live OpenAI API decode: 70–73 tok/s (70.75 median), zero thinking latency, 125 MiB free VRAM.
+     - Decode: ~95–101 tok/s (100.88 tok/s verified on OBLITERATED), zero thinking latency, 126 MiB free VRAM.
 
-C) HIGH-PRECISION — 64K BF16 KV + FP8 Dense Weights
+C) HIGH-PRECISION — 64K BF16 KV + FP8 Dense Weights + Host-MoE MTP
    Zero KV quantization loss (exact BF16 on all 10 QSA layers) + FP8 dense projections
-   (2.22 GiB dense VRAM), while still caching ~2,500+ hot NVFP4 experts in VRAM.
+   (2.22 GiB dense VRAM) + host-MoE MTP (+0.03 GiB VRAM), while still caching ~2,400+
+   hot NVFP4 experts in VRAM.
 
    Settings:
-     QWEN4_MODE=fp8 QWEN4_KV=bf16 QWEN4_EFFORT=high QWEN4_BASIN=0 QWEN4_VRAM_LAYERS=0 CTX=65536
+     QWEN4_MODE=fp8 QWEN4_KV=bf16 QWEN4_EFFORT=high QWEN4_MTP=1 QWEN4_MTP_VOCAB=98304 QWEN4_LOOKUP=1 \
+     QWEN4_BASIN=0 QWEN4_VRAM_LAYERS=0 CTX=65536
+     (Add QWEN4_TEMP=0.70 QWEN4_TOP_P=0.95 QWEN4_MIN_P=0.08 QWEN4_TOP_K=0 for OBLITERATED)
 
    Measured:
      - 6.5K needle-in-a-haystack: exact PASS
-     - Decode: ~42–53 tok/s depending on mode (`nvfp4 + bf16 kv`: ~53 tok/s; `fp8 + bf16 kv`: ~42 tok/s)
+     - Decode: ~55–68 tok/s with MTP (~42–53 tok/s with `--mtp 0`)
 
-D) ULTRA-LONG CONTEXT (256K–1M) — BasinQSA Host-Backed QSA KV
+D) ULTRA-LONG CONTEXT (256K–1M) — BasinQSA Host-Backed QSA KV + Host-MoE MTP
    Moves cold QSA KV cache from VRAM into mapped pinned host RAM (`--kv-basin`),
    keeping the 10-layer FP8 block-4 indexer in VRAM (~80 MiB @ 256K) and preserving
-   ~3,400+ cached experts in VRAM even at 256K–1M context!
+   ~3,300+ cached experts in VRAM even at 256K–1M context!
 
    Settings:
-     QWEN4_MODE=nvfp4 QWEN4_KV=q4 QWEN4_EFFORT=high QWEN4_BASIN=1 QWEN4_VRAM_LAYERS=0 CTX=262144
+     QWEN4_MODE=nvfp4 QWEN4_KV=q4 QWEN4_EFFORT=high QWEN4_MTP=1 QWEN4_MTP_VOCAB=98304 QWEN4_LOOKUP=1 \
+     QWEN4_BASIN=1 QWEN4_VRAM_LAYERS=0 CTX=262144
+     (Add QWEN4_TEMP=0.70 QWEN4_TOP_P=0.95 QWEN4_MIN_P=0.08 QWEN4_TOP_K=0 for OBLITERATED)
 
    Recommendation:
      - Always keep `QWEN4_BASIN=0` for `CTX <= 131072` (VRAM Q4 KV is only 680 MiB at 128K
@@ -93,19 +127,38 @@ D) ULTRA-LONG CONTEXT (256K–1M) — BasinQSA Host-Backed QSA KV
 --------------------------------------------------------------------------------
 
 CLI flags (`squid-qwen4 serve <packed_model_dir>`):
-  --mode <nvfp4|fp8|exact>       Dense weight precision (default: nvfp4 = 1.30 GiB)
+  --mode <nvfp4|fp8|exact>       Dense weight precision (default: nvfp4 = 1.33 GiB w/ host-MoE MTP)
   --kv <q4|fp8|bf16>             QSA KV cache precision (default: q4 = 680 MiB @ 128K)
   --kv-basin                     Keep QSA KV in mapped pinned host RAM (for 256K–1M)
   --ctx <N>                      Max context tokens (default: 65536; 131072 recommended)
   --max-tokens <N>               Default max completion tokens (default: 16384 in serve)
   --effort <xhigh|high|low|off>  Default Qwen4 reasoning effort (default: high)
+  --mtp [K]                      Native 1-layer host-MoE MTP speculative decoding (1 recommended; 0 = off)
+  --mtp-vocab <N>                Pruned MTP draft LM-head vocab rows (default: 98304; 0 = full 248320)
+  --lookup                       Enable zero-VRAM Prompt Lookup n-gram speculative decoding (stacks with MTP)
   --prior <PATH>                 Routing prior binary (tools/decode-cache/qwen4-35b-a3b-routing-prior.bin)
+  --cache-dir <DIR>              Optional disk directory for persistent `.q4kv` multi-turn PrefixStore slots
+  --no-prefix-disk               Disable disk persistence for PrefixStore (RAM-only)
   --no-ple                       Disable 19 GiB NVMe PLE table (ablation/testing only)
-  --temp <F> --top-p <F> --top-k <N>  Default sampling parameters (Qwen4 defaults: 1.0 / 0.95 / 20)
+  --temp <F> --top-p <F> --min-p <F> --top-k <N>
+                                 Default sampling parameters (Stock: 1.0 / 0.95 / 0.0 / 20;
+                                 OBLITERATED thinking: 0.70 / 0.95 / 0.08 / 0; min_p=0 disables min-p;
+                                 clients can also pass `"min_p"` per request in OpenAI JSON)
   --image <PATH>                 Image file (PNG/JPEG/WebP, repeatable) for `generate` / `vision-test`
   --host <ADDR> --port <P>       Bind address (default: 127.0.0.1:8080)
 
 Environment variables:
+  MODEL=qwen4|qwen4-obliterated  Select stock or OBLITERATED checkpoint in run-squid.sh / run-qwen4.sh / SquidCtl
+  QWEN4_MTP=1                    Default MTP draft depth in launchers / SquidCtl (1 recommended; 0 = off)
+  QWEN4_MTP_VOCAB=98304          Pruned MTP draft LM-head vocab rows in launchers / SquidCtl
+  QWEN4_LOOKUP=1                 Enable Prompt Lookup n-gram speculation in launchers / SquidCtl
+  QWEN4_PREFIX_RAM_MB=2048       Multi-slot RAM PrefixStore cap in MiB in launchers / SquidCtl (0 = off)
+  QWEN4_PREFIX_DIR=<DIR>         Optional disk persistence directory for PrefixStore `.q4kv` slots
+  QWEN4_MIN_P=0.0                Default min_p truncation threshold (0.08 recommended for OBLITERATED)
+  SQUID_PREFIX_RAM_MB=2048       Engine-level PrefixStore host RAM cap in MiB (0 = disable RAM store)
+  SQUID_PREFIX_DIR=<DIR>         Engine-level PrefixStore disk directory (equivalent to `--cache-dir`)
+  SQUID_NO_WEIGHT_CACHE=1        Bypass disk-cached pre-quantized dense/MTP weight caches (force rebuild)
+  SQUID_MTP_VRAM_EXPERTS=1       Escape hatch: pin MTP experts in VRAM instead of host RAM (-256 Bank-B slots)
   SQUID_CPU_MOE=1                Enable 8-thread AVX-512 VNNI i16 CPU MoE on CPUs 0–7
   SQUID_CPU_MOE_KEEPALIVE=20     Hold AMD FCLK awake for 20 ms between bursts (CPU 15)
   SQUID_QWEN4_VRAM_LAYERS=0      0 = Global Top-K Bank-B across all 40 layers (BEST with --prior!)
@@ -122,21 +175,42 @@ Environment variables:
 3. HARDWARE & OPERATING RECOMMENDATIONS
 --------------------------------------------------------------------------------
 
-1. ALWAYS use Global Top-K (`SQUID_QWEN4_VRAM_LAYERS=0`) with the routing prior:
-   With a multi-domain prior + online Bank-A EWMA adaptation, global top-3,255 experts
+1. ALWAYS use Host-MoE MTP + Prompt Lookup (`--mtp 1 --mtp-vocab 98304 --lookup`):
+   - Native 1-layer MTP lifts unseen decode from `71.45` to `99.7–100.1 tok/s` (+40%)
+     and lifts 64K long-context decode from `58.8` to `76.2–77.9 tok/s` (+30%), with
+     exact mathematically lossless output distribution.
+   - Keeping MTP experts in pinned host RAM (default) frees `+432 MiB` VRAM for
+     `+256` persistent target Bank-B experts (`3,129` total cached).
+   - Works identically on BOTH `Qwen4-35B-A3B` and `Qwen4-35B-A3B OBLITERATED`
+     (all 31 `mtp.*` tensors are preserved in the OBLITERATED checkpoint).
+2. ALWAYS use Global Top-K (`SQUID_QWEN4_VRAM_LAYERS=0`) with the routing prior:
+   With a multi-domain prior + online Bank-A EWMA adaptation, global top-3,129 experts
    across all 40 layers cover ~80–94% of active routing vs ~62% for pinning 10–12 whole
-   layers (+10–15 tok/s faster decode).
-2. Keep `QWEN4_BASIN=0` up to 128K (`--kv q4`):
+   layers (+10–15 tok/s faster decode). Both stock and OBLITERATED share the same
+   `qwen4-35b-a3b-routing-prior.bin` because OBLITERATED leaves all MoE routers untouched.
+3. Use `min_p=0.08` with `Qwen4-35B-A3B OBLITERATED`:
+   - Thinking mode: `T=0.70, top_p=0.95, min_p=0.08, top_k=0` (prunes the suppressed refusal tail
+     while lifting MMLU-Pro and GPQA accuracy; applied automatically when you select
+     `Qwen4-35B-A3B OBLITERATED` or its Daily Driver preset in SquidCtl).
+   - Non-thinking mode (`effort=off`): `T=0.70, top_p=0.80, min_p=0.00, top_k=20` (applied by
+     the Fast Instant Reply preset in SquidCtl).
+   - Deterministic code generation: `T=0.0` (Greedy chip in SquidCtl).
+4. PrefixStore for coding agents & multi-turn chat (`SQUID_PREFIX_RAM_MB=2048`):
+   - Enabled by default in RAM (0 extra VRAM, up to 16 LRU slots): repeated system prompts
+     and tool schemas drop from `~4.7 s` prefill to `~170 ms` (**27× faster**).
+   - Pass `--cache-dir ~/.cache/squid-qwen4/prefix` (or set `QWEN4_PREFIX_DIR` in SquidCtl)
+     if you also want `.q4kv` snapshots to survive server restarts (`7.1×` warm restore).
+5. Keep `QWEN4_BASIN=0` up to 128K (`--kv q4`):
    Because 30 of Qwen4's 40 layers are O(1) Gated DeltaNet (61.5 MiB total for ANY context),
    only 10 GQA-8 QSA layers store KV. At 128K in Q4, all 10 layers take just 680 MiB VRAM.
-3. Only run ONE local engine at a time on 8 GB VRAM:
+6. Only run ONE local engine at a time on 8 GB VRAM:
    `run-squid.sh` and `SquidCtl` enforce mutual exclusion between `squid5090`,
    `squid-qwen4`, and `llama-server`.
-4. Customizing the routing prior for your personal workload:
+7. Customizing the routing prior for your personal workload:
    Run a normal coding/chat session with:
      SQUID_ROUTE_TRACE=~/Work/models/qwen4-35b-a3b-routing-prior.bin SQUID_ROUTE_TRACE_ACCUM=1
    On clean exit (`Ctrl+C` / `pkill -x squid-qwen4`), the prior updates automatically.
-5. Vision defaults & tuning (`SQUID_VISION=1`, `SQUID_IMAGE_MAX_TOKENS=1600`):
+8. Vision defaults & tuning (`SQUID_VISION=1`, `SQUID_IMAGE_MAX_TOKENS=1600`):
    - Leave `SQUID_VISION=1` enabled: ViT weights (~855 MiB pinned RAM) load lazily only on the
      first image request and stream layer-by-layer through the prefill workspace (0 permanent VRAM).
    - Default `SQUID_IMAGE_MAX_TOKENS=1600` (~1.64 MP, ~1280x1280) gives sharp OCR & UI screenshots;
@@ -144,6 +218,9 @@ Environment variables:
      up to `2560` for dense full-page documents.
    - OpenAI clients send inline base64 `data:image/{png,jpeg,webp};base64,...` data URLs (up to
      64 images / 48 MiB decoded / 64 MP per request).
-6. Reclaiming disk space:
-   Once packed into ~/Work/models/qwen4-35b-a3b-squid (43.6 GiB), the original HuggingFace
-   download directory (~/Work/models/qwen4-35b-a3b-nvfp4-hf) is no longer needed.
+9. Reclaiming disk space:
+   The large safetensors shards inside `~/Work/models/qwen4-35b-a3b-nvfp4-hf/model-*.safetensors`
+   (~43.6 GiB) are no longer needed once packed. Note that `config.json`, `generation_config.json`,
+   `tokenizer_config.json`, `tiktoken.model`, and `tokenizer-compat/chat_template.jinja` are
+   symlinked from that folder — either delete only `model-*.safetensors` or dereference those
+   small metadata symlinks before removing the whole `-hf` directory.

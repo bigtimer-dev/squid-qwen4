@@ -12,6 +12,7 @@ const std = @import("std");
 const constants = @import("constants.zig");
 const cuda = @import("cuda.zig");
 const dcache_mod = @import("decode_cache.zig");
+const prefix_store_mod = @import("prefix_store.zig");
 const tiger = @import("../tiger.zig");
 const vision_mod = @import("vision.zig");
 const vram_arena = @import("vram_arena.zig");
@@ -23,6 +24,7 @@ pub const SampleParams = struct {
     temperature: f32 = 0.0,
     top_p: f32 = 0.95,
     top_k: i32 = 20,
+    min_p: f32 = 0.0,
     seed: u64 = 0,
 };
 
@@ -33,6 +35,7 @@ pub const GenerateStats = struct {
     prefill_ms: f64 = 0.0,
     decode_ms: f64 = 0.0,
     spec_steps: u32 = 0,
+    lookup_steps: u32 = 0,
     total_drafts: u32 = 0,
     total_accepted: u32 = 0,
     last_token_id: i32 = -1,
@@ -230,6 +233,12 @@ pub const Engine = struct {
     basin_kv_host: bool = false,
     use_cpu_moe: bool = true,
     use_graphs: bool = true,
+    mtp_draft_k: u32 = 0,
+    mtp_lm_vocab: u32 = 65536,
+    use_lookup: bool = false,
+    use_spec: bool = false,
+    mtp_global_h_norm: i32 = 0,
+    state_parity: u1 = 0,
 
     arena: vram_arena.VRAMArena = .{},
     stream: ?*anyopaque = null,
@@ -240,22 +249,31 @@ pub const Engine = struct {
     host_kv_dev: ?[*]u8 = null,
     host_kv_bytes: u64 = 0,
 
-    // Persistent Layer States
-    gdn_ssm: [constants.gdn_layer_count][*]f32 = undefined,      // [32, 128, 128] FP32
-    gdn_conv: [constants.gdn_layer_count][*]f32 = undefined,     // [3, 8192] FP32
-    ple_conv: [*]f32 = undefined,                                // [9, 8192] FP32
+    // Persistent Layer States (ping-pong [2] when use_spec == true for 0.00 ms full-accept swap!)
+    gdn_ssm_bufs: [2][constants.gdn_layer_count]?[*]f32 = @splat(@splat(null)),
+    gdn_conv_bufs: [2][constants.gdn_layer_count]?[*]f32 = @splat(@splat(null)),
+    ple_conv_bufs: [2]?[*]f32 = @splat(null),
     ple_prev_ctx: [2]i32 = .{ constants.eos_token_id, constants.eos_token_id },
+
+    // Speculative zero-copy replay buffers (allocated only when use_spec == true!)
+    gdn_replay_qkv_in: [constants.gdn_layer_count]?[*]f32 = @splat(null),
+    gdn_replay_qkv_conv: [constants.gdn_layer_count]?[*]f32 = @splat(null),
+    gdn_replay_gb: [constants.gdn_layer_count]?[*]f32 = @splat(null),
+    ple_replay_ng: ?[*]f32 = null,
+    idx_tail_k_bak: [constants.qsa_layer_count]?[*]f32 = @splat(null),
+    idx_tail_pos_bak: [constants.qsa_layer_count]?[*]i32 = @splat(null),
+    idx_replay_qk: [constants.qsa_layer_count]?[*]f32 = @splat(null),
 
     qsa_k: [constants.qsa_layer_count]*anyopaque = undefined,
     qsa_v: [constants.qsa_layer_count]*anyopaque = undefined,
     qsa_ks: [constants.qsa_layer_count]?*anyopaque = @splat(null),
     qsa_vs: [constants.qsa_layer_count]?*anyopaque = @splat(null),
     idx_tail_k: [constants.qsa_layer_count][*]f32 = undefined,   // [4, 128] FP32
-    idx_tail_pos: [constants.qsa_layer_count][*]i32 = undefined, // [4]
+    idx_tail_pos: [constants.qsa_layer_count][*]i32 = undefined, // [4, 3]
     idx_k_pool: [constants.qsa_layer_count]*anyopaque = undefined, // [max_blocks, 128] FP8
     idx_k_scales: [constants.qsa_layer_count][*]f32 = undefined, // [max_blocks] FP32
 
-    // Optional MTP QSA cache (1 layer)
+    // Optional MTP QSA cache (1 layer) + drafting scratch
     mtp_k: ?*anyopaque = null,
     mtp_v: ?*anyopaque = null,
     mtp_ks: ?*anyopaque = null,
@@ -264,6 +282,15 @@ pub const Engine = struct {
     mtp_idx_tail_pos: ?[*]i32 = null,
     mtp_idx_k_pool: ?*anyopaque = null,
     mtp_idx_k_scales: ?[*]f32 = null,
+    mtp_last_hc: ?[*]f32 = null,
+    mtp_tmp_hc: ?[*]f32 = null,
+    mtp_draft_hc: ?[*]f32 = null,
+    mtp_idx_tail_k_post0: ?[*]f32 = null,
+    mtp_idx_tail_pos_post0: ?[*]i32 = null,
+    mtp_tok_dev: ?[*]i32 = null,
+    mtp_pos_dev: ?[*]i32 = null,
+    mtp_pos: u32 = 0,
+    mtp_rope_pos: u32 = 0,
 
     // Split Runtime Activation Buffers:
     //   - dec_bufs: permanent B<=8 buffers (~7 MiB, used by decode & CUDA Graphs, NEVER aliases Bank-A!)
@@ -295,13 +322,24 @@ pub const Engine = struct {
     // Vision encoder (zero permanent VRAM; runs in prefill_ws_ptr on demand!)
     vision: vision_mod.Vision = .{},
 
-    // Decode Cache & Split CUDA Graphs (graph_pre = Embed+L0, CPU PLE wait, graph_post = L1..L39+Sample+pos++)
+    // Decode Cache & Split CUDA Graphs (B=1 parity [2], verify B=2..8 parity [2], MTP draft/refresh!)
     dcache: dcache_mod.DecodeCache = .{},
-    graph_pre: ?*anyopaque = null,
-    graph_pre_exec: ?*anyopaque = null,
-    graph_post: ?*anyopaque = null,
-    graph_post_exec: ?*anyopaque = null,
-    graphs_captured: bool = false,
+    graph_pre: [2]?*anyopaque = @splat(null),
+    graph_pre_exec: [2]?*anyopaque = @splat(null),
+    graph_post: [2]?*anyopaque = @splat(null),
+    graph_post_exec: [2]?*anyopaque = @splat(null),
+    verify_graph_pre: [decode_batch_max + 1][2]?*anyopaque = @splat(@splat(null)),
+    verify_graph_pre_exec: [decode_batch_max + 1][2]?*anyopaque = @splat(@splat(null)),
+    verify_graph_post: [decode_batch_max + 1][2]?*anyopaque = @splat(@splat(null)),
+    verify_graph_post_exec: [decode_batch_max + 1][2]?*anyopaque = @splat(@splat(null)),
+    mtp_draft_graph: [decode_batch_max]?*anyopaque = @splat(null),
+    mtp_draft_graph_exec: [decode_batch_max]?*anyopaque = @splat(null),
+    mtp_refresh_graph: [decode_batch_max]?*anyopaque = @splat(null),
+    mtp_refresh_graph_exec: [decode_batch_max]?*anyopaque = @splat(null),
+    mtp_fused_graph: ?*anyopaque = null,
+    mtp_fused_graph_exec: ?*anyopaque = null,
+    mtp_pending_refresh: bool = false,
+    mtp_pending_tok: i32 = 0,
     route_trace_path: []const u8 = "",
 
     // Active sequence tracking (for PrefixCache reuse across turns!)
@@ -312,8 +350,9 @@ pub const Engine = struct {
     cached_images: [vision_mod.images_per_request_max]vision_mod.SessionImage = @splat(.{}),
     cached_image_count: usize = 0,
     lookup: PromptLookupIndex = .{},
+    prefix_store: prefix_store_mod.PrefixStore = .{},
 
-    pub fn predict_runtime_vram_bytes(max_ctx: u32, kv_fmt: constants.KVFormat, basin_kv_host: bool, has_mtp: bool) u64 {
+    pub fn predict_runtime_vram_bytes(max_ctx: u32, kv_fmt: constants.KVFormat, basin_kv_host: bool, has_mtp: bool, use_spec: bool) u64 {
         const A = constants.vram_alignment_bytes;
         const B: u64 = prefill_chunk_max;
         const max_blks: u64 = (max_ctx + constants.idx_compress_ratio - 1) / constants.idx_compress_ratio;
@@ -325,6 +364,20 @@ pub const Engine = struct {
         // Layer-1 PLE conv state [9, 8192] FP32
         total += tiger.align_up_u64(constants.ple_conv_state_len * constants.hc_dim * 4, A);
 
+        // Optional speculative rollback & replay buffers (~78.6 MiB when use_spec == true)
+        if (use_spec) {
+            total += constants.gdn_layer_count * tiger.align_up_u64(32 * 128 * 128 * 4, A); // gdn_ssm_alt
+            total += constants.gdn_layer_count * tiger.align_up_u64(constants.gdn_conv_state_len * constants.gdn_conv_dim * 4, A); // gdn_conv_alt
+            total += constants.gdn_layer_count * tiger.align_up_u64(decode_batch_max * constants.gdn_conv_dim * 4, A); // gdn_replay_qkv_in
+            total += constants.gdn_layer_count * tiger.align_up_u64(decode_batch_max * constants.gdn_conv_dim * 4, A); // gdn_replay_qkv_conv
+            total += constants.gdn_layer_count * tiger.align_up_u64(decode_batch_max * 64 * 4, A); // gdn_replay_gb
+            total += tiger.align_up_u64(constants.ple_conv_state_len * constants.hc_dim * 4, A); // ple_conv_alt
+            total += tiger.align_up_u64(decode_batch_max * constants.hc_dim * 4, A); // ple_replay_ng
+            total += constants.qsa_layer_count * tiger.align_up_u64(4 * constants.idx_head_dim * 4, A); // idx_tail_k_bak
+            total += constants.qsa_layer_count * tiger.align_up_u64(4 * 3 * 4, A); // idx_tail_pos_bak
+            total += constants.qsa_layer_count * tiger.align_up_u64(decode_batch_max * constants.idx_qk_dim * 4, A); // idx_replay_qk
+        }
+
         // 10 QSA layers (+ optional 1 MTP QSA layer)
         const n_qsa: u64 = constants.qsa_layer_count + @as(u64, @intFromBool(has_mtp));
         if (!basin_kv_host) {
@@ -335,6 +388,14 @@ pub const Engine = struct {
         total += n_qsa * tiger.align_up_u64(4 * 3 * 4, A); // idx_tail_pos [4, 3] (t, h, w)
         total += n_qsa * tiger.align_up_u64(max_blks * constants.idx_head_dim, A);
         total += n_qsa * tiger.align_up_u64(max_blks * 4, A);
+
+        if (has_mtp) {
+            total += 3 * tiger.align_up_u64(constants.hc_dim * 4, A); // mtp_last_hc, mtp_tmp_hc, mtp_draft_hc
+            total += tiger.align_up_u64(4 * constants.idx_head_dim * 4, A); // mtp_idx_tail_k_post0
+            total += tiger.align_up_u64(4 * 3 * 4, A); // mtp_idx_tail_pos_post0
+            total += tiger.align_up_u64(decode_batch_max * 4, A); // mtp_tok_dev
+            total += tiger.align_up_u64(2 * 4, A); // mtp_pos_dev
+        }
 
         // Activations & scratch: permanent B=8 dec_bufs + contiguous B=1024 pre_bufs (aliases Bank-A!)
         total += ActBufs.bytes(decode_batch_max, max_blks, false);
@@ -363,6 +424,9 @@ pub const Engine = struct {
         basin_kv_host: bool,
         use_graphs: bool,
         prior_path: []const u8,
+        mtp_draft_k: u32,
+        mtp_lm_vocab: u32,
+        use_lookup: bool,
     ) void {
         self.* = .{};
         self.weights = w;
@@ -371,21 +435,46 @@ pub const Engine = struct {
         self.kv_format = kv_fmt;
         self.basin_kv_host = basin_kv_host;
         self.use_graphs = use_graphs;
+        const has_mtp = (w.mtp.loaded != 0);
+        self.mtp_draft_k = if (has_mtp) @min(mtp_draft_k, decode_batch_max - 1) else 0;
+        const eff_v: u32 = if (mtp_lm_vocab == 0 or mtp_lm_vocab > constants.vocab_size) constants.vocab_size else (mtp_lm_vocab & ~@as(u32, 15));
+        self.mtp_lm_vocab = @max(eff_v, 1024);
+        self.use_lookup = use_lookup;
+        self.use_spec = (self.mtp_draft_k > 0) or self.use_lookup;
+        self.mtp_global_h_norm = if (tiger.env_flag_enabled("SQUID_MTP_GLOBAL_NORM")) 1 else 0;
 
         tiger.assert_cuda(cuda.q4_cuda_stream_create(&self.stream));
         tiger.assert_cuda(cuda.q4_cuda_stream_create(&self.copy_stream));
 
-        const has_mtp = (w.mtp.loaded != 0);
-        const total_vram = predict_runtime_vram_bytes(max_ctx, kv_fmt, basin_kv_host, has_mtp);
+        const total_vram = predict_runtime_vram_bytes(max_ctx, kv_fmt, basin_kv_host, has_mtp, self.use_spec);
         self.arena = vram_arena.VRAMArena.init(total_vram);
 
-        // Allocate GDN & PLE states
+        // Allocate GDN & PLE states (parity 0 always; parity 1 + replay buffers when use_spec == true)
         var gi: u32 = 0;
         while (gi < constants.gdn_layer_count) : (gi += 1) {
-            self.gdn_ssm[gi] = self.arena.alloc_many(f32, 32 * 128 * 128);
-            self.gdn_conv[gi] = self.arena.alloc_many(f32, constants.gdn_conv_state_len * constants.gdn_conv_dim);
+            self.gdn_ssm_bufs[0][gi] = self.arena.alloc_many(f32, 32 * 128 * 128);
+            self.gdn_conv_bufs[0][gi] = self.arena.alloc_many(f32, constants.gdn_conv_state_len * constants.gdn_conv_dim);
         }
-        self.ple_conv = self.arena.alloc_many(f32, constants.ple_conv_state_len * constants.hc_dim);
+        self.ple_conv_bufs[0] = self.arena.alloc_many(f32, constants.ple_conv_state_len * constants.hc_dim);
+
+        if (self.use_spec) {
+            gi = 0;
+            while (gi < constants.gdn_layer_count) : (gi += 1) {
+                self.gdn_ssm_bufs[1][gi] = self.arena.alloc_many(f32, 32 * 128 * 128);
+                self.gdn_conv_bufs[1][gi] = self.arena.alloc_many(f32, constants.gdn_conv_state_len * constants.gdn_conv_dim);
+                self.gdn_replay_qkv_in[gi] = self.arena.alloc_many(f32, decode_batch_max * constants.gdn_conv_dim);
+                self.gdn_replay_qkv_conv[gi] = self.arena.alloc_many(f32, decode_batch_max * constants.gdn_conv_dim);
+                self.gdn_replay_gb[gi] = self.arena.alloc_many(f32, decode_batch_max * 64);
+            }
+            self.ple_conv_bufs[1] = self.arena.alloc_many(f32, constants.ple_conv_state_len * constants.hc_dim);
+            self.ple_replay_ng = self.arena.alloc_many(f32, decode_batch_max * constants.hc_dim);
+            var qi_s: u32 = 0;
+            while (qi_s < constants.qsa_layer_count) : (qi_s += 1) {
+                self.idx_tail_k_bak[qi_s] = self.arena.alloc_many(f32, 4 * constants.idx_head_dim);
+                self.idx_tail_pos_bak[qi_s] = self.arena.alloc_many(i32, 4 * 3);
+                self.idx_replay_qk[qi_s] = self.arena.alloc_many(f32, decode_batch_max * constants.idx_qk_dim);
+            }
+        }
 
         // Allocate QSA KV (VRAM or BasinQSA mapped pinned host RAM!)
         const n_qsa: u64 = constants.qsa_layer_count + @as(u64, @intFromBool(has_mtp));
@@ -418,6 +507,13 @@ pub const Engine = struct {
             self.mtp_idx_tail_pos = self.arena.alloc_many(i32, 4 * 3);
             self.mtp_idx_k_pool = self.arena.alloc_raw(@as(u64, self.max_blocks) * constants.idx_head_dim);
             self.mtp_idx_k_scales = self.arena.alloc_many(f32, self.max_blocks);
+            self.mtp_last_hc = self.arena.alloc_many(f32, constants.hc_dim);
+            self.mtp_tmp_hc = self.arena.alloc_many(f32, constants.hc_dim);
+            self.mtp_draft_hc = self.arena.alloc_many(f32, constants.hc_dim);
+            self.mtp_idx_tail_k_post0 = self.arena.alloc_many(f32, 4 * constants.idx_head_dim);
+            self.mtp_idx_tail_pos_post0 = self.arena.alloc_many(i32, 4 * 3);
+            self.mtp_tok_dev = self.arena.alloc_many(i32, decode_batch_max);
+            self.mtp_pos_dev = self.arena.alloc_many(i32, 2);
         }
 
         // Activations & Scratch: permanent B=8 dec_bufs + contiguous B=1024 pre_bufs (Bank-A alias!)
@@ -500,6 +596,23 @@ pub const Engine = struct {
         self.cached_tokens = tiger.alloc_host_zeroed(i32, max_ctx);
         self.mrope_pos_host = tiger.alloc_host_zeroed(i32, @as(usize, prefill_chunk_max) * 3);
         self.vision.init(model_dir, self.prefill_ws_bytes);
+
+        // Initialize multi-slot RAM (+ optional disk) prefix KV + GDN state store (0 extra VRAM!)
+        var ram_mb: usize = 2048;
+        if (tiger.getenv("SQUID_PREFIX_RAM_MB")) |v| {
+            ram_mb = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 2048;
+        }
+        var cache_dir: []const u8 = "";
+        if (tiger.getenv("SQUID_PREFIX_DIR")) |v| {
+            cache_dir = std.mem.span(v);
+        }
+        var fp = tiger.hash_bytes_u64(model_dir);
+        fp = tiger.hash_update_u64(fp, @intFromEnum(w.mode));
+        fp = tiger.hash_update_u64(fp, @intFromEnum(kv_fmt));
+        fp = tiger.hash_update_u64(fp, @intFromBool(has_mtp));
+        fp = tiger.hash_update_u64(fp, @intFromBool(w.ple_enabled));
+        self.prefix_store.init(fp, ram_mb, cache_dir);
+
         self.reset_state();
 
         var free_b: u64 = 0;
@@ -521,12 +634,29 @@ pub const Engine = struct {
             if (self.route_trace_path.len > 0) self.dump_route_trace();
             _ = cuda.q4_cuda_free(@ptrCast(rc));
         }
-        if (self.graph_pre_exec) |e| _ = cuda.q4_cuda_graph_exec_destroy(e);
-        if (self.graph_pre) |g| _ = cuda.q4_cuda_graph_destroy(g);
-        if (self.graph_post_exec) |e| _ = cuda.q4_cuda_graph_exec_destroy(e);
-        if (self.graph_post) |g| _ = cuda.q4_cuda_graph_destroy(g);
+        for (0..2) |p| {
+            if (self.graph_pre_exec[p]) |e| _ = cuda.q4_cuda_graph_exec_destroy(e);
+            if (self.graph_pre[p]) |g| _ = cuda.q4_cuda_graph_destroy(g);
+            if (self.graph_post_exec[p]) |e| _ = cuda.q4_cuda_graph_exec_destroy(e);
+            if (self.graph_post[p]) |g| _ = cuda.q4_cuda_graph_destroy(g);
+            for (0..decode_batch_max + 1) |b| {
+                if (self.verify_graph_pre_exec[b][p]) |e| _ = cuda.q4_cuda_graph_exec_destroy(e);
+                if (self.verify_graph_pre[b][p]) |g| _ = cuda.q4_cuda_graph_destroy(g);
+                if (self.verify_graph_post_exec[b][p]) |e| _ = cuda.q4_cuda_graph_exec_destroy(e);
+                if (self.verify_graph_post[b][p]) |g| _ = cuda.q4_cuda_graph_destroy(g);
+            }
+        }
+        for (0..decode_batch_max) |j| {
+            if (self.mtp_draft_graph_exec[j]) |e| _ = cuda.q4_cuda_graph_exec_destroy(e);
+            if (self.mtp_draft_graph[j]) |g| _ = cuda.q4_cuda_graph_destroy(g);
+            if (self.mtp_refresh_graph_exec[j]) |e| _ = cuda.q4_cuda_graph_exec_destroy(e);
+            if (self.mtp_refresh_graph[j]) |g| _ = cuda.q4_cuda_graph_destroy(g);
+        }
+        if (self.mtp_fused_graph_exec) |e| _ = cuda.q4_cuda_graph_exec_destroy(e);
+        if (self.mtp_fused_graph) |g| _ = cuda.q4_cuda_graph_destroy(g);
         if (self.use_cpu_moe) cuda.q4_cpu_moe_stop();
         self.vision.deinit();
+        self.prefix_store.deinit();
         self.dcache.deinit();
         if (self.mrope_pos_host.len > 0) tiger.free_host_slice(i32, self.mrope_pos_host);
         if (self.cpu_moe_host) |p| _ = cuda.q4_cuda_free_host(p);
@@ -582,23 +712,52 @@ pub const Engine = struct {
         }
     }
 
+    inline fn cur_gdn_ssm(self: *const Engine, gi: u32) [*]f32 {
+        return self.gdn_ssm_bufs[self.state_parity][gi].?;
+    }
+    inline fn alt_gdn_ssm(self: *const Engine, gi: u32) [*]f32 {
+        return self.gdn_ssm_bufs[1 - self.state_parity][gi].?;
+    }
+    inline fn cur_gdn_conv(self: *const Engine, gi: u32) [*]f32 {
+        return self.gdn_conv_bufs[self.state_parity][gi].?;
+    }
+    inline fn alt_gdn_conv(self: *const Engine, gi: u32) [*]f32 {
+        return self.gdn_conv_bufs[1 - self.state_parity][gi].?;
+    }
+    inline fn cur_ple_conv(self: *const Engine) [*]f32 {
+        return self.ple_conv_bufs[self.state_parity].?;
+    }
+    inline fn alt_ple_conv(self: *const Engine) [*]f32 {
+        return self.ple_conv_bufs[1 - self.state_parity].?;
+    }
+
     pub fn reset_state(self: *Engine) void {
         self.seq_pos = 0;
         self.rope_pos = 0;
+        self.state_parity = 0;
         self.cached_len = 0;
         self.cached_image_count = 0;
         self.ple_prev_ctx = .{ constants.eos_token_id, constants.eos_token_id };
         self.lookup.reset();
         var gi: u32 = 0;
         while (gi < constants.gdn_layer_count) : (gi += 1) {
-            tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(self.gdn_ssm[gi]), 0, 32 * 128 * 128 * 4, self.stream));
-            tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(self.gdn_conv[gi]), 0, constants.gdn_conv_state_len * constants.gdn_conv_dim * 4, self.stream));
+            tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(self.gdn_ssm_bufs[0][gi].?), 0, 32 * 128 * 128 * 4, self.stream));
+            tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(self.gdn_conv_bufs[0][gi].?), 0, constants.gdn_conv_state_len * constants.gdn_conv_dim * 4, self.stream));
         }
-        tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(self.ple_conv), 0, constants.ple_conv_state_len * constants.hc_dim * 4, self.stream));
+        tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(self.ple_conv_bufs[0].?), 0, constants.ple_conv_state_len * constants.hc_dim * 4, self.stream));
         var qi: u32 = 0;
         while (qi < constants.qsa_layer_count) : (qi += 1) {
             tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(self.idx_tail_k[qi]), 0, 4 * constants.idx_head_dim * 4, self.stream));
             tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(self.idx_tail_pos[qi]), 0, 4 * 3 * 4, self.stream));
+        }
+        self.mtp_pos = 0;
+        self.mtp_rope_pos = 0;
+        self.mtp_pending_refresh = false;
+        self.mtp_pending_tok = 0;
+        if (self.mtp_idx_tail_k) |tk| {
+            tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(tk), 0, 4 * constants.idx_head_dim * 4, self.stream));
+            tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(self.mtp_idx_tail_pos.?), 0, 4 * 3 * 4, self.stream));
+            tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(self.mtp_last_hc.?), 0, constants.hc_dim * 4, self.stream));
         }
         tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(self.pos_dev), 0, 2 * 4, self.stream));
         tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(self.live_counts_dev), 0, constants.layer_count * constants.expert_count * 4, self.stream));
@@ -631,7 +790,7 @@ pub const Engine = struct {
                 &w.ple_layer,
                 self.ple_dev_f16.?,
                 ab.hc_state,
-                self.ple_conv,
+                self.cur_ple_conv(),
                 ab.ple_scratch,
                 Bi,
                 s,
@@ -662,7 +821,7 @@ pub const Engine = struct {
             const b_ptr = ab.ab_buf + @as(usize, B) * constants.gdn_num_v_heads;
             cuda.q4_linear_bf16_raw(lw.gdn.in_proj_b.?, ab.x_f16, b_ptr, constants.gdn_num_v_heads, constants.hidden_dim, Bi, 0, s);
 
-            cuda.q4_gdn_conv1d_silu(ab.qkv_buf, lw.gdn.conv1d.?, self.gdn_conv[gi], ab.qkv_conv, Bi, s);
+            cuda.q4_gdn_conv1d_silu(ab.qkv_buf, lw.gdn.conv1d.?, self.cur_gdn_conv(gi), ab.qkv_conv, Bi, s);
             const beta_ptr = ab.gb_buf + @as(usize, B) * constants.gdn_num_v_heads;
             cuda.q4_gdn_compute_gates(ab.ab_buf, b_ptr, lw.gdn.a_log.?, lw.gdn.dt_bias.?, ab.gb_buf, beta_ptr, Bi, s);
 
@@ -672,7 +831,7 @@ pub const Engine = struct {
                 beta_ptr,
                 ab.z_buf,
                 lw.gdn.norm.?,
-                self.gdn_ssm[gi],
+                self.cur_gdn_ssm(gi),
                 ab.attn_out_f16,
                 ab.gate_buf, // [B, 4096] core_out scratch
                 Bi,
@@ -856,29 +1015,31 @@ pub const Engine = struct {
         }
     }
 
-    fn capture_decode_graphs(self: *Engine) void {
-        if (!self.use_graphs or self.graphs_captured) return;
+    fn ensure_decode_graphs(self: *Engine, parity: u1) void {
+        if (!self.use_graphs or self.graph_pre_exec[parity] != null) return;
         const w = self.weights;
         const s = self.stream.?;
         const ab = &self.dec_bufs;
+        const saved_p = self.state_parity;
+        self.state_parity = parity;
+        defer self.state_parity = saved_p;
         tiger.assert_cuda(cuda.q4_cuda_stream_sync(s));
 
         // Graph 1 (pre): Embed + Layer 0 (runs on GPU while CPU thread prefetches NVMe PLE!)
         tiger.assert_cuda(cuda.q4_cuda_graph_begin_capture(s));
         cuda.q4_embed_init_hc(w.embed_dev.?, self.tok_in_dev, ab.hc_state, 1, s);
         self.forward_layer(0, 1, -1, -1, null, false);
-        tiger.assert_cuda(cuda.q4_cuda_graph_end_capture(s, &self.graph_pre));
-        tiger.assert_cuda(cuda.q4_cuda_graph_instantiate(&self.graph_pre_exec, self.graph_pre.?));
+        tiger.assert_cuda(cuda.q4_cuda_graph_end_capture(s, &self.graph_pre[parity]));
+        tiger.assert_cuda(cuda.q4_cuda_graph_instantiate(&self.graph_pre_exec[parity], self.graph_pre[parity].?));
 
         // Graph 2 (post): Layer 1 (with PLE!) .. Layer 39 + final HC + lm_head + sample + pos_dev++
         tiger.assert_cuda(cuda.q4_cuda_graph_begin_capture(s));
         if (w.ple_enabled) {
             cuda.q4_ple_layer_forward(
                 &w.ple_layer, self.ple_dev_f16.?, ab.hc_state,
-                self.ple_conv, ab.ple_scratch, 1, s,
+                self.cur_ple_conv(), ab.ple_scratch, 1, s,
             );
         }
-        // Layer 1 body (skip duplicate PLE call inside forward_layer by running layers 1..39 directly)
         var l: u32 = 1;
         while (l < constants.layer_count) : (l += 1) {
             self.forward_layer_no_ple(l, 1, -1);
@@ -890,10 +1051,8 @@ pub const Engine = struct {
         cuda.q4_linear_forward(&w.lm_head, ab.x_f16, self.logits_f32, ab.gemm_scratch, 1, 0, s);
         cuda.q4_sample_logits(self.logits_f32, self.sample_cfg_dev, self.tok_out_dev, 1, constants.vocab_size, s);
         cuda.q4_advance_pos(self.pos_dev, 1, s);
-        tiger.assert_cuda(cuda.q4_cuda_graph_end_capture(s, &self.graph_post));
-        tiger.assert_cuda(cuda.q4_cuda_graph_instantiate(&self.graph_post_exec, self.graph_post.?));
-
-        self.graphs_captured = true;
+        tiger.assert_cuda(cuda.q4_cuda_graph_end_capture(s, &self.graph_post[parity]));
+        tiger.assert_cuda(cuda.q4_cuda_graph_instantiate(&self.graph_post_exec[parity], self.graph_post[parity].?));
     }
 
     fn forward_layer_no_ple(self: *Engine, l: u32, B: u32, pos_host: i32) void {
@@ -915,10 +1074,10 @@ pub const Engine = struct {
             cuda.q4_linear_bf16_raw(lw.gdn.in_proj_a.?, ab.x_f16, ab.ab_buf, constants.gdn_num_v_heads, constants.hidden_dim, Bi, 0, s);
             const b_ptr = ab.ab_buf + @as(usize, B) * constants.gdn_num_v_heads;
             cuda.q4_linear_bf16_raw(lw.gdn.in_proj_b.?, ab.x_f16, b_ptr, constants.gdn_num_v_heads, constants.hidden_dim, Bi, 0, s);
-            cuda.q4_gdn_conv1d_silu(ab.qkv_buf, lw.gdn.conv1d.?, self.gdn_conv[gi], ab.qkv_conv, Bi, s);
+            cuda.q4_gdn_conv1d_silu(ab.qkv_buf, lw.gdn.conv1d.?, self.cur_gdn_conv(gi), ab.qkv_conv, Bi, s);
             const beta_ptr = ab.gb_buf + @as(usize, B) * constants.gdn_num_v_heads;
             cuda.q4_gdn_compute_gates(ab.ab_buf, b_ptr, lw.gdn.a_log.?, lw.gdn.dt_bias.?, ab.gb_buf, beta_ptr, Bi, s);
-            cuda.q4_gdn_step(ab.qkv_conv, ab.gb_buf, beta_ptr, ab.z_buf, lw.gdn.norm.?, self.gdn_ssm[gi], ab.attn_out_f16, ab.gate_buf, Bi, s);
+            cuda.q4_gdn_step(ab.qkv_conv, ab.gb_buf, beta_ptr, ab.z_buf, lw.gdn.norm.?, self.cur_gdn_ssm(gi), ab.attn_out_f16, ab.gate_buf, Bi, s);
             cuda.q4_linear_forward(&lw.gdn.out_proj, ab.attn_out_f16, ab.block_out, ab.gemm_scratch, Bi, 0, s);
         } else {
             const qi = constants.qsa_slot_of_layer(l);
@@ -1071,6 +1230,771 @@ pub const Engine = struct {
             );
             cuda.q4_linear_forward(&w.lm_head, ab.x_f16, self.logits_f32, ab.gemm_scratch, n_log, 0, s);
         }
+
+        // Keep MTP QSA KV cache & mtp_last_hc in lockstep during prefill / non-spec B=1 steps!
+        if (w.mtp.loaded != 0 and pos_host >= 0) {
+            self.mtp_prefill_step(B, pos_host, rope_pos_host, mrope_pos_dev, is_prefill_chunk);
+        }
+    }
+
+    fn forward_mtp_layer(
+        self: *Engine,
+        B: u32,
+        pos_dev: ?[*]const i32,
+        pos_host: i32,
+        rope_pos_host: i32,
+        mrope_pos_dev: ?[*]const i32,
+        is_prefill_chunk: bool,
+    ) void {
+        const w = self.weights;
+        const lw = &w.mtp.layer;
+        const s = self.stream;
+        const Bi: i32 = @intCast(B);
+        const ab = if (is_prefill_chunk) &self.pre_bufs else &self.dec_bufs;
+
+        // 1. Attention HC Pre-Mix
+        cuda.q4_hc_pre_mix(
+            &lw.attn_hc, ab.hc_state, ab.h_norm_f16, ab.hc_mid_f32, ab.hc_mid_f16,
+            ab.hc_up_f32, ab.x_f16, ab.inj_f32, ab.gemm_scratch, Bi, s,
+        );
+
+        // 2. QSA Full Attention (using MTP KV cache!)
+        cuda.q4_linear_forward(&lw.qsa.q_proj, ab.x_f16, ab.qkv_buf, ab.gemm_scratch, Bi, 0, s);
+        cuda.q4_linear_forward(&lw.qsa.k_proj, ab.x_f16, ab.kv_tmp_k, ab.gemm_scratch, Bi, 0, s);
+        cuda.q4_linear_forward(&lw.qsa.v_proj, ab.x_f16, ab.kv_tmp_v, ab.gemm_scratch, Bi, 0, s);
+        cuda.q4_linear_bf16_raw(lw.qsa.idx_qk_proj.?, ab.x_f16, ab.idx_qk_buf, constants.idx_qk_dim, constants.hidden_dim, Bi, 0, s);
+
+        cuda.q4_qsa_prep_store_kv(
+            ab.qkv_buf, ab.kv_tmp_k, ab.kv_tmp_v, lw.qsa.q_norm.?, lw.qsa.k_norm.?,
+            ab.z_buf, ab.gate_buf,
+            self.mtp_k.?, self.mtp_v.?, self.mtp_ks, self.mtp_vs,
+            pos_dev, pos_host, rope_pos_host, mrope_pos_dev,
+            Bi, @intFromEnum(self.kv_format), s,
+        );
+        cuda.q4_qsa_indexer_and_select(
+            ab.idx_qk_buf, lw.qsa.idx_q_norm.?, lw.qsa.idx_k_norm.?,
+            self.mtp_idx_tail_k.?, self.mtp_idx_tail_pos.?,
+            self.mtp_idx_k_pool.?, self.mtp_idx_k_scales.?,
+            ab.idx_scores, ab.topk_blocks,
+            pos_dev, pos_host, rope_pos_host, mrope_pos_dev,
+            Bi, @intCast(self.max_blocks), s,
+        );
+        cuda.q4_qsa_attention(
+            ab.z_buf, ab.gate_buf,
+            self.mtp_k.?, self.mtp_v.?, self.mtp_ks, self.mtp_vs,
+            ab.topk_blocks, pos_dev, pos_host, Bi,
+            @intFromEnum(self.kv_format), ab.attn_out_f16, ab.qkv_conv, s,
+        );
+        cuda.q4_linear_forward(&lw.qsa.o_proj, ab.attn_out_f16, ab.block_out, ab.gemm_scratch, Bi, 0, s);
+
+        // 3. Attention HC Post-Combine
+        cuda.q4_hc_post_combine(ab.hc_state, ab.block_out, ab.inj_f32, Bi, s);
+
+        // 4. MLP HC Pre-Mix
+        cuda.q4_hc_pre_mix(
+            &lw.mlp_hc, ab.hc_state, ab.h_norm_f16, ab.hc_mid_f32, ab.hc_mid_f16,
+            ab.hc_up_f32, ab.x_f16, ab.inj_f32, ab.gemm_scratch, Bi, s,
+        );
+
+        // 5. Router + Shared Expert + MTP MoE Experts (host CPU MoE when mtp_on_host -> +256 Target Bank-B slots!)
+        cuda.q4_moe_router_topk8(lw.router_w.?, ab.x_f16, ab.topk_ids, ab.topk_wts, Bi, s);
+        if (is_prefill_chunk) {
+            cuda.q4_moe_shared_expert(
+                &lw.shared_gate, &lw.shared_up, &lw.shared_down, lw.shared_s_gate.?,
+                ab.x_f16, ab.moe_act_f32, ab.moe_act_f16, ab.block_out, ab.gemm_scratch, Bi, s,
+            );
+            cuda.q4_moe_prefill_staged(
+                &lw.w13, &lw.w2, ab.x_f16, ab.topk_ids, ab.topk_wts,
+                null, null, null, null, null,
+                if (lw.on_host != 0) w.mtp_host_es13 else null,
+                if (lw.on_host != 0) w.mtp_host_es2 else null,
+                ab.prefill_stage.?, prefill_stage_bytes, ab.block_out, Bi,
+                @intCast(lw.on_host), s, self.copy_stream,
+            );
+        } else if (lw.on_host != 0 and self.use_cpu_moe) {
+            cuda.q4_moe_cpu_post(ab.x_f16, ab.topk_ids, ab.topk_wts, null, self.cpu_moe_dev.?, self.cpu_seq_ctr, null, constants.layer_count, Bi, s);
+            cuda.q4_moe_shared_expert(
+                &lw.shared_gate, &lw.shared_up, &lw.shared_down, lw.shared_s_gate.?,
+                ab.x_f16, ab.moe_act_f32, ab.moe_act_f16, ab.block_out, ab.gemm_scratch, Bi, s,
+            );
+            cuda.q4_moe_cpu_wait_add(self.cpu_moe_dev.?, self.cpu_seq_ctr, ab.block_out, self.cpu_err_dev, Bi, s);
+        } else {
+            cuda.q4_moe_shared_expert(
+                &lw.shared_gate, &lw.shared_up, &lw.shared_down, lw.shared_s_gate.?,
+                ab.x_f16, ab.moe_act_f32, ab.moe_act_f16, ab.block_out, ab.gemm_scratch, Bi, s,
+            );
+            cuda.q4_moe_gpu_experts(
+                &lw.w13, &lw.w2, ab.x_f16, ab.topk_ids, ab.topk_wts, null,
+                null, null, null, null, null, null,
+                null, null, null, null, null, null,
+                ab.moe_act_f32, ab.moe_act_f16, ab.block_out, Bi, 1, s,
+            );
+        }
+
+        // 6. MLP HC Post-Combine
+        cuda.q4_hc_post_combine(ab.hc_state, ab.block_out, ab.inj_f32, Bi, s);
+    }
+
+    fn mtp_prefill_step(
+        self: *Engine,
+        B: u32,
+        pos_host: i32,
+        rope_pos_host: i32,
+        mrope_pos_dev: ?[*]const i32,
+        is_prefill_chunk: bool,
+    ) void {
+        const w = self.weights;
+        const s = self.stream;
+        const ab = if (is_prefill_chunk) &self.pre_bufs else &self.dec_bufs;
+        const hc_bytes: usize = constants.hc_dim * @sizeOf(f32);
+
+        // Save H_{B-1} before overwriting ab.hc_state
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(
+            @ptrCast(self.mtp_tmp_hc.?),
+            @ptrCast(ab.hc_state + @as(usize, B - 1) * constants.hc_dim),
+            hc_bytes,
+            s,
+        ));
+
+        if (pos_host == 0) {
+            if (B > 1) {
+                const n_mtp: u32 = B - 1;
+                cuda.q4_mtp_fuse_inputs(
+                    w.embed_dev.?,
+                    self.tok_in_dev + 1,
+                    ab.hc_state,
+                    w.mtp.pre_fc_norm_embed.?,
+                    w.mtp.pre_fc_norm_hidden.?,
+                    &w.mtp.fc_embed,
+                    &w.mtp.fc_hidden,
+                    @ptrCast(ab.ple_scratch),
+                    ab.gemm_scratch,
+                    ab.hc_state,
+                    @intCast(n_mtp),
+                    self.mtp_global_h_norm,
+                    s,
+                );
+                self.forward_mtp_layer(n_mtp, null, 0, rope_pos_host, mrope_pos_dev, is_prefill_chunk);
+                self.mtp_pos = n_mtp;
+                self.mtp_rope_pos = @intCast(rope_pos_host + @as(i32, @intCast(n_mtp)));
+            }
+        } else {
+            // Pair (mtp_last_hc, tok[0]) and (H[0..B-2], tok[1..B-1]) inside ab.qkv_buf [B, 8192]
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(ab.qkv_buf), @ptrCast(self.mtp_last_hc.?), hc_bytes, s));
+            if (B > 1) {
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(
+                    @ptrCast(ab.qkv_buf + constants.hc_dim),
+                    @ptrCast(ab.hc_state),
+                    @as(usize, B - 1) * hc_bytes,
+                    s,
+                ));
+            }
+            cuda.q4_mtp_fuse_inputs(
+                w.embed_dev.?,
+                self.tok_in_dev,
+                ab.qkv_buf,
+                w.mtp.pre_fc_norm_embed.?,
+                w.mtp.pre_fc_norm_hidden.?,
+                &w.mtp.fc_embed,
+                &w.mtp.fc_hidden,
+                @ptrCast(ab.ple_scratch),
+                ab.gemm_scratch,
+                ab.hc_state,
+                @intCast(B),
+                self.mtp_global_h_norm,
+                s,
+            );
+            self.forward_mtp_layer(B, null, @intCast(self.mtp_pos), @intCast(self.mtp_rope_pos), null, is_prefill_chunk);
+            self.mtp_pos += B;
+            self.mtp_rope_pos += B;
+        }
+
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.mtp_last_hc.?), @ptrCast(self.mtp_tmp_hc.?), hc_bytes, s));
+    }
+
+    fn ensure_mtp_draft_graph(self: *Engine, step_idx: u32) void {
+        if (!self.use_graphs or self.mtp_draft_graph_exec[step_idx] != null) return;
+        const w = self.weights;
+        const s = self.stream.?;
+        const ab = &self.dec_bufs;
+        const hc_bytes: usize = constants.hc_dim * @sizeOf(f32);
+        const tail_k_bytes: usize = 4 * constants.idx_head_dim * @sizeOf(f32);
+        const tail_p_bytes: usize = 4 * 3 * @sizeOf(i32);
+
+        var mtp_lm = w.lm_head;
+        mtp_lm.rows = @intCast(self.mtp_lm_vocab);
+
+        tiger.assert_cuda(cuda.q4_cuda_stream_sync(s));
+        tiger.assert_cuda(cuda.q4_cuda_graph_begin_capture(s));
+        const tok_ptr: [*]const i32 = if (step_idx == 0) self.mtp_tok_dev.? else (self.tok_out_dev + (step_idx - 1));
+        const src_hc: [*]const f32 = if (step_idx == 0) self.mtp_last_hc.? else self.mtp_draft_hc.?;
+        cuda.q4_mtp_fuse_inputs(
+            w.embed_dev.?,
+            tok_ptr,
+            src_hc,
+            w.mtp.pre_fc_norm_embed.?,
+            w.mtp.pre_fc_norm_hidden.?,
+            &w.mtp.fc_embed,
+            &w.mtp.fc_hidden,
+            @ptrCast(ab.ple_scratch),
+            null,
+            ab.hc_state,
+            1,
+            self.mtp_global_h_norm,
+            s,
+        );
+        self.forward_mtp_layer(1, self.mtp_pos_dev.?, -1, -1, null, false);
+        if (step_idx == 0) {
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.mtp_idx_tail_k_post0.?), @ptrCast(self.mtp_idx_tail_k.?), tail_k_bytes, s));
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.mtp_idx_tail_pos_post0.?), @ptrCast(self.mtp_idx_tail_pos.?), tail_p_bytes, s));
+        }
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.mtp_draft_hc.?), @ptrCast(ab.hc_state), hc_bytes, s));
+        cuda.q4_hc_pre_mix(
+            &w.mtp.final_hc, ab.hc_state, ab.h_norm_f16, ab.hc_mid_f32, ab.hc_mid_f16,
+            ab.hc_up_f32, ab.x_f16, null, null, 1, s,
+        );
+        cuda.q4_linear_forward(&mtp_lm, ab.x_f16, self.logits_f32, null, 1, 0, s);
+        cuda.q4_sample_logits(self.logits_f32, null, self.tok_out_dev + step_idx, 1, @intCast(self.mtp_lm_vocab), s);
+        cuda.q4_advance_pos(self.mtp_pos_dev.?, 1, s);
+        tiger.assert_cuda(cuda.q4_cuda_graph_end_capture(s, &self.mtp_draft_graph[step_idx]));
+        tiger.assert_cuda(cuda.q4_cuda_graph_instantiate(&self.mtp_draft_graph_exec[step_idx], self.mtp_draft_graph[step_idx].?));
+    }
+
+    fn ensure_mtp_refresh_graph(self: *Engine, n_accept: u32) void {
+        if (!self.use_graphs or n_accept == 0 or self.mtp_refresh_graph_exec[n_accept] != null) return;
+        const w = self.weights;
+        const s = self.stream.?;
+        const ab = &self.dec_bufs;
+
+        tiger.assert_cuda(cuda.q4_cuda_stream_sync(s));
+        tiger.assert_cuda(cuda.q4_cuda_graph_begin_capture(s));
+        cuda.q4_mtp_fuse_inputs(
+            w.embed_dev.?,
+            self.mtp_tok_dev.?,
+            ab.hc_state,
+            w.mtp.pre_fc_norm_embed.?,
+            w.mtp.pre_fc_norm_hidden.?,
+            &w.mtp.fc_embed,
+            &w.mtp.fc_hidden,
+            @ptrCast(ab.ple_scratch),
+            null,
+            ab.hc_state,
+            @intCast(n_accept),
+            self.mtp_global_h_norm,
+            s,
+        );
+        self.forward_mtp_layer(n_accept, self.mtp_pos_dev.?, -1, -1, null, false);
+        tiger.assert_cuda(cuda.q4_cuda_graph_end_capture(s, &self.mtp_refresh_graph[n_accept]));
+        tiger.assert_cuda(cuda.q4_cuda_graph_instantiate(&self.mtp_refresh_graph_exec[n_accept], self.mtp_refresh_graph[n_accept].?));
+    }
+
+    /// Fused B=2 CUDA Graph: runs deferred refresh (H_prev[0], draft[0]) + new draft (H_prev[1], anchor_tok)
+    /// in ONE single MTP layer pass (reads MTP weights & experts ONCE instead of TWICE on 92% of steps!).
+    fn ensure_mtp_fused_graph(self: *Engine) void {
+        if (!self.use_graphs or self.mtp_fused_graph_exec != null) return;
+        const w = self.weights;
+        const s = self.stream.?;
+        const ab = &self.dec_bufs;
+        const hc_bytes: usize = constants.hc_dim * @sizeOf(f32);
+        const tail_k_bytes: usize = 4 * constants.idx_head_dim * @sizeOf(f32);
+        const tail_p_bytes: usize = 4 * 3 * @sizeOf(i32);
+
+        var mtp_lm = w.lm_head;
+        mtp_lm.rows = @intCast(self.mtp_lm_vocab);
+
+        tiger.assert_cuda(cuda.q4_cuda_stream_sync(s));
+        tiger.assert_cuda(cuda.q4_cuda_graph_begin_capture(s));
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(ab.qkv_buf), @ptrCast(self.mtp_draft_hc.?), hc_bytes, s));
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(ab.qkv_buf + constants.hc_dim), @ptrCast(self.mtp_last_hc.?), hc_bytes, s));
+        cuda.q4_mtp_fuse_inputs(
+            w.embed_dev.?,
+            self.mtp_tok_dev.?,
+            ab.qkv_buf,
+            w.mtp.pre_fc_norm_embed.?,
+            w.mtp.pre_fc_norm_hidden.?,
+            &w.mtp.fc_embed,
+            &w.mtp.fc_hidden,
+            @ptrCast(ab.ple_scratch),
+            null,
+            ab.hc_state,
+            2,
+            self.mtp_global_h_norm,
+            s,
+        );
+        self.forward_mtp_layer(2, self.mtp_pos_dev.?, -1, -1, null, false);
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.mtp_idx_tail_k_post0.?), @ptrCast(self.mtp_idx_tail_k.?), tail_k_bytes, s));
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.mtp_idx_tail_pos_post0.?), @ptrCast(self.mtp_idx_tail_pos.?), tail_p_bytes, s));
+        // Only need final_hc + lm_head + sample on row 1 (the new anchor token)!
+        cuda.q4_hc_pre_mix(
+            &w.mtp.final_hc, ab.hc_state + constants.hc_dim, ab.h_norm_f16, ab.hc_mid_f32, ab.hc_mid_f16,
+            ab.hc_up_f32, ab.x_f16, null, null, 1, s,
+        );
+        cuda.q4_linear_forward(&mtp_lm, ab.x_f16, self.logits_f32, null, 1, 0, s);
+        cuda.q4_sample_logits(self.logits_f32, null, self.tok_out_dev, 1, @intCast(self.mtp_lm_vocab), s);
+        cuda.q4_advance_pos(self.mtp_pos_dev.?, 2, s);
+        tiger.assert_cuda(cuda.q4_cuda_graph_end_capture(s, &self.mtp_fused_graph));
+        tiger.assert_cuda(cuda.q4_cuda_graph_instantiate(&self.mtp_fused_graph_exec, self.mtp_fused_graph.?));
+    }
+
+    fn flush_mtp_pending_refresh(self: *Engine) void {
+        if (!self.mtp_pending_refresh) return;
+        const s = self.stream.?;
+        const ab = &self.dec_bufs;
+        const hc_bytes: usize = constants.hc_dim * @sizeOf(f32);
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(ab.hc_state), @ptrCast(self.mtp_draft_hc.?), hc_bytes, s));
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.mtp_tok_dev.?), @ptrCast(&self.mtp_pending_tok), 4, s));
+        if (self.use_graphs) {
+            const mp = [2]i32{ @intCast(self.mtp_pos), @intCast(self.mtp_rope_pos) };
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.mtp_pos_dev.?), @ptrCast(&mp), 8, s));
+            self.ensure_mtp_refresh_graph(1);
+            tiger.assert_cuda(cuda.q4_cuda_graph_launch(self.mtp_refresh_graph_exec[1].?, s));
+        } else {
+            const w = self.weights;
+            cuda.q4_mtp_fuse_inputs(
+                w.embed_dev.?, self.mtp_tok_dev.?, ab.hc_state,
+                w.mtp.pre_fc_norm_embed.?, w.mtp.pre_fc_norm_hidden.?,
+                &w.mtp.fc_embed, &w.mtp.fc_hidden,
+                @ptrCast(ab.ple_scratch), null, ab.hc_state, 1, self.mtp_global_h_norm, s,
+            );
+            self.forward_mtp_layer(1, null, @intCast(self.mtp_pos), @intCast(self.mtp_rope_pos), null, false);
+        }
+        self.mtp_pos += 1;
+        self.mtp_rope_pos += 1;
+        self.mtp_pending_refresh = false;
+    }
+
+    fn mtp_draft_k_tokens(
+        self: *Engine,
+        anchor_tok: i32,
+        out_drafts: []i32,
+        stop_token_id: i32,
+    ) u32 {
+        const s = self.stream.?;
+        const k: u32 = @intCast(out_drafts.len);
+        if (self.use_cpu_moe and self.weights.mtp_on_host) cuda.q4_cpu_moe_kick();
+
+        // Fused B=2 fast path: combines deferred 1-token refresh + k=1 draft in ONE single graph!
+        if (self.mtp_pending_refresh and k == 1 and self.use_graphs) {
+            const mp = [2]i32{ @intCast(self.mtp_pos), @intCast(self.mtp_rope_pos) };
+            const toks = [2]i32{ self.mtp_pending_tok, anchor_tok };
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.mtp_pos_dev.?), @ptrCast(&mp), 8, s));
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.mtp_tok_dev.?), @ptrCast(&toks), 8, s));
+            self.ensure_mtp_fused_graph();
+            tiger.assert_cuda(cuda.q4_cuda_graph_launch(self.mtp_fused_graph_exec.?, s));
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(out_drafts.ptr), @ptrCast(self.tok_out_dev), 4, s));
+            tiger.assert_cuda(cuda.q4_cuda_stream_sync(s));
+            self.mtp_pending_refresh = false;
+            self.mtp_pos += 1;
+            self.mtp_rope_pos += 1;
+            return 1;
+        }
+        if (self.mtp_pending_refresh) {
+            self.flush_mtp_pending_refresh();
+        }
+
+        const mp = [2]i32{ @intCast(self.mtp_pos), @intCast(self.mtp_rope_pos) };
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.mtp_pos_dev.?), @ptrCast(&mp), 8, s));
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.mtp_tok_dev.?), @ptrCast(&anchor_tok), 4, s));
+
+        if (self.use_graphs) {
+            var j: u32 = 0;
+            while (j < k) : (j += 1) {
+                self.ensure_mtp_draft_graph(j);
+                tiger.assert_cuda(cuda.q4_cuda_graph_launch(self.mtp_draft_graph_exec[j].?, s));
+            }
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(out_drafts.ptr), @ptrCast(self.tok_out_dev), @as(usize, k) * 4, s));
+            tiger.assert_cuda(cuda.q4_cuda_stream_sync(s));
+            var valid: u32 = 0;
+            while (valid < k) : (valid += 1) {
+                const d = out_drafts[valid];
+                if (d == stop_token_id or d == constants.eos_token_id or d == constants.im_end_token_id) {
+                    valid += 1;
+                    break;
+                }
+            }
+            return valid;
+        }
+
+        // Non-graph fallback
+        const w = self.weights;
+        const ab = &self.dec_bufs;
+        const hc_bytes: usize = constants.hc_dim * @sizeOf(f32);
+        const tail_k_bytes: usize = 4 * constants.idx_head_dim * @sizeOf(f32);
+        const tail_p_bytes: usize = 4 * 3 * @sizeOf(i32);
+        var mtp_lm = w.lm_head;
+        mtp_lm.rows = @intCast(self.mtp_lm_vocab);
+
+        var cur_tok = anchor_tok;
+        var cur_pos: i32 = @intCast(self.mtp_pos);
+        var cur_rope: i32 = @intCast(self.mtp_rope_pos);
+        var drafted: u32 = 0;
+        while (drafted < k) : (drafted += 1) {
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.mtp_tok_dev.?), @ptrCast(&cur_tok), 4, s));
+            const src_hc: [*]const f32 = if (drafted == 0) self.mtp_last_hc.? else self.mtp_draft_hc.?;
+            cuda.q4_mtp_fuse_inputs(
+                w.embed_dev.?, self.mtp_tok_dev.?, src_hc,
+                w.mtp.pre_fc_norm_embed.?, w.mtp.pre_fc_norm_hidden.?,
+                &w.mtp.fc_embed, &w.mtp.fc_hidden,
+                @ptrCast(ab.ple_scratch), null, ab.hc_state, 1, self.mtp_global_h_norm, s,
+            );
+            self.forward_mtp_layer(1, null, cur_pos, cur_rope, null, false);
+            if (drafted == 0) {
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.mtp_idx_tail_k_post0.?), @ptrCast(self.mtp_idx_tail_k.?), tail_k_bytes, s));
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.mtp_idx_tail_pos_post0.?), @ptrCast(self.mtp_idx_tail_pos.?), tail_p_bytes, s));
+            }
+            if (drafted + 1 < k) {
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.mtp_draft_hc.?), @ptrCast(ab.hc_state), hc_bytes, s));
+            }
+            cuda.q4_hc_pre_mix(&w.mtp.final_hc, ab.hc_state, ab.h_norm_f16, ab.hc_mid_f32, ab.hc_mid_f16, ab.hc_up_f32, ab.x_f16, null, null, 1, s);
+            cuda.q4_linear_forward(&mtp_lm, ab.x_f16, self.logits_f32, null, 1, 0, s);
+            cuda.q4_sample_logits(self.logits_f32, null, self.tok_out_dev, 1, @intCast(self.mtp_lm_vocab), s);
+            var d_tok: i32 = 0;
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(&d_tok), @ptrCast(self.tok_out_dev), 4, s));
+            tiger.assert_cuda(cuda.q4_cuda_stream_sync(s));
+            out_drafts[drafted] = d_tok;
+            cur_tok = d_tok;
+            cur_pos += 1;
+            cur_rope += 1;
+            if (d_tok == stop_token_id or d_tok == constants.eos_token_id or d_tok == constants.im_end_token_id) {
+                drafted += 1;
+                break;
+            }
+        }
+        return drafted;
+    }
+
+    /// Single verify layer (zero-copy writes directly into replay buffers + out-of-place parity alt state!).
+    fn forward_verify_layer_body(self: *Engine, l: u32, B: u32, pos_host: i32, rope_pos_host: i32) void {
+        const w = self.weights;
+        const lw = &w.layers[l];
+        const s = self.stream;
+        const Bi: i32 = @intCast(B);
+        const ab = &self.dec_bufs;
+        const pdev: ?[*]const i32 = if (pos_host < 0) self.pos_dev else null;
+
+        cuda.q4_hc_pre_mix(
+            &lw.attn_hc, ab.hc_state, ab.h_norm_f16, ab.hc_mid_f32, ab.hc_mid_f16,
+            ab.hc_up_f32, ab.x_f16, ab.inj_f32, null, Bi, s,
+        );
+
+        if (lw.is_full_attn == 0) {
+            const gi = constants.gdn_slot_of_layer(l);
+            const qkv_in_buf = self.gdn_replay_qkv_in[gi].?;
+            const qkv_conv_buf = self.gdn_replay_qkv_conv[gi].?;
+            const gb_buf = self.gdn_replay_gb[gi].?;
+
+            // Zero-copy: write directly into gdn_replay_* buffers!
+            cuda.q4_linear_forward(&lw.gdn.in_proj_qkv, ab.x_f16, qkv_in_buf, null, Bi, 0, s);
+            cuda.q4_linear_forward(&lw.gdn.in_proj_z, ab.x_f16, ab.z_buf, null, Bi, 0, s);
+            cuda.q4_linear_bf16_raw(lw.gdn.in_proj_a.?, ab.x_f16, ab.ab_buf, constants.gdn_num_v_heads, constants.hidden_dim, Bi, 0, s);
+            const b_ptr = ab.ab_buf + @as(usize, B) * constants.gdn_num_v_heads;
+            cuda.q4_linear_bf16_raw(lw.gdn.in_proj_b.?, ab.x_f16, b_ptr, constants.gdn_num_v_heads, constants.hidden_dim, Bi, 0, s);
+
+            cuda.q4_gdn_conv1d_silu_oop(qkv_in_buf, lw.gdn.conv1d.?, self.cur_gdn_conv(gi), self.alt_gdn_conv(gi), qkv_conv_buf, Bi, s);
+            const beta_ptr = gb_buf + @as(usize, B) * constants.gdn_num_v_heads;
+            cuda.q4_gdn_compute_gates(ab.ab_buf, b_ptr, lw.gdn.a_log.?, lw.gdn.dt_bias.?, gb_buf, beta_ptr, Bi, s);
+
+            cuda.q4_gdn_step_oop(
+                qkv_conv_buf, gb_buf, beta_ptr, ab.z_buf, lw.gdn.norm.?,
+                self.cur_gdn_ssm(gi), self.alt_gdn_ssm(gi),
+                ab.attn_out_f16, ab.gate_buf, Bi, s,
+            );
+            cuda.q4_linear_forward(&lw.gdn.out_proj, ab.attn_out_f16, ab.block_out, null, Bi, 0, s);
+        } else {
+            const qi = constants.qsa_slot_of_layer(l);
+            const idx_qk_dst = self.idx_replay_qk[qi].?;
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.idx_tail_k_bak[qi].?), @ptrCast(self.idx_tail_k[qi]), 4 * constants.idx_head_dim * @sizeOf(f32), s));
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.idx_tail_pos_bak[qi].?), @ptrCast(self.idx_tail_pos[qi]), 4 * 3 * @sizeOf(i32), s));
+
+            cuda.q4_linear_forward(&lw.qsa.q_proj, ab.x_f16, ab.qkv_buf, null, Bi, 0, s);
+            cuda.q4_linear_forward(&lw.qsa.k_proj, ab.x_f16, ab.kv_tmp_k, null, Bi, 0, s);
+            cuda.q4_linear_forward(&lw.qsa.v_proj, ab.x_f16, ab.kv_tmp_v, null, Bi, 0, s);
+            cuda.q4_linear_bf16_raw(lw.qsa.idx_qk_proj.?, ab.x_f16, idx_qk_dst, constants.idx_qk_dim, constants.hidden_dim, Bi, 0, s);
+
+            cuda.q4_qsa_prep_store_kv(
+                ab.qkv_buf, ab.kv_tmp_k, ab.kv_tmp_v, lw.qsa.q_norm.?, lw.qsa.k_norm.?,
+                ab.z_buf, ab.gate_buf, self.qsa_k[qi], self.qsa_v[qi], self.qsa_ks[qi], self.qsa_vs[qi],
+                pdev, pos_host, rope_pos_host, null, Bi, @intFromEnum(self.kv_format), s,
+            );
+            cuda.q4_qsa_indexer_and_select(
+                idx_qk_dst, lw.qsa.idx_q_norm.?, lw.qsa.idx_k_norm.?,
+                self.idx_tail_k[qi], self.idx_tail_pos[qi], self.idx_k_pool[qi], self.idx_k_scales[qi],
+                ab.idx_scores, ab.topk_blocks, pdev, pos_host, rope_pos_host, null,
+                Bi, @intCast(self.max_blocks), s,
+            );
+            cuda.q4_qsa_attention(
+                ab.z_buf, ab.gate_buf, self.qsa_k[qi], self.qsa_v[qi], self.qsa_ks[qi], self.qsa_vs[qi],
+                ab.topk_blocks, pdev, pos_host, Bi, @intFromEnum(self.kv_format),
+                ab.attn_out_f16, ab.qkv_conv, s,
+            );
+            cuda.q4_linear_forward(&lw.qsa.o_proj, ab.attn_out_f16, ab.block_out, null, Bi, 0, s);
+        }
+
+        cuda.q4_hc_post_combine(ab.hc_state, ab.block_out, ab.inj_f32, Bi, s);
+        cuda.q4_hc_pre_mix(
+            &lw.mlp_hc, ab.hc_state, ab.h_norm_f16, ab.hc_mid_f32, ab.hc_mid_f16,
+            ab.hc_up_f32, ab.x_f16, ab.inj_f32, null, Bi, s,
+        );
+        cuda.q4_moe_router_topk8(lw.router_w.?, ab.x_f16, ab.topk_ids, ab.topk_wts, Bi, s);
+        if (self.route_counts_dev) |rc| {
+            cuda.q4_route_trace_accum(ab.topk_ids, rc + @as(usize, l) * constants.expert_count, Bi, s);
+        }
+
+        if (lw.on_host != 0 and self.use_cpu_moe) {
+            const smap = self.dcache.layer_slot_map_dev(l);
+            const lc = self.live_counts_dev + @as(usize, l) * constants.expert_count;
+            cuda.q4_moe_cpu_post(ab.x_f16, ab.topk_ids, ab.topk_wts, smap, self.cpu_moe_dev.?, self.cpu_seq_ctr, lc, @intCast(l), Bi, s);
+            cuda.q4_moe_shared_expert(
+                &lw.shared_gate, &lw.shared_up, &lw.shared_down, lw.shared_s_gate.?,
+                ab.x_f16, ab.moe_act_f32, ab.moe_act_f16, ab.block_out, null, Bi, s,
+            );
+            if (smap != null) {
+                cuda.q4_moe_gpu_experts(
+                    &lw.w13, &lw.w2, ab.x_f16, ab.topk_ids, ab.topk_wts, smap,
+                    self.dcache.a_w13_c, self.dcache.a_w13_s, self.dcache.a_es13,
+                    self.dcache.a_w2_c, self.dcache.a_w2_s, self.dcache.a_es2,
+                    self.dcache.b_w13_c, self.dcache.b_w13_s, self.dcache.b_es13,
+                    self.dcache.b_w2_c, self.dcache.b_w2_s, self.dcache.b_es2,
+                    ab.moe_act_f32, ab.moe_act_f16, ab.block_out, Bi, 1, s,
+                );
+            }
+            cuda.q4_moe_cpu_wait_add(self.cpu_moe_dev.?, self.cpu_seq_ctr, ab.block_out, self.cpu_err_dev, Bi, s);
+        } else {
+            cuda.q4_moe_shared_expert(
+                &lw.shared_gate, &lw.shared_up, &lw.shared_down, lw.shared_s_gate.?,
+                ab.x_f16, ab.moe_act_f32, ab.moe_act_f16, ab.block_out, null, Bi, s,
+            );
+            cuda.q4_moe_gpu_experts(
+                &lw.w13, &lw.w2, ab.x_f16, ab.topk_ids, ab.topk_wts, null,
+                null, null, null, null, null, null,
+                null, null, null, null, null, null,
+                ab.moe_act_f32, ab.moe_act_f16, ab.block_out, Bi, 1, s,
+            );
+        }
+        cuda.q4_hc_post_combine(ab.hc_state, ab.block_out, ab.inj_f32, Bi, s);
+    }
+
+    fn ensure_verify_graphs(self: *Engine, B: u32, parity: u1) void {
+        if (!self.use_graphs or self.verify_graph_pre_exec[B][parity] != null) return;
+        const w = self.weights;
+        const s = self.stream.?;
+        const Bi: i32 = @intCast(B);
+        const ab = &self.dec_bufs;
+        const saved_p = self.state_parity;
+        self.state_parity = parity;
+        defer self.state_parity = saved_p;
+
+        tiger.assert_cuda(cuda.q4_cuda_stream_sync(s));
+        // Pre-graph: Embed + Layer 0 (overlaps async NVMe PLE prefetch!)
+        tiger.assert_cuda(cuda.q4_cuda_graph_begin_capture(s));
+        cuda.q4_embed_init_hc(w.embed_dev.?, self.tok_in_dev, ab.hc_state, Bi, s);
+        self.forward_verify_layer_body(0, B, -1, -1);
+        tiger.assert_cuda(cuda.q4_cuda_graph_end_capture(s, &self.verify_graph_pre[B][parity]));
+        tiger.assert_cuda(cuda.q4_cuda_graph_instantiate(&self.verify_graph_pre_exec[B][parity], self.verify_graph_pre[B][parity].?));
+
+        // Post-graph: Layer 1 PLE (oop) + Layers 1..39 + final HC + lm_head
+        tiger.assert_cuda(cuda.q4_cuda_graph_begin_capture(s));
+        if (w.ple_enabled) {
+            cuda.q4_ple_layer_forward_oop(
+                &w.ple_layer, self.ple_dev_f16.?, ab.hc_state,
+                self.cur_ple_conv(), self.alt_ple_conv(), self.ple_replay_ng.?,
+                ab.ple_scratch, Bi, s,
+            );
+        }
+        var l: u32 = 1;
+        while (l < constants.layer_count) : (l += 1) {
+            self.forward_verify_layer_body(l, B, -1, -1);
+        }
+        cuda.q4_hc_pre_mix(
+            &w.final_hc, ab.hc_state, ab.h_norm_f16, ab.hc_mid_f32, ab.hc_mid_f16,
+            ab.hc_up_f32, ab.x_f16, null, null, Bi, s,
+        );
+        cuda.q4_linear_forward(&w.lm_head, ab.x_f16, self.logits_f32, null, Bi, 0, s);
+        // Capture greedy argmax inside verify_graph_post (zero-cost when inv_temp == 0; stochastic path overwrites tok_out_dev)
+        cuda.q4_sample_logits(self.logits_f32, null, self.tok_out_dev, Bi, constants.vocab_size, s);
+        tiger.assert_cuda(cuda.q4_cuda_graph_end_capture(s, &self.verify_graph_post[B][parity]));
+        tiger.assert_cuda(cuda.q4_cuda_graph_instantiate(&self.verify_graph_post_exec[B][parity], self.verify_graph_post[B][parity].?));
+    }
+
+    /// Out-of-place verify forward pass for B=2..8 tokens (split CUDA Graphs when use_graphs == true!).
+    /// Leaves target backbone H[0..B-1] intact in `dec_bufs.hc_state` and logits[0..B-1] in `self.logits_f32`.
+    fn forward_pass_step_verify(
+        self: *Engine,
+        tokens: []const i32,
+        pos_host: i32,
+        rope_pos_host: i32,
+    ) void {
+        const B: u32 = @intCast(tokens.len);
+        const Bi: i32 = @intCast(B);
+        const w = self.weights;
+        const s = self.stream.?;
+        const ab = &self.dec_bufs;
+
+        if (self.use_graphs) {
+            self.ensure_verify_graphs(B, self.state_parity);
+            if (self.use_cpu_moe) cuda.q4_cpu_moe_kick();
+            if (w.ple_enabled) {
+                cuda.qwen4_ple_prefetch_start(tokens.ptr, Bi, &self.ple_prev_ctx, 0, self.ple_host_f16.?);
+            }
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.tok_in_dev), @ptrCast(tokens.ptr), tokens.len * 4, s));
+            tiger.assert_cuda(cuda.q4_cuda_graph_launch(self.verify_graph_pre_exec[B][self.state_parity].?, s));
+            if (w.ple_enabled) {
+                cuda.qwen4_ple_prefetch_wait();
+            }
+            tiger.assert_cuda(cuda.q4_cuda_graph_launch(self.verify_graph_post_exec[B][self.state_parity].?, s));
+            return;
+        }
+
+        if (self.use_cpu_moe) cuda.q4_cpu_moe_kick();
+        if (w.ple_enabled) {
+            cuda.qwen4_ple_prefetch_start(tokens.ptr, Bi, &self.ple_prev_ctx, 0, self.ple_host_f16.?);
+        }
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.tok_in_dev), @ptrCast(tokens.ptr), tokens.len * 4, s));
+        cuda.q4_embed_init_hc(w.embed_dev.?, self.tok_in_dev, ab.hc_state, Bi, s);
+        self.forward_verify_layer_body(0, B, pos_host, rope_pos_host);
+        if (w.ple_enabled) {
+            cuda.qwen4_ple_prefetch_wait();
+            cuda.q4_ple_layer_forward_oop(
+                &w.ple_layer, self.ple_dev_f16.?, ab.hc_state,
+                self.cur_ple_conv(), self.alt_ple_conv(), self.ple_replay_ng.?,
+                ab.ple_scratch, Bi, s,
+            );
+        }
+        var l: u32 = 1;
+        while (l < constants.layer_count) : (l += 1) {
+            self.forward_verify_layer_body(l, B, pos_host, rope_pos_host);
+        }
+        cuda.q4_hc_pre_mix(
+            &w.final_hc, ab.hc_state, ab.h_norm_f16, ab.hc_mid_f32, ab.hc_mid_f16,
+            ab.hc_up_f32, ab.x_f16, null, null, Bi, s,
+        );
+        cuda.q4_linear_forward(&w.lm_head, ab.x_f16, self.logits_f32, null, Bi, 0, s);
+    }
+
+    fn commit_verify_state(
+        self: *Engine,
+        n_commit: u32,
+        B: u32,
+        pre_seq_pos: i32,
+        pre_rope_pos: i32,
+        committed_tokens: []const i32,
+    ) void {
+        const w = self.weights;
+        const s = self.stream;
+
+        for (committed_tokens) |t| {
+            self.ple_prev_ctx[0] = self.ple_prev_ctx[1];
+            self.ple_prev_ctx[1] = t;
+        }
+
+        if (n_commit == B) {
+            // Full accept: 0.00 ms parity flip! Zero bytes copied!
+            self.state_parity ^= 1;
+        } else {
+            // Partial accept (1 <= n_commit < B): exact replay from untouched cur parity states!
+            const nc: i32 = @intCast(n_commit);
+            var gi: u32 = 0;
+            while (gi < constants.gdn_layer_count) : (gi += 1) {
+                cuda.q4_gdn_conv1d_advance(self.gdn_replay_qkv_in[gi].?, self.cur_gdn_conv(gi), nc, s);
+                const g_ptr = self.gdn_replay_gb[gi].?;
+                const beta_ptr = g_ptr + @as(usize, B) * constants.gdn_num_v_heads;
+                cuda.q4_gdn_ssm_replay(self.gdn_replay_qkv_conv[gi].?, g_ptr, beta_ptr, self.cur_gdn_ssm(gi), nc, s);
+            }
+            if (w.ple_enabled) {
+                cuda.q4_ple_conv_advance(self.ple_replay_ng.?, self.cur_ple_conv(), nc, s);
+            }
+            var qi: u32 = 0;
+            while (qi < constants.qsa_layer_count) : (qi += 1) {
+                const l = qi * constants.full_attn_interval + (constants.full_attn_interval - 1);
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.idx_tail_k[qi]), @ptrCast(self.idx_tail_k_bak[qi].?), 4 * constants.idx_head_dim * @sizeOf(f32), s));
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.idx_tail_pos[qi]), @ptrCast(self.idx_tail_pos_bak[qi].?), 4 * 3 * @sizeOf(i32), s));
+                cuda.q4_qsa_indexer_update_kpool_only(
+                    self.idx_replay_qk[qi].?,
+                    w.layers[l].qsa.idx_k_norm.?,
+                    self.idx_tail_k[qi],
+                    self.idx_tail_pos[qi],
+                    self.idx_k_pool[qi],
+                    self.idx_k_scales[qi],
+                    pre_seq_pos,
+                    pre_rope_pos,
+                    nc,
+                    @intCast(self.max_blocks),
+                    s,
+                );
+            }
+        }
+    }
+
+    fn sync_mtp_after_verify(
+        self: *Engine,
+        used_mtp: bool,
+        verify_toks: []const i32,
+        n_accept: u32,
+    ) void {
+        const w = self.weights;
+        const s = self.stream.?;
+        const ab = &self.dec_bufs;
+        const hc_bytes: usize = constants.hc_dim * @sizeOf(f32);
+        const tail_k_bytes: usize = 4 * constants.idx_head_dim * @sizeOf(f32);
+        const tail_p_bytes: usize = 4 * 3 * @sizeOf(i32);
+        const n_commit: u32 = n_accept + 1;
+
+        // Save target H[n_accept] BEFORE forward_mtp_layer overwrites ab.hc_state!
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(
+            @ptrCast(self.mtp_tmp_hc.?),
+            @ptrCast(ab.hc_state + @as(usize, n_accept) * constants.hc_dim),
+            hc_bytes,
+            s,
+        ));
+
+        if (used_mtp) {
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.mtp_idx_tail_k.?), @ptrCast(self.mtp_idx_tail_k_post0.?), tail_k_bytes, s));
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.mtp_idx_tail_pos.?), @ptrCast(self.mtp_idx_tail_pos_post0.?), tail_p_bytes, s));
+            // Fast path: defer 1-token refresh so next step's k=1 draft fuses both into ONE B=2 MTP pass!
+            if (n_accept == 1 and self.mtp_draft_k == 1 and self.use_graphs) {
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.mtp_draft_hc.?), @ptrCast(ab.hc_state), hc_bytes, s));
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.mtp_last_hc.?), @ptrCast(self.mtp_tmp_hc.?), hc_bytes, s));
+                self.mtp_pending_refresh = true;
+                self.mtp_pending_tok = verify_toks[1];
+                self.mtp_pos += 1;
+                self.mtp_rope_pos += 1;
+                return;
+            }
+            if (n_accept > 0) {
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.mtp_tok_dev.?), @ptrCast(verify_toks[1..].ptr), @as(usize, n_accept) * 4, s));
+                if (self.use_graphs) {
+                    const mp = [2]i32{ @intCast(self.mtp_pos + 1), @intCast(self.mtp_rope_pos + 1) };
+                    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.mtp_pos_dev.?), @ptrCast(&mp), 8, s));
+                    self.ensure_mtp_refresh_graph(n_accept);
+                    tiger.assert_cuda(cuda.q4_cuda_graph_launch(self.mtp_refresh_graph_exec[n_accept].?, s));
+                } else {
+                    cuda.q4_mtp_fuse_inputs(
+                        w.embed_dev.?, self.mtp_tok_dev.?, ab.hc_state,
+                        w.mtp.pre_fc_norm_embed.?, w.mtp.pre_fc_norm_hidden.?,
+                        &w.mtp.fc_embed, &w.mtp.fc_hidden,
+                        @ptrCast(ab.ple_scratch), null, ab.hc_state, @intCast(n_accept), self.mtp_global_h_norm, s,
+                    );
+                    self.forward_mtp_layer(n_accept, null, @intCast(self.mtp_pos + 1), @intCast(self.mtp_rope_pos + 1), null, false);
+                }
+            }
+        } else {
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(ab.qkv_buf), @ptrCast(self.mtp_last_hc.?), hc_bytes, s));
+            if (n_accept > 0) {
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(ab.qkv_buf + constants.hc_dim), @ptrCast(ab.hc_state), @as(usize, n_accept) * hc_bytes, s));
+            }
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.mtp_tok_dev.?), @ptrCast(verify_toks.ptr), @as(usize, n_commit) * 4, s));
+            cuda.q4_mtp_fuse_inputs(
+                w.embed_dev.?, self.mtp_tok_dev.?, ab.qkv_buf,
+                w.mtp.pre_fc_norm_embed.?, w.mtp.pre_fc_norm_hidden.?,
+                &w.mtp.fc_embed, &w.mtp.fc_hidden,
+                @ptrCast(ab.ple_scratch), null, ab.hc_state, @intCast(n_commit), self.mtp_global_h_norm, s,
+            );
+            self.forward_mtp_layer(n_commit, null, @intCast(self.mtp_pos), @intCast(self.mtp_rope_pos), null, false);
+        }
+
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.mtp_last_hc.?), @ptrCast(self.mtp_tmp_hc.?), hc_bytes, s));
+        self.mtp_pos += n_commit;
+        self.mtp_rope_pos += n_commit;
     }
 
     pub fn generate(
@@ -1144,6 +2068,269 @@ pub const Engine = struct {
         return true;
     }
 
+    pub fn configure_prefix_store(self: *Engine, model_dir: []const u8, ram_mb: usize, cache_dir: []const u8) void {
+        self.prefix_store.deinit();
+        var fp = tiger.hash_bytes_u64(model_dir);
+        fp = tiger.hash_update_u64(fp, @intFromEnum(self.weights.mode));
+        fp = tiger.hash_update_u64(fp, @intFromEnum(self.kv_format));
+        fp = tiger.hash_update_u64(fp, @intFromBool(self.weights.mtp.loaded != 0));
+        fp = tiger.hash_update_u64(fp, @intFromBool(self.weights.ple_enabled));
+        self.prefix_store.init(fp, ram_mb, cache_dir);
+    }
+
+    fn kv_slice_bytes(self: *const Engine, n_tok: u32) struct { kv_b: usize, sc_b: usize } {
+        const n: usize = n_tok;
+        return switch (self.kv_format) {
+            .bf16 => .{ .kv_b = n * constants.qsa_kv_dim * 2, .sc_b = 0 },
+            .fp8 => .{ .kv_b = n * constants.qsa_kv_dim, .sc_b = n * constants.qsa_num_kv_heads * 2 },
+            .q4 => .{ .kv_b = n * (constants.qsa_kv_dim / 2), .sc_b = n * constants.kv_q4_scales_per_tok * 2 },
+        };
+    }
+
+    fn snapshot_payload_bytes(self: *const Engine, seq_pos: u32, mtp_pos: u32) usize {
+        const gdn_ssm_b: usize = 32 * 128 * 128 * @sizeOf(f32);
+        const gdn_conv_b: usize = constants.gdn_conv_state_len * constants.gdn_conv_dim * @sizeOf(f32);
+        const ple_conv_b: usize = constants.ple_conv_state_len * constants.hc_dim * @sizeOf(f32);
+        const tail_k_b: usize = 4 * constants.idx_head_dim * @sizeOf(f32);
+        const tail_p_b: usize = 4 * 3 * @sizeOf(i32);
+
+        const qsa_kv = self.kv_slice_bytes(seq_pos);
+        const n_blks: usize = seq_pos / constants.idx_compress_ratio;
+        const per_qsa = 2 * qsa_kv.kv_b + 2 * qsa_kv.sc_b + tail_k_b + tail_p_b + n_blks * (constants.idx_head_dim + @sizeOf(f32));
+
+        var total: usize = constants.gdn_layer_count * (gdn_ssm_b + gdn_conv_b) + ple_conv_b + constants.qsa_layer_count * per_qsa;
+        if (self.weights.mtp.loaded != 0) {
+            const mtp_kv = self.kv_slice_bytes(mtp_pos);
+            const mtp_blks: usize = mtp_pos / constants.idx_compress_ratio;
+            total += constants.hc_dim * @sizeOf(f32); // mtp_last_hc
+            total += 2 * mtp_kv.kv_b + 2 * mtp_kv.sc_b + tail_k_b + tail_p_b + mtp_blks * (constants.idx_head_dim + @sizeOf(f32));
+        }
+        return total;
+    }
+
+    fn save_prefix_snapshot(
+        self: *Engine,
+        tokens: []const i32,
+        images: []const vision_mod.ImageRef,
+        rope_pos: u32,
+    ) void {
+        if (!self.prefix_store.enabled or tokens.len < 256) return;
+        if (self.prefix_store.has_exact_prefix(tokens, images)) return;
+
+        tiger.assert_cuda(cuda.q4_cuda_stream_sync(self.stream.?));
+        const seq_pos: u32 = @intCast(tokens.len);
+        const mtp_pos: u32 = self.mtp_pos;
+        const total = self.snapshot_payload_bytes(seq_pos, mtp_pos);
+        if (total > self.prefix_store.ram_budget_bytes and !self.prefix_store.disk_enabled) return;
+
+        const buf = tiger.alloc_host_zeroed(u8, total);
+        var off: usize = 0;
+
+        const copy_d2h = struct {
+            fn go(dst_buf: []u8, pos: *usize, src_dev: *const anyopaque, nbytes: usize) void {
+                if (nbytes == 0) return;
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h(@ptrCast(dst_buf[pos.*..].ptr), src_dev, nbytes));
+                pos.* += nbytes;
+            }
+        }.go;
+
+        const gdn_ssm_b: usize = 32 * 128 * 128 * @sizeOf(f32);
+        const gdn_conv_b: usize = constants.gdn_conv_state_len * constants.gdn_conv_dim * @sizeOf(f32);
+        var gi: u32 = 0;
+        while (gi < constants.gdn_layer_count) : (gi += 1) {
+            copy_d2h(buf, &off, @ptrCast(self.cur_gdn_ssm(gi)), gdn_ssm_b);
+            copy_d2h(buf, &off, @ptrCast(self.cur_gdn_conv(gi)), gdn_conv_b);
+        }
+        copy_d2h(buf, &off, @ptrCast(self.cur_ple_conv()), constants.ple_conv_state_len * constants.hc_dim * @sizeOf(f32));
+
+        const qsa_kv = self.kv_slice_bytes(seq_pos);
+        const n_blks: usize = seq_pos / constants.idx_compress_ratio;
+        const tail_k_b: usize = 4 * constants.idx_head_dim * @sizeOf(f32);
+        const tail_p_b: usize = 4 * 3 * @sizeOf(i32);
+        var qi: u32 = 0;
+        while (qi < constants.qsa_layer_count) : (qi += 1) {
+            copy_d2h(buf, &off, self.qsa_k[qi], qsa_kv.kv_b);
+            copy_d2h(buf, &off, self.qsa_v[qi], qsa_kv.kv_b);
+            if (qsa_kv.sc_b > 0) {
+                copy_d2h(buf, &off, self.qsa_ks[qi].?, qsa_kv.sc_b);
+                copy_d2h(buf, &off, self.qsa_vs[qi].?, qsa_kv.sc_b);
+            }
+            copy_d2h(buf, &off, @ptrCast(self.idx_tail_k[qi]), tail_k_b);
+            copy_d2h(buf, &off, @ptrCast(self.idx_tail_pos[qi]), tail_p_b);
+            copy_d2h(buf, &off, self.idx_k_pool[qi], n_blks * constants.idx_head_dim);
+            copy_d2h(buf, &off, @ptrCast(self.idx_k_scales[qi]), n_blks * @sizeOf(f32));
+        }
+
+        if (self.weights.mtp.loaded != 0) {
+            const mtp_kv = self.kv_slice_bytes(mtp_pos);
+            const mtp_blks: usize = mtp_pos / constants.idx_compress_ratio;
+            copy_d2h(buf, &off, @ptrCast(self.mtp_last_hc.?), constants.hc_dim * @sizeOf(f32));
+            copy_d2h(buf, &off, self.mtp_k.?, mtp_kv.kv_b);
+            copy_d2h(buf, &off, self.mtp_v.?, mtp_kv.kv_b);
+            if (mtp_kv.sc_b > 0) {
+                copy_d2h(buf, &off, self.mtp_ks.?, mtp_kv.sc_b);
+                copy_d2h(buf, &off, self.mtp_vs.?, mtp_kv.sc_b);
+            }
+            copy_d2h(buf, &off, @ptrCast(self.mtp_idx_tail_k.?), tail_k_b);
+            copy_d2h(buf, &off, @ptrCast(self.mtp_idx_tail_pos.?), tail_p_b);
+            copy_d2h(buf, &off, self.mtp_idx_k_pool.?, mtp_blks * constants.idx_head_dim);
+            copy_d2h(buf, &off, @ptrCast(self.mtp_idx_k_scales.?), mtp_blks * @sizeOf(f32));
+        }
+        tiger.assert(off == total);
+
+        var simgs: [vision_mod.images_per_request_max]vision_mod.SessionImage = @splat(.{});
+        var scnt: usize = 0;
+        for (images) |img| {
+            if (img.start + img.tokens <= seq_pos and scnt < simgs.len) {
+                simgs[scnt] = .{ .start = img.start, .tokens = img.tokens, .mw = img.mw, .mh = img.mh, .hash = img.hash };
+                scnt += 1;
+            }
+        }
+        self.prefix_store.save_slot(tokens, simgs[0..scnt], rope_pos, mtp_pos, self.mtp_rope_pos, self.ple_prev_ctx, buf);
+    }
+
+    fn restore_prefix_snapshot(self: *Engine, loaded: *const prefix_store_mod.LoadedSlot, prompt_tokens: []const i32) void {
+        const s = self.stream.?;
+        const expected = self.snapshot_payload_bytes(loaded.seq_pos, loaded.mtp_pos);
+        tiger.assert(loaded.payload.len == expected);
+
+        self.state_parity = 0;
+        const buf = loaded.payload;
+        var off: usize = 0;
+        const copy_h2d = struct {
+            fn go(dst_dev: *anyopaque, src_buf: []const u8, pos: *usize, nbytes: usize, st: ?*anyopaque) void {
+                if (nbytes == 0) return;
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(dst_dev, @ptrCast(src_buf[pos.*..].ptr), nbytes, st));
+                pos.* += nbytes;
+            }
+        }.go;
+
+        const gdn_ssm_b: usize = 32 * 128 * 128 * @sizeOf(f32);
+        const gdn_conv_b: usize = constants.gdn_conv_state_len * constants.gdn_conv_dim * @sizeOf(f32);
+        var gi: u32 = 0;
+        while (gi < constants.gdn_layer_count) : (gi += 1) {
+            copy_h2d(@ptrCast(self.gdn_ssm_bufs[0][gi].?), buf, &off, gdn_ssm_b, s);
+            copy_h2d(@ptrCast(self.gdn_conv_bufs[0][gi].?), buf, &off, gdn_conv_b, s);
+        }
+        copy_h2d(@ptrCast(self.ple_conv_bufs[0].?), buf, &off, constants.ple_conv_state_len * constants.hc_dim * @sizeOf(f32), s);
+
+        const qsa_kv = self.kv_slice_bytes(loaded.seq_pos);
+        const n_blks: usize = loaded.seq_pos / constants.idx_compress_ratio;
+        const tail_k_b: usize = 4 * constants.idx_head_dim * @sizeOf(f32);
+        const tail_p_b: usize = 4 * 3 * @sizeOf(i32);
+        var qi: u32 = 0;
+        while (qi < constants.qsa_layer_count) : (qi += 1) {
+            copy_h2d(self.qsa_k[qi], buf, &off, qsa_kv.kv_b, s);
+            copy_h2d(self.qsa_v[qi], buf, &off, qsa_kv.kv_b, s);
+            if (qsa_kv.sc_b > 0) {
+                copy_h2d(self.qsa_ks[qi].?, buf, &off, qsa_kv.sc_b, s);
+                copy_h2d(self.qsa_vs[qi].?, buf, &off, qsa_kv.sc_b, s);
+            }
+            copy_h2d(@ptrCast(self.idx_tail_k[qi]), buf, &off, tail_k_b, s);
+            copy_h2d(@ptrCast(self.idx_tail_pos[qi]), buf, &off, tail_p_b, s);
+            copy_h2d(self.idx_k_pool[qi], buf, &off, n_blks * constants.idx_head_dim, s);
+            copy_h2d(@ptrCast(self.idx_k_scales[qi]), buf, &off, n_blks * @sizeOf(f32), s);
+        }
+
+        if (self.weights.mtp.loaded != 0) {
+            const mtp_kv = self.kv_slice_bytes(loaded.mtp_pos);
+            const mtp_blks: usize = loaded.mtp_pos / constants.idx_compress_ratio;
+            copy_h2d(@ptrCast(self.mtp_last_hc.?), buf, &off, constants.hc_dim * @sizeOf(f32), s);
+            copy_h2d(self.mtp_k.?, buf, &off, mtp_kv.kv_b, s);
+            copy_h2d(self.mtp_v.?, buf, &off, mtp_kv.kv_b, s);
+            if (mtp_kv.sc_b > 0) {
+                copy_h2d(self.mtp_ks.?, buf, &off, mtp_kv.sc_b, s);
+                copy_h2d(self.mtp_vs.?, buf, &off, mtp_kv.sc_b, s);
+            }
+            copy_h2d(@ptrCast(self.mtp_idx_tail_k.?), buf, &off, tail_k_b, s);
+            copy_h2d(@ptrCast(self.mtp_idx_tail_pos.?), buf, &off, tail_p_b, s);
+            copy_h2d(self.mtp_idx_k_pool.?, buf, &off, mtp_blks * constants.idx_head_dim, s);
+            copy_h2d(@ptrCast(self.mtp_idx_k_scales.?), buf, &off, mtp_blks * @sizeOf(f32), s);
+        }
+        tiger.assert(off == expected);
+
+        self.seq_pos = loaded.seq_pos;
+        self.rope_pos = loaded.rope_pos;
+        self.mtp_pos = loaded.mtp_pos;
+        self.mtp_rope_pos = loaded.mtp_rope_pos;
+        self.mtp_pending_refresh = false;
+        self.mtp_pending_tok = 0;
+        self.ple_prev_ctx = loaded.ple_prev_ctx;
+        @memcpy(self.cached_tokens[0..loaded.seq_pos], prompt_tokens[0..loaded.seq_pos]);
+        self.cached_len = loaded.seq_pos;
+        self.cached_image_count = loaded.image_count;
+        self.cached_images = loaded.images;
+        self.lookup.reset();
+        const win_start: usize = if (loaded.seq_pos > PromptLookupIndex.hist_cap) (loaded.seq_pos - PromptLookupIndex.hist_cap) else 0;
+        for (prompt_tokens[win_start..loaded.seq_pos]) |t| self.lookup.push(t);
+        tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(self.live_counts_dev), 0, constants.layer_count * constants.expert_count * 4, s));
+        self.dcache.reset_dynamic();
+        tiger.assert_cuda(cuda.q4_cuda_stream_sync(s));
+    }
+
+    fn prefill_token_range(
+        self: *Engine,
+        tokens: []const i32,
+        images: []const vision_mod.ImageRef,
+        img_rope_base: []const u32,
+        vis_embs: []const ?[*]const f32,
+        compute_last_logits: bool,
+    ) usize {
+        const cpu_tail_max: usize = if (self.use_cpu_moe) 160 else 0;
+        var off: usize = 0;
+        var last_step_b: usize = 1;
+        if (tokens.len - off > cpu_tail_max) {
+            self.dcache.ensure_bank_b(self.weights, self.stream);
+        }
+        while (tokens.len - off > cpu_tail_max) {
+            const rem = tokens.len - off;
+            const take = @min(rem, @as(usize, prefill_chunk_max));
+            const is_last = compute_last_logits and (off + take == tokens.len);
+            var rope_scalar: i32 = 0;
+            const use_mrope = self.fill_chunk_mrope(self.seq_pos, @intCast(take), images, img_rope_base, &rope_scalar);
+            if (use_mrope) {
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.mrope_pos_dev), @ptrCast(self.mrope_pos_host.ptr), take * 3 * 4, self.stream));
+            }
+            self.forward_pass_step(
+                tokens[off .. off + take],
+                @intCast(self.seq_pos),
+                rope_scalar,
+                if (use_mrope) self.mrope_pos_dev else null,
+                images,
+                vis_embs,
+                is_last,
+                take > 8,
+            );
+            self.seq_pos += @intCast(take);
+            last_step_b = take;
+            off += take;
+        }
+        self.dcache.ensure_populated(self.weights, self.stream);
+        while (off < tokens.len) {
+            const take = @min(tokens.len - off, 8);
+            const is_last = compute_last_logits and (off + take == tokens.len);
+            var rope_scalar: i32 = 0;
+            const use_mrope = self.fill_chunk_mrope(self.seq_pos, @intCast(take), images, img_rope_base, &rope_scalar);
+            if (use_mrope) {
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.mrope_pos_dev), @ptrCast(self.mrope_pos_host.ptr), take * 3 * 4, self.stream));
+            }
+            self.forward_pass_step(
+                tokens[off .. off + take],
+                @intCast(self.seq_pos),
+                rope_scalar,
+                if (use_mrope) self.mrope_pos_dev else null,
+                images,
+                vis_embs,
+                is_last,
+                false,
+            );
+            self.seq_pos += @intCast(take);
+            last_step_b = take;
+            off += take;
+        }
+        return last_step_b;
+    }
+
     pub fn generate_with_images(
         self: *Engine,
         prompt_tokens: []const i32,
@@ -1154,6 +2341,20 @@ pub const Engine = struct {
         cb_ctx: *anyopaque,
         cb: ?TokenCallbackFn,
     ) GenerateStats {
+        return self.generate_with_images_ckpt(prompt_tokens, images, max_new_tokens, sample, stop_token_id, cb_ctx, cb, 0);
+    }
+
+    pub fn generate_with_images_ckpt(
+        self: *Engine,
+        prompt_tokens: []const i32,
+        images: []const vision_mod.ImageRef,
+        max_new_tokens: u32,
+        sample: SampleParams,
+        stop_token_id: i32,
+        cb_ctx: *anyopaque,
+        cb: ?TokenCallbackFn,
+        checkpoint_pos: u32,
+    ) GenerateStats {
         tiger.assert(prompt_tokens.len > 0);
         tiger.assert(prompt_tokens.len + max_new_tokens <= self.max_ctx);
         tiger.assert(images.len <= vision_mod.images_per_request_max);
@@ -1161,8 +2362,9 @@ pub const Engine = struct {
         var stats: GenerateStats = .{ .prompt_tokens = @intCast(prompt_tokens.len) };
         const t_prefill_0 = tiger.clock_monotonic_ns();
 
-        // Check exact prefix match with current KV/GDN state (including any prefix images!).
+        // 1. Check exact linear prefix match with live GPU KV/GDN state
         var start_idx: usize = 0;
+        var matched_live = false;
         if (self.cached_len > 0 and self.cached_len < prompt_tokens.len) {
             var match_all = true;
             var i: usize = 0;
@@ -1173,15 +2375,10 @@ pub const Engine = struct {
                 }
             }
             if (match_all) {
-                // Verify images inside [0..cached_len) match cached_images exactly and none straddle cached_len.
                 var prefix_img_cnt: usize = 0;
                 for (images) |img| {
                     if (img.start < self.cached_len) {
-                        if (img.start + img.tokens > self.cached_len) {
-                            match_all = false;
-                            break;
-                        }
-                        if (prefix_img_cnt >= self.cached_image_count) {
+                        if (img.start + img.tokens > self.cached_len or prefix_img_cnt >= self.cached_image_count) {
                             match_all = false;
                             break;
                         }
@@ -1198,11 +2395,20 @@ pub const Engine = struct {
             if (match_all) {
                 start_idx = self.cached_len;
                 stats.cached_tokens = self.cached_len;
+                matched_live = true;
+            }
+        }
+        // 2. On linear miss, query multi-slot RAM/disk PrefixStore (handles system prompts & branching threads!)
+        if (!matched_live) {
+            if (self.prefix_store.find_best_prefix(prompt_tokens, images)) |loaded_val| {
+                var loaded = loaded_val;
+                defer prefix_store_mod.PrefixStore.release_loaded(&loaded);
+                self.restore_prefix_snapshot(&loaded, prompt_tokens);
+                start_idx = loaded.seq_pos;
+                stats.cached_tokens = loaded.seq_pos;
             } else {
                 self.reset_state();
             }
-        } else {
-            self.reset_state();
         }
 
         // Precompute M-RoPE base position for every image and encode any images needed for new_prompt.
@@ -1218,7 +2424,6 @@ pub const Engine = struct {
             self.vision.begin_request();
             for (images, 0..) |img, k| {
                 if (img.start + img.tokens <= start_idx) continue;
-                // Vision encoder runs in prefill_ws_ptr (aliases Bank-A).
                 self.dcache.invalidate_bank_a(self.copy_stream);
                 const emb = self.vision.embeddings(&img, self.prefill_ws_ptr.?, self.prefill_ws_bytes, self.stream);
                 if (emb == null) {
@@ -1234,69 +2439,30 @@ pub const Engine = struct {
             .inv_temp = if (sample.temperature > 1e-6) (1.0 / sample.temperature) else 0.0,
             .top_p = sample.top_p,
             .top_k = sample.top_k,
+            .min_p = sample.min_p,
             .seed = if (sample.seed != 0) sample.seed else tiger.clock_monotonic_ns(),
         };
         tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.sample_cfg_dev), @ptrCast(&cfg), @sizeOf(cuda.CSampleConfig), self.stream));
 
-        // Prefill prompt tokens [start_idx .. prompt_tokens.len)
+        // Optional checkpoint split (e.g. exact system+tools prompt boundary) for instant branching reuse!
         const new_prompt = prompt_tokens[start_idx..];
-        const cpu_tail_max: usize = if (self.use_cpu_moe) 160 else 0;
-        var off: usize = 0;
-
-        // Chunked prefill for bulk (> cpu_tail_max)
         var last_step_b: usize = 1;
-        if (new_prompt.len - off > cpu_tail_max) {
-            self.dcache.ensure_bank_b(self.weights, self.stream);
-        }
-        while (new_prompt.len - off > cpu_tail_max) {
-            const rem = new_prompt.len - off;
-            const take = @min(rem, @as(usize, prefill_chunk_max));
-            const is_last = (off + take == new_prompt.len);
-            var rope_scalar: i32 = 0;
-            const use_mrope = self.fill_chunk_mrope(self.seq_pos, @intCast(take), images, img_rope_base[0..images.len], &rope_scalar);
-            if (use_mrope) {
-                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.mrope_pos_dev), @ptrCast(self.mrope_pos_host.ptr), take * 3 * 4, self.stream));
-            }
-            self.forward_pass_step(
-                new_prompt[off .. off + take],
-                @intCast(self.seq_pos),
-                rope_scalar,
-                if (use_mrope) self.mrope_pos_dev else null,
-                images,
-                vis_embs[0..images.len],
-                is_last,
-                take > 8,
-            );
-            self.seq_pos += @intCast(take);
-            last_step_b = take;
-            off += take;
-        }
+        const do_ckpt = self.prefix_store.enabled and
+            checkpoint_pos >= 256 and
+            checkpoint_pos > start_idx and
+            checkpoint_pos < prompt_tokens.len and
+            !self.prefix_store.has_exact_prefix(prompt_tokens[0..checkpoint_pos], images);
 
-        // Ensure VRAM decode cache is populated before decode / fast tail!
-        self.dcache.ensure_populated(self.weights, self.stream);
-
-        // Fast 8-token tail prefill on CPU+GPU decode path
-        while (off < new_prompt.len) {
-            const take = @min(new_prompt.len - off, 8);
-            const is_last = (off + take == new_prompt.len);
-            var rope_scalar: i32 = 0;
-            const use_mrope = self.fill_chunk_mrope(self.seq_pos, @intCast(take), images, img_rope_base[0..images.len], &rope_scalar);
-            if (use_mrope) {
-                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.mrope_pos_dev), @ptrCast(self.mrope_pos_host.ptr), take * 3 * 4, self.stream));
+        if (do_ckpt) {
+            _ = self.prefill_token_range(prompt_tokens[start_idx..checkpoint_pos], images, img_rope_base[0..images.len], vis_embs[0..images.len], false);
+            var ckpt_delta: u32 = 0;
+            for (images) |img| {
+                if (img.start + img.tokens <= checkpoint_pos) ckpt_delta += img.tokens - @max(img.mw, img.mh);
             }
-            self.forward_pass_step(
-                new_prompt[off .. off + take],
-                @intCast(self.seq_pos),
-                rope_scalar,
-                if (use_mrope) self.mrope_pos_dev else null,
-                images,
-                vis_embs[0..images.len],
-                is_last,
-                false,
-            );
-            self.seq_pos += @intCast(take);
-            last_step_b = take;
-            off += take;
+            self.save_prefix_snapshot(prompt_tokens[0..checkpoint_pos], images, checkpoint_pos - ckpt_delta);
+            last_step_b = self.prefill_token_range(prompt_tokens[checkpoint_pos..], images, img_rope_base[0..images.len], vis_embs[0..images.len], true);
+        } else {
+            last_step_b = self.prefill_token_range(new_prompt, images, img_rope_base[0..images.len], vis_embs[0..images.len], true);
         }
         self.rope_pos = self.seq_pos - total_rope_delta;
 
@@ -1331,8 +2497,8 @@ pub const Engine = struct {
         // Sync device [kv_pos, rope_pos] before decode graph loop
         const cur_pos_pair = [2]i32{ @intCast(self.seq_pos), @intCast(self.rope_pos) };
         tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.pos_dev), @ptrCast(&cur_pos_pair), 8, self.stream));
-        if (self.use_graphs and !self.graphs_captured) {
-            self.capture_decode_graphs();
+        if (self.use_graphs and self.weights.mtp.loaded == 0) {
+            self.ensure_decode_graphs(self.state_parity);
         }
         // Kick off initial async Bank-A adaptation from prefill routing counts!
         self.dcache.adapt_from_counts(self.weights, self.live_counts_dev, self.stream, self.copy_stream);
@@ -1340,6 +2506,7 @@ pub const Engine = struct {
         // Decode loop!
         const t_dec_0 = tiger.clock_monotonic_ns();
         var gen: u32 = 0;
+        var last_adapt_gen: u32 = 0;
         while (gen < max_new_tokens) {
             stats.generated_tokens += 1;
             stats.last_token_id = next_tok;
@@ -1354,10 +2521,142 @@ pub const Engine = struct {
             self.cached_len += 1;
             self.lookup.push(next_tok);
 
-            // Dynamic online Bank-A adaptation: complete any finished async swap, and every 16 tokens promote hot misses!
+            // Dynamic online Bank-A adaptation: complete any finished async swap, and every >=16 tokens promote hot misses!
             self.dcache.poll_async_swaps(self.stream);
-            if ((gen & 15) == 0) {
+            if (gen - last_adapt_gen >= 16) {
+                last_adapt_gen = gen;
                 self.dcache.adapt_from_counts(self.weights, self.live_counts_dev, self.stream, self.copy_stream);
+            }
+
+            // Speculative decoding path: Prompt Lookup (0 VRAM) -> Native 1-Layer MTP!
+            const rem_gen = max_new_tokens - gen;
+            const rem_ctx = self.max_ctx - 1 - self.seq_pos;
+            const max_k: u32 = if (self.use_spec and rem_gen > 1 and rem_ctx >= 2)
+                @intCast(@min(decode_batch_max - 1, @min(rem_gen - 1, rem_ctx - 1)))
+            else
+                0;
+
+            var drafts: [decode_batch_max - 1]i32 = @splat(0);
+            var n_draft: u32 = 0;
+            var used_lookup = false;
+            var used_mtp = false;
+
+            if (max_k >= 1) {
+                if (self.use_lookup) {
+                    var k_try: u32 = max_k;
+                    while (k_try >= 1) : (k_try -= 1) {
+                        if (self.lookup.match(drafts[0..k_try])) {
+                            n_draft = k_try;
+                            used_lookup = true;
+                            break;
+                        }
+                    }
+                }
+                if (n_draft == 0 and self.mtp_draft_k > 0 and self.weights.mtp.loaded != 0) {
+                    const k_mtp = @min(self.mtp_draft_k, max_k);
+                    n_draft = self.mtp_draft_k_tokens(next_tok, drafts[0..k_mtp], stop_token_id);
+                    used_mtp = (n_draft > 0);
+                }
+            }
+
+            if (n_draft > 0) {
+                const B_ver: u32 = 1 + n_draft;
+                var verify_toks: [decode_batch_max]i32 = @splat(0);
+                verify_toks[0] = next_tok;
+                var di: u32 = 0;
+                while (di < n_draft) : (di += 1) verify_toks[1 + di] = drafts[di];
+
+                if (self.mtp_pending_refresh) {
+                    // Prompt Lookup matched instead of MTP: flush deferred MTP refresh before verify touches dec_bufs.hc_state!
+                    self.flush_mtp_pending_refresh();
+                }
+
+                const pre_seq: i32 = @intCast(self.seq_pos);
+                const pre_rope: i32 = @intCast(self.rope_pos);
+                self.forward_pass_step_verify(verify_toks[0..B_ver], pre_seq, pre_rope);
+
+                // Exact distribution-preserving verification:
+                // When use_graphs && inv_temp <= 0, greedy argmax already ran INSIDE verify_graph_post!
+                if (cfg.inv_temp <= 0.0) {
+                    if (!self.use_graphs) {
+                        cuda.q4_sample_logits(self.logits_f32, self.sample_cfg_dev, self.tok_out_dev, @intCast(B_ver), constants.vocab_size, self.stream);
+                    }
+                } else {
+                    var bi: u32 = 0;
+                    while (bi < B_ver) : (bi += 1) {
+                        var sc = cfg;
+                        sc.seed +%= @as(u64, gen + bi) *% 0x9E3779B97F4A7C15;
+                        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.sample_cfg_dev), @ptrCast(&sc), @sizeOf(cuda.CSampleConfig), self.stream));
+                        cuda.q4_sample_logits(
+                            self.logits_f32 + @as(usize, bi) * constants.vocab_size,
+                            self.sample_cfg_dev,
+                            self.tok_out_dev + bi,
+                            1,
+                            constants.vocab_size,
+                            self.stream,
+                        );
+                    }
+                }
+                var sampled: [decode_batch_max]i32 = @splat(0);
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(&sampled), @ptrCast(self.tok_out_dev), @as(usize, B_ver) * 4, self.stream));
+                tiger.assert_cuda(cuda.q4_cuda_stream_sync(self.stream.?));
+
+                var n_accept: u32 = 0;
+                while (n_accept < n_draft) : (n_accept += 1) {
+                    if (sampled[n_accept] != drafts[n_accept]) break;
+                    // Never commit tokens past a stop token!
+                    const d = drafts[n_accept];
+                    if (d == stop_token_id or d == constants.eos_token_id or d == constants.im_end_token_id) {
+                        n_accept += 1;
+                        break;
+                    }
+                }
+                const n_commit: u32 = n_accept + 1;
+                self.commit_verify_state(n_commit, B_ver, pre_seq, pre_rope, verify_toks[0..n_commit]);
+                if (self.weights.mtp.loaded != 0) {
+                    self.sync_mtp_after_verify(used_mtp, verify_toks[0..n_commit], n_accept);
+                }
+
+                self.seq_pos += n_commit;
+                self.rope_pos += n_commit;
+                const next_pos_pair = [2]i32{ @intCast(self.seq_pos), @intCast(self.rope_pos) };
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.pos_dev), @ptrCast(&next_pos_pair), 8, self.stream));
+
+                stats.spec_steps += 1;
+                stats.total_drafts += n_draft;
+                stats.total_accepted += n_accept;
+                if (used_lookup) stats.lookup_steps += 1;
+
+                // Emit all accepted draft tokens
+                var stopped = false;
+                var ai: u32 = 0;
+                while (ai < n_accept) : (ai += 1) {
+                    const dt = drafts[ai];
+                    stats.generated_tokens += 1;
+                    stats.last_token_id = dt;
+                    gen += 1;
+                    if (cb) |func| {
+                        if (!func(cb_ctx, dt)) {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    self.cached_tokens[self.cached_len] = dt;
+                    self.cached_len += 1;
+                    self.lookup.push(dt);
+                    if (dt == stop_token_id or dt == constants.eos_token_id or dt == constants.im_end_token_id or gen >= max_new_tokens) {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if (stopped) break;
+                next_tok = sampled[n_accept];
+                continue;
+            }
+
+            // Flush any deferred MTP refresh before single-token fallback step!
+            if (self.mtp_pending_refresh) {
+                self.flush_mtp_pending_refresh();
             }
 
             // Bump RNG seed each step for stochastic sampling
@@ -1369,17 +2668,18 @@ pub const Engine = struct {
 
             // Single-token decode step: split CUDA Graphs (Embed+L0 | PLE wait | L1..39+Sample+pos++)
             const tok_arr = [1]i32{next_tok};
-            if (self.graphs_captured) {
+            if (self.use_graphs and self.weights.mtp.loaded == 0) {
+                self.ensure_decode_graphs(self.state_parity);
                 if (self.use_cpu_moe) cuda.q4_cpu_moe_kick();
                 if (self.weights.ple_enabled) {
                     cuda.qwen4_ple_prefetch_start(&tok_arr, 1, &self.ple_prev_ctx, 1, self.ple_host_f16.?);
                 }
                 tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.tok_in_dev), @ptrCast(&tok_arr), 4, self.stream));
-                tiger.assert_cuda(cuda.q4_cuda_graph_launch(self.graph_pre_exec.?, self.stream.?));
+                tiger.assert_cuda(cuda.q4_cuda_graph_launch(self.graph_pre_exec[self.state_parity].?, self.stream.?));
                 if (self.weights.ple_enabled) {
                     cuda.qwen4_ple_prefetch_wait();
                 }
-                tiger.assert_cuda(cuda.q4_cuda_graph_launch(self.graph_post_exec.?, self.stream.?));
+                tiger.assert_cuda(cuda.q4_cuda_graph_launch(self.graph_post_exec[self.state_parity].?, self.stream.?));
                 self.seq_pos += 1;
                 self.rope_pos += 1;
             } else {
@@ -1394,6 +2694,14 @@ pub const Engine = struct {
 
         const t_dec_1 = tiger.clock_monotonic_ns();
         stats.decode_ms = @as(f64, @floatFromInt(t_dec_1 - t_dec_0)) / 1e6;
+
+        // Snapshot finished multi-turn prefix into RAM/disk PrefixStore (zero overhead for short prompts < 256!)
+        if (self.mtp_pending_refresh) {
+            self.flush_mtp_pending_refresh();
+        }
+        if (self.prefix_store.enabled and self.seq_pos >= 256 and self.cached_len == self.seq_pos) {
+            self.save_prefix_snapshot(self.cached_tokens[0..self.seq_pos], images, self.rope_pos);
+        }
         return stats;
     }
 };

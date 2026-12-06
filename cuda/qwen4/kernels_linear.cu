@@ -352,6 +352,74 @@ linear_bf16_k(
     }
 }
 
+// Split-K BF16 GEMV for small-N matrices (N <= 256, K >= 1024):
+//   - ROWS_PER_CTA == 1 (N <= 48: GDN in_proj_a/b [32,2048], shared_s_gate [1,2048]): 4 warps/row, 32 CTAs instead of 8!
+//   - ROWS_PER_CTA == 2 (48 < N <= 256: MoE router [256,2048]): 2 warps/row, 128 CTAs (5.3 waves) instead of 64 (2.7 waves)!
+template <int B_CONST, bool ADD_RES, int ROWS_PER_CTA>
+__global__ void __launch_bounds__(128)
+linear_bf16_split_k(
+    const __nv_bfloat16* __restrict__ w_data,
+    const __half* __restrict__ x_h,
+    float* __restrict__ y,
+    int N, int K
+) {
+    constexpr int WARPS_PER_ROW = 4 / ROWS_PER_CTA;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r_local = warp / WARPS_PER_ROW;
+    const int k_split = warp % WARPS_PER_ROW;
+    const int row = blockIdx.x * ROWS_PER_CTA + r_local;
+    if (row >= N) return;
+
+    const uint4* w_row = reinterpret_cast<const uint4*>(w_data + (size_t)row * K);
+    const int n_vec8 = K >> 3;
+    const int stride = WARPS_PER_ROW * 32;
+
+    float acc[B_CONST];
+    #pragma unroll
+    for (int b = 0; b < B_CONST; ++b) acc[b] = 0.0f;
+
+    for (int v = k_split * 32 + lane; v < n_vec8; v += stride) {
+        uint4 wv = __ldg(w_row + v);
+        const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        float2 wf0 = __bfloat1622float2(wb[0]);
+        float2 wf1 = __bfloat1622float2(wb[1]);
+        float2 wf2 = __bfloat1622float2(wb[2]);
+        float2 wf3 = __bfloat1622float2(wb[3]);
+        int koff = v << 3;
+        #pragma unroll
+        for (int b = 0; b < B_CONST; ++b) {
+            uint4 xv = __ldg(reinterpret_cast<const uint4*>(x_h + (size_t)b * K + koff));
+            const __half2* xb = reinterpret_cast<const __half2*>(&xv);
+            float2 xf0 = __half22float2(xb[0]);
+            float2 xf1 = __half22float2(xb[1]);
+            float2 xf2 = __half22float2(xb[2]);
+            float2 xf3 = __half22float2(xb[3]);
+            acc[b] = fmaf(wf0.x, xf0.x, fmaf(wf0.y, xf0.y, acc[b]));
+            acc[b] = fmaf(wf1.x, xf1.x, fmaf(wf1.y, xf1.y, acc[b]));
+            acc[b] = fmaf(wf2.x, xf2.x, fmaf(wf2.y, xf2.y, acc[b]));
+            acc[b] = fmaf(wf3.x, xf3.x, fmaf(wf3.y, xf3.y, acc[b]));
+        }
+    }
+
+    __shared__ float sm[ROWS_PER_CTA][B_CONST][WARPS_PER_ROW];
+    #pragma unroll
+    for (int b = 0; b < B_CONST; ++b) {
+        float ws = warp_sum(acc[b]);
+        if (lane == 0) sm[r_local][b][k_split] = ws;
+    }
+    __syncthreads();
+
+    if (k_split == 0 && lane < B_CONST) {
+        int b = lane;
+        float s = sm[r_local][b][0];
+        #pragma unroll
+        for (int w = 1; w < WARPS_PER_ROW; ++w) s += sm[r_local][b][w];
+        if constexpr (ADD_RES) y[(size_t)b * N + row] += s;
+        else                   y[(size_t)b * N + row] = s;
+    }
+}
+
 // ---- Dequantization to FP16 for cuBLAS Prefill GEMM (B > 8) ----
 
 __global__ void dequant_nvfp4_to_f16_k(
@@ -557,6 +625,7 @@ sample_vocab_stage2_k(
     constexpr int KMAX = 64;
     const float top_p = cfg->top_p;
     const int top_k = cfg->top_k;
+    const float min_p = cfg->min_p;
     int eff_k = (top_k > 0 && top_k < KMAX) ? top_k : KMAX;
 
     __shared__ float pv[POOL_N];
@@ -616,6 +685,7 @@ sample_vocab_stage2_k(
         for (int k = 0; k < eff_k; ++k) {
             if (cand_i[k] < 0) break;
             float p = __expf((cand_v[k] - gmax) * inv_temp);
+            if (k > 0 && min_p > 0.0f && p < min_p) break;
             cand_v[k] = p;
             sum += p;
             n_valid++;
@@ -661,9 +731,18 @@ void launch_gemv_dispatch(
         linear_fp8_k<B_CONST, ADD_RES><<<grid, 128, 0, stream>>>(
             reinterpret_cast<const uint8_t*>(w->data), w->row_scales, x_h, y_f32, N, K);
     } else {
-        int grid = (N + 3) / 4;
-        linear_bf16_k<B_CONST, ADD_RES><<<grid, 128, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(w->data), x_h, y_f32, N, K);
+        if (N <= 48 && K >= 1024) {
+            linear_bf16_split_k<B_CONST, ADD_RES, 1><<<N, 128, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(w->data), x_h, y_f32, N, K);
+        } else if (N <= 256 && K >= 1024) {
+            int grid = (N + 1) / 2;
+            linear_bf16_split_k<B_CONST, ADD_RES, 2><<<grid, 128, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(w->data), x_h, y_f32, N, K);
+        } else {
+            int grid = (N + 3) / 4;
+            linear_bf16_k<B_CONST, ADD_RES><<<grid, 128, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(w->data), x_h, y_f32, N, K);
+        }
     }
 }
 
