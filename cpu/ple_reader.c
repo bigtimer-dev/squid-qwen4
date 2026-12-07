@@ -25,8 +25,8 @@ static int g_prefill_threads = 4;
 static int64_t* g_cache_tag = NULL;
 static uint16_t* g_cache_val = NULL; // [PLE_CACHE_SLOTS * 128]
 
-// 4-thread parallel reader pool for decode (drives NVMe queue depth 4+ -> 4x lower latency!)
-#define PLE_DEC_WORKERS 4
+// 8-thread parallel reader pool for decode (drives NVMe queue depth 8 -> 2x lower B=8 PLE latency!)
+#define PLE_DEC_WORKERS 8
 static pthread_t g_dec_th[PLE_DEC_WORKERS];
 static int g_dec_running = 0;
 static _Atomic int g_dec_stop = 0;
@@ -228,7 +228,7 @@ static void ple_pin_cpu(int cpu) {
 
 static void* ple_dec_worker_loop(void* argp) {
     const int tid = (int)(intptr_t)argp;
-    ple_pin_cpu(9 + tid); // CPUs 9..12: never contend with cpu_moe on CPUs 0..7!
+    ple_pin_cpu(8 + tid); // CPUs 8..15: never contend with cpu_moe on CPUs 0..7!
     uint32_t seen = 0;
     while (!atomic_load_explicit(&g_dec_stop, memory_order_relaxed)) {
         uint32_t g;

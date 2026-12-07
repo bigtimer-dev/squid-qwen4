@@ -6,3 +6,4 @@ zig-out/
 __pycache__/
 *.pyc
 tools/eval/results_*.jsonl
+tools/loop4hc/train_mtp_adapter

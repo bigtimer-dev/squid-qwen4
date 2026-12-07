@@ -65,6 +65,24 @@ __device__ __forceinline__ void cvt_e2m1x8_to_half2x4(
 #endif
 }
 
+__device__ __forceinline__ uint32_t cvt_e2m1x2_to_half2_u32(uint32_t byte) {
+#if Q4_HAS_HW_E2M1_CVT
+    uint32_t out;
+    asm("{ .reg .b8 b0;\n"
+        "  cvt.u8.u32 b0, %1;\n"
+        "  cvt.rn.f16x2.e2m1x2 %0, b0; }\n"
+        : "=r"(out) : "r"(byte));
+    return out;
+#else
+    uint32_t n0 = byte & 7u;
+    uint32_t n1 = (byte >> 4) & 7u;
+    uint32_t sel = (n0 << 4) | (n1 << 12);
+    uint32_t out;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(0x3E3C3800u), "r"(0x46444240u), "r"(sel));
+    return out | ((byte & 0x08u) << 12) | ((byte & 0x80u) << 24);
+#endif
+}
+
 __device__ __forceinline__ __half2 cvt_e4m3x2_to_half2(uint16_t packed) {
     uint32_t out;
 #if __CUDA_ARCH__ >= 890

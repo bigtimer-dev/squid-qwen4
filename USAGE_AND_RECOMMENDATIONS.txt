@@ -29,51 +29,52 @@ Supported checkpoints:
 1. RECOMMENDED PRESETS (also selectable in SquidCtl)
 --------------------------------------------------------------------------------
 
-A) DAILY DRIVER — 128K VRAM Q4 KV + NVFP4 + Host-MoE MTP + Prompt Lookup (Recommended)
+A) DAILY DRIVER — 128K VRAM Q4 KV + NVFP4 + DFlash 2 + Prompt Lookup (Recommended)
    Best all-around speed and accuracy up to 128K context on 8 GB VRAM.
    Keeps all 10 QSA layers' 128K Q4 KV directly in VRAM (only 680 MiB!), runs
-   Qwen4's native 1-layer MTP drafter with host-resident NVFP4 experts (+433 MiB
-   pinned RAM, reclaiming +432 MiB VRAM for target experts!) + pruned 98K draft
-   vocab + zero-VRAM Prompt Lookup, caches 3,129 hottest experts across all 40
-   layers (327 dynamic Bank-A + 2,802 persistent Bank-B seeded from the 6-domain
-   routing prior), uses B=2048 disjoint-aliased prefill + 64-slot ring-buffered
-   PCIe MoE + Tensor Core QSA indexer/attention (~1,102–1,193 tok/s prefill!),
-   and enables the 2 GiB RAM PrefixStore (27x multi-turn TTFT).
+   RadixArk's DFlash 2 block-8 diffusion drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`,
+   only 159 MiB VRAM in NVFP4 + 242.5 MiB pinned host codebooks, pruned 98K draft
+   vocab, confidence-gated adaptive {2, 7} verify width; falls back to native
+   host-MoE MTP if checkpoint absent) + zero-VRAM Prompt Lookup, caches 3,095
+   hottest experts across all 40 layers (327 dynamic Bank-A + 2,768 persistent
+   Bank-B seeded from the 6-domain routing prior), uses B=2048 disjoint-aliased
+   prefill + 64-slot ring-buffered PCIe MoE + Tensor Core QSA indexer/attention
+   (~1,141–1,193 tok/s prefill!), and enables the 2 GiB RAM PrefixStore (27x TTFT).
 
    Stock Qwen4-35B-A3B (via launcher / SquidCtl):
      MODEL=qwen4 QWEN4_MODE=nvfp4 QWEN4_KV=q4 QWEN4_EFFORT=high \
+     QWEN4_DFLASH2=1 QWEN4_DFLASH2_MODE=nvfp4 QWEN4_DFLASH2_VOCAB=98304 \
      QWEN4_MTP=1 QWEN4_MTP_VOCAB=98304 QWEN4_LOOKUP=1 QWEN4_PREFIX_RAM_MB=2048 \
      QWEN4_TEMP=1.00 QWEN4_TOP_P=0.95 QWEN4_MIN_P=0.00 QWEN4_TOP_K=20 \
      QWEN4_BASIN=0 QWEN4_VRAM_LAYERS=0 CTX=131072 ~/Work/models/run-squid.sh
 
    OBLITERATED Qwen4-35B-A3B (recommended verified sampling: T=0.70, min_p=0.08, top_k=0):
      MODEL=qwen4-obliterated QWEN4_MODE=nvfp4 QWEN4_KV=q4 QWEN4_EFFORT=high \
+     QWEN4_DFLASH2=1 QWEN4_DFLASH2_MODE=nvfp4 QWEN4_DFLASH2_VOCAB=98304 \
      QWEN4_MTP=1 QWEN4_MTP_VOCAB=98304 QWEN4_LOOKUP=1 QWEN4_PREFIX_RAM_MB=2048 \
      QWEN4_TEMP=0.70 QWEN4_TOP_P=0.95 QWEN4_MIN_P=0.08 QWEN4_TOP_K=0 \
      QWEN4_BASIN=0 QWEN4_VRAM_LAYERS=0 CTX=131072 ~/Work/models/run-squid.sh
 
    Direct binary command:
      SQUID_CPU_MOE=1 SQUID_CPU_MOE_KEEPALIVE=20 SQUID_QWEN4_VRAM_LAYERS=0 \
-     ./zig-out/bin/squid-qwen4 serve ~/Work/models/qwen4-35b-a3b-obliterated-squid \
+     ./zig-out/bin/squid-qwen4 serve ~/Work/models/qwen4-35b-a3b-squid \
        --mode nvfp4 --kv q4 --ctx 131072 --effort high \
-       --mtp 1 --mtp-vocab 98304 --lookup \
-       --temp 0.70 --top-p 0.95 --min-p 0.08 --top-k 0 \
+       --dflash2 ~/Work/models/qwen4-35b-a3b-dflash2 --dflash2-mode nvfp4 --dflash2-vocab 98304 --lookup \
        --prior tools/decode-cache/qwen4-35b-a3b-routing-prior.bin \
        --host 127.0.0.1 --port 8080
 
-   Measured (RTX 4060 Laptop 8 GB, post Session 2 hill-climb 2026-12-06):
-     - Warm load time: ~19.2–20.4 s (1.33 GiB dense VRAM + 1.46 GiB runtime/KV + 3,129 cached experts = 126 MiB free)
-       First run per checkpoint creates `qwen4-dense-nvfp4-mtphost.cache` (1.4 GiB) + `qwen4-mtp-experts-nvfp4.cache` (433 MiB)
-       in ~25 s; all subsequent launches hit disk cache in ~19–20 s.
-     - Pinned RAM: 17.30 GiB experts (40 target + 1 MTP layer) + 0.95 GiB embed (2 MiB THP)
-     - Short decode (6-prompt unseen median, `--mtp 1 --mtp-vocab 98304 --lookup`): 99.70–100.10 tok/s (peak 104.0–106.1 tok/s)
-     - Short decode (no-spec baseline, `--mtp 0`): 71.45 tok/s median; short prefill median: 189–212 ms
-     - OBLITERATED verified (`--mtp 1 --mtp-vocab 98304 --lookup`):
-         * 100.88 tok/s (`effort=off`, greedy Rust code, 96.3% acc, dl=1.96)
-         *  90.94 tok/s (`effort=low`, stochastic `T=0.70, min_p=0.08, top_k=0`, 72.8% acc, dl=1.73)
-         * 16,736-token dual-needle (35% & 80% depth): 2/2 exact PASS @ 1,029.7 tok/s prefill (16.25 s), 92.3% acc
-     - Long-context decode (`1K -> 64K`, `--mtp 1 --mtp-vocab 98304`): 77.33 / 79.31 / 77.77 / 80.97 tok/s (flat ~78–81 tok/s!)
-     - Long-context prefill (`1K -> 64K`, B=2048 + TC QSA + 64-slot ring): 646.9 / 1,192.8 / 1,132.3 / 1,101.8 tok/s (64K in 59.5 s!)
+   Measured (RTX 4060 Laptop 8 GB, DFlash 2 qualification 2026-12-07):
+     - Warm load time: ~19–20 s (DFlash 2 NVFP4 cache loads in 0.17–0.21 s; 159.2 MiB DFlash 2 VRAM + 3,095 cached experts = 126 MiB free)
+       First DFlash 2 launch writes `qwen4-dflash2-nvfp4.cache` inside the DFlash 2 dir; saves 242 MiB host RAM vs host-MoE MTP!
+     - DFlash 2 short decode (`--dflash2 --dflash2-mode nvfp4 --dflash2-vocab 98304 --lookup`, adaptive `{2, 7}`, TC NVFP4 dense + GPU MoE):
+         * Warm GSM8K Math (`effort=high`): 147.0–164.9 tok/s (peak 174.9 tok/s, +58–77% vs MTP 1's 93.09 tok/s; exact BF16 AL=5.86)
+         * Warm TypeScript CRUD Code (`effort=off`): 120.3–128.5 tok/s (up to 139.0 tok/s, +28–48% vs MTP 1's 93.85 tok/s)
+         * Open-ended prose (`effort=off`): 84.83+ tok/s (+68% vs fixed K=7's 50.57 tok/s)
+         * OBLITERATED (`effort=high`, stochastic `T=0.70, min_p=0.08, top_k=0`): 106.2–108.5 tok/s (lossless verification)
+     - DFlash 2 long-context decode (`1K -> 64K`, `--ctx 131072`): 68.46 / 139.64 / 140.36 / 138.86 tok/s (+72–80% vs MTP 1 @ 8K–64K!)
+     - Long-context prefill (`1K -> 64K`, B=2048 + TC QSA + 64-slot ring): 659.6 / 1,231.1 / 1,182.1 / 1,154.2 tok/s (64K in 56.8 s!)
+     - Fallback Host-MoE MTP (`--mtp 1 --mtp-vocab 98304 --lookup`): 99.7–100.1 tok/s short median (peak 106.1 tok/s), 77–81 tok/s @ 8K–64K
+     - No-spec baseline (`--mtp 0`): 71.45 tok/s median; short prefill median: 189–212 ms
      - 121,716-token (93% of 128K ctx, `--mtp 1`): 1,041.9 tok/s prefill (116.8 s), 67.30 tok/s decode (85.3% acc)
      - 106,358-token dual-needle-in-a-haystack (35% & 80% depth, `--mtp 1`): 2/2 exact PASS @ 69.90 tok/s decode (92.3% acc)
      - Multi-turn PrefixStore (2,335-tok system prompt): cold 4,689.2 ms -> RAM hit 166.3–172.1 ms (27x–28x) -> disk restore 660.9 ms (7.1x, bit-exact)
@@ -154,6 +155,11 @@ CLI flags (`squid-qwen4 serve <packed_model_dir>`):
   --ctx <N>                      Max context tokens (default: 65536; 131072 recommended)
   --max-tokens <N>               Default max completion tokens (default: 16384 in serve)
   --effort <xhigh|high|low|off>  Default Qwen4 reasoning effort (default: high)
+  --dflash2 <DIR>                Enable DFlash 2 block-8 drafter (RadixArk/Qwen4-35B-A3B-Dflash2; overrides --mtp)
+  --dflash2-mode <nvfp4|fp8|exact> DFlash 2 draft weight precision (default: nvfp4 = 159 MiB VRAM total)
+  --dflash2-vocab <N>            Pruned DFlash 2 draft LM-head vocab rows (default: 98304; 0 = full 248320)
+  --dflash2-k <1..7>             Max DFlash 2 draft tokens per step (default: 7)
+  --dflash2-no-adaptive          Disable confidence-gated adaptive {2, 7} verify width (always verify K)
   --mtp [K]                      Native 1-layer host-MoE MTP speculative decoding (1 recommended; 0 = off)
   --mtp-vocab <N>                Pruned MTP draft LM-head vocab rows (default: 98304; 0 = full 248320)
   --lookup                       Enable zero-VRAM Prompt Lookup n-gram speculative decoding (stacks with MTP)
@@ -173,6 +179,10 @@ CLI flags (`squid-qwen4 serve <packed_model_dir>`):
 
 Environment variables:
   MODEL=qwen4|qwen4-obliterated  Select stock or OBLITERATED checkpoint in run-squid.sh / run-qwen4.sh / SquidCtl
+  QWEN4_DFLASH2=1                Enable DFlash 2 block-8 speculative decoding in launchers / SquidCtl (auto-fallback to MTP if dir absent)
+  QWEN4_DFLASH2_MODE=nvfp4       DFlash 2 weight precision in launchers / SquidCtl (nvfp4 | fp8 | exact)
+  QWEN4_DFLASH2_VOCAB=98304      Pruned DFlash 2 draft LM-head vocab rows in launchers / SquidCtl
+  QWEN4_DFLASH2_DIR=<DIR>        Path to RadixArk/Qwen4-35B-A3B-Dflash2 checkpoint (default: ~/Work/models/qwen4-35b-a3b-dflash2)
   QWEN4_MTP=1                    Default MTP draft depth in launchers / SquidCtl (1 recommended; 0 = off)
   QWEN4_MTP_VOCAB=98304          Pruned MTP draft LM-head vocab rows in launchers / SquidCtl
   QWEN4_LOOKUP=1                 Enable Prompt Lookup n-gram speculation in launchers / SquidCtl
@@ -202,14 +212,15 @@ Environment variables:
 3. HARDWARE & OPERATING RECOMMENDATIONS
 --------------------------------------------------------------------------------
 
-1. ALWAYS use Host-MoE MTP + Prompt Lookup (`--mtp 1 --mtp-vocab 98304 --lookup`):
-   - Native 1-layer MTP lifts unseen decode from `71.45` to `99.7–100.1 tok/s` (+40%)
-     and lifts 64K long-context decode from `58.8` to `76.2–77.9 tok/s` (+30%), with
-     exact mathematically lossless output distribution.
-   - Keeping MTP experts in pinned host RAM (default) frees `+432 MiB` VRAM for
-     `+256` persistent target Bank-B experts (`3,129` total cached).
-   - Works identically on BOTH `Qwen4-35B-A3B` and `Qwen4-35B-A3B OBLITERATED`
-     (all 31 `mtp.*` tensors are preserved in the OBLITERATED checkpoint).
+1. ALWAYS use DFlash 2 (`--dflash2`, recommended) or Host-MoE MTP (`--mtp 1`) + Prompt Lookup (`--lookup`):
+   - **DFlash 2 (`RadixArk/Qwen4-35B-A3B-Dflash2`, `--dflash2-mode nvfp4 --dflash2-vocab 98304`)** lifts
+     math & code decode to **`128–165 tok/s`** (`+37–77%` vs MTP 1, peak `174.9 tok/s`) and **`8K–64K` long-context decode to `139–140 tok/s`**
+     (`+72–80%` vs MTP 1), while costing only **`159 MiB` VRAM** (`3,095` cached experts) and using `242 MiB` LESS
+     host RAM than host-MoE MTP. Confidence-gated adaptive `{2, 7}` verification automatically protects open-ended
+     prose (`84.8+ tok/s`, `+68%` over fixed `K=7`) and stochastic sampling (`106–109 tok/s` on OBLITERATED).
+   - **Host-MoE MTP (`--mtp 1 --mtp-vocab 98304`)** requires no extra download and still lifts unseen decode from
+     `71.45` to `99.7–100.1 tok/s` (`+40%`) and `64K` decode to `78–81 tok/s`, with exact mathematically lossless output.
+   - Both drafters work identically on BOTH `Qwen4-35B-A3B` and `Qwen4-35B-A3B OBLITERATED`.
 2. ALWAYS use Global Top-K (`SQUID_QWEN4_VRAM_LAYERS=0`) with the routing prior:
    With a multi-domain prior + online Bank-A EWMA adaptation, global top-3,129 experts
    across all 40 layers cover ~80–94% of active routing vs ~62% for pinning 10–12 whole

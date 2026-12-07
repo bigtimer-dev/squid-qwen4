@@ -63,6 +63,8 @@ pub fn build(b: *std.Build) void {
         .{ .src = "cuda/qwen4/kernels_qsa.cu", .obj = "q4_kernels_qsa.o" },
         .{ .src = "cuda/qwen4/kernels_moe.cu", .obj = "q4_kernels_moe.o" },
         .{ .src = "cuda/qwen4/kernels_vision.cu", .obj = "q4_kernels_vision.o" },
+        .{ .src = "cuda/qwen4/kernels_loop4hc.cu", .obj = "q4_kernels_loop4hc.o" },
+        .{ .src = "cuda/qwen4/kernels_dflash2.cu", .obj = "q4_kernels_dflash2.o" },
         .{ .src = "cuda/qwen4/cuda_abi.cu", .obj = "q4_cuda_abi.o" },
     };
     for (q4_cuda_sources) |cu| {

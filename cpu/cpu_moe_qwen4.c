@@ -619,6 +619,8 @@ static _Atomic int g_done_cnt = 0;
 static _Atomic int g_up_next = 0;
 static _Atomic int g_down_next = 0;
 static _Atomic int g_phase1_done = 0;
+static _Atomic int g_phase2_done = 0;
+static _Atomic int g_quant_done = 0;
 
 // Shared request working state (filled by thread 0 before bumping g_gen)
 static int g_cur_layer = 0;
@@ -672,6 +674,7 @@ static _Atomic int g_workers_asleep = 0;
 static pthread_t g_keepalive_thread;
 static int g_keepalive_running = 0;
 static _Atomic int g_keepalive_active = 0;
+static _Atomic int g_keepalive_pause = 0;
 static int g_keepalive_gbps = 0;
 
 static uint64_t mono_ns(void) {
@@ -700,7 +703,8 @@ static void* keepalive_loop(void* unused) {
     const size_t chunk = 2 * 1024 * 1024;
     const uint64_t target_ns = (g_keepalive_gbps > 0) ? (uint64_t)((double)chunk / ((double)g_keepalive_gbps)) : 100000ull;
     while (!atomic_load_explicit(&g_stop, memory_order_relaxed)) {
-        if (!atomic_load_explicit(&g_keepalive_active, memory_order_relaxed)) {
+        if (!atomic_load_explicit(&g_keepalive_active, memory_order_relaxed) ||
+            atomic_load_explicit(&g_keepalive_pause, memory_order_relaxed)) {
             usleep(2000);
             continue;
         }
@@ -782,21 +786,30 @@ static void worker_exec(int tid) {
         }
     }
 
-    // Barrier after Phase 1
+    // Barrier after Phase 1 -> parallel AQ512 quantization across all workers!
     if (atomic_fetch_add_explicit(&g_phase1_done, 1, memory_order_acq_rel) == g_n_threads - 1) {
-        if (g_have_vnni) {
-            for (int j = 0; j < n_jobs; ++j) quant_a512_f32(g_act[j], &g_aq[j]);
+        atomic_store_explicit(&g_quant_done, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_down_next, -2, memory_order_release);
+    } else {
+        while (atomic_load_explicit(&g_down_next, memory_order_acquire) == -1) {
+            _mm_pause();
         }
+    }
+    if (g_have_vnni) {
+        for (int j = tid; j < n_jobs; j += g_n_threads) {
+            quant_a512_f32(g_act[j], &g_aq[j]);
+        }
+    }
+    // Zero thread-local partial output while other workers finish quant_a512_f32!
+    for (int t = 0; t < n_tok; ++t) {
+        memset(g_y_partial[tid][t], 0, HIDDEN * sizeof(float));
+    }
+    if (atomic_fetch_add_explicit(&g_quant_done, 1, memory_order_acq_rel) == g_n_threads - 1) {
         atomic_store_explicit(&g_down_next, 0, memory_order_release);
     } else {
         while (atomic_load_explicit(&g_down_next, memory_order_acquire) < 0) {
             _mm_pause();
         }
-    }
-
-    // Zero thread-local partial output
-    for (int t = 0; t < n_tok; ++t) {
-        memset(g_y_partial[tid][t], 0, HIDDEN * sizeof(float));
     }
 
     // Phase 2: Down projection across deduplicated expert groups (16 tiles/unique expert!)
@@ -825,6 +838,27 @@ static void worker_exec(int tid) {
                 for (int r = r0; r < r0 + DOWN_TILE; ++r) {
                     float v = row_dot_scalar(w2_c + (size_t)r * (INTER / 2), w2_s + (size_t)r * (INTER / 16), g_act[j], INTER);
                     g_y_partial[tid][tok][r] += wscale * v;
+                }
+            }
+        }
+    }
+
+    // Barrier after Phase 2 -> parallel reduction across B tokens (1 token per core for B <= g_n_threads!)
+    if (g_sh->mode == Q4_CPU_MOE_MODE_MULTI && n_tok > 1) {
+        atomic_fetch_add_explicit(&g_phase2_done, 1, memory_order_acq_rel);
+        while (atomic_load_explicit(&g_phase2_done, memory_order_acquire) < g_n_threads) {
+            _mm_pause();
+        }
+        for (int t = tid; t < n_tok; t += g_n_threads) {
+            if (g_sh->mt_mask[t] == 0) continue;
+            float* dst = g_sh->mt_y[t];
+            if (g_have_vnni) {
+                reduce_partials_avx512(dst, t, g_n_threads);
+            } else {
+                memcpy(dst, g_y_partial[0][t], HIDDEN * sizeof(float));
+                for (int w = 1; w < g_n_threads; ++w) {
+                    const float* src = g_y_partial[w][t];
+                    for (int k = 0; k < HIDDEN; ++k) dst[k] += src[k];
                 }
             }
         }
@@ -959,12 +993,25 @@ static void* worker_loop(void* argp) {
                     grp->weights[0] = g_jobs[j].weight;
                 }
             }
+            // Sort descending by n_toks so heaviest multi-token groups start first for tight tail load balance!
+            for (int a = 1; a < n_groups; ++a) {
+                ExpertGroup key = g_groups[a];
+                int b = a - 1;
+                while (b >= 0 && g_groups[b].n_toks < key.n_toks) {
+                    g_groups[b + 1] = g_groups[b];
+                    --b;
+                }
+                g_groups[b + 1] = key;
+            }
         }
         g_cur_n_groups = n_groups;
+        atomic_store_explicit(&g_keepalive_pause, (g_cur_n_tok > 1) ? 1 : 0, memory_order_relaxed);
 
         if (n_jobs > 0) {
             atomic_store_explicit(&g_up_next, 0, memory_order_relaxed);
             atomic_store_explicit(&g_phase1_done, 0, memory_order_relaxed);
+            atomic_store_explicit(&g_phase2_done, 0, memory_order_relaxed);
+            atomic_store_explicit(&g_quant_done, 0, memory_order_relaxed);
             atomic_store_explicit(&g_down_next, -1, memory_order_relaxed);
             atomic_store_explicit(&g_done_cnt, 0, memory_order_relaxed);
 
@@ -983,17 +1030,16 @@ static void* worker_loop(void* argp) {
                 _mm_pause();
             }
 
-            // Reduce partial outputs into g_sh->y or g_sh->mt_y (single-write AVX-512 when available!)
+            // Reduce partial outputs into g_sh->y (multi-token n_tok > 1 already reduced in parallel inside worker_exec!)
             if (g_sh->mode == Q4_CPU_MOE_MODE_MULTI) {
-                for (int t = 0; t < g_cur_n_tok; ++t) {
-                    if (g_sh->mt_mask[t] == 0) continue;
-                    float* dst = g_sh->mt_y[t];
+                if (g_cur_n_tok == 1 && g_sh->mt_mask[0] != 0) {
+                    float* dst = g_sh->mt_y[0];
                     if (g_have_vnni) {
-                        reduce_partials_avx512(dst, t, g_n_threads);
+                        reduce_partials_avx512(dst, 0, g_n_threads);
                     } else {
-                        memcpy(dst, g_y_partial[0][t], HIDDEN * sizeof(float));
+                        memcpy(dst, g_y_partial[0][0], HIDDEN * sizeof(float));
                         for (int w = 1; w < g_n_threads; ++w) {
-                            const float* src = g_y_partial[w][t];
+                            const float* src = g_y_partial[w][0];
                             for (int k = 0; k < HIDDEN; ++k) dst[k] += src[k];
                         }
                     }

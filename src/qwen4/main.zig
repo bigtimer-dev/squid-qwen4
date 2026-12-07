@@ -2,7 +2,9 @@
 const std = @import("std");
 const constants = @import("constants.zig");
 const cuda = @import("cuda.zig");
+const dflash2_mod = @import("dflash2.zig");
 const engine_mod = @import("engine.zig");
+const loop4hc_mod = @import("loop4hc.zig");
 const server_mod = @import("server.zig");
 const tiger = @import("../tiger.zig");
 const tokenizer_mod = @import("tokenizer.zig");
@@ -48,6 +50,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var use_lookup: bool = false;
     var enable_ple: bool = true;
     var raw_prompt: bool = false;
+    var loop_cfg: loop4hc_mod.Loop4HCConfig = .{};
+    var dflash2_cfg: dflash2_mod.DFlash2Config = .{};
+    var dflash2_mode_str: []const u8 = "nvfp4";
     var image_paths: [vision_mod.images_per_request_max][]const u8 = @splat("");
     var image_count: usize = 0;
 
@@ -103,6 +108,47 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         else if (std.mem.eql(u8, a, "--no-lookup")) { use_lookup = false; }
         else if (std.mem.eql(u8, a, "--no-ple")) { enable_ple = false; }
         else if (std.mem.eql(u8, a, "--raw")) { raw_prompt = true; }
+        else if (std.mem.eql(u8, a, "--loop4hc") and i + 1 < argv.len) {
+            i += 1;
+            loop_cfg.ckpt_path = std.mem.span(argv[i]);
+            if (loop_cfg.num_passes <= 1) loop_cfg.num_passes = 3;
+        }
+        else if (std.mem.eql(u8, a, "--loop-passes") and i + 1 < argv.len) {
+            i += 1;
+            const p = std.fmt.parseInt(u32, std.mem.span(argv[i]), 10) catch 3;
+            loop_cfg.num_passes = @min(@max(p, 1), loop4hc_mod.max_passes);
+        }
+        else if (std.mem.eql(u8, a, "--loop-prompt-split")) { loop_cfg.prompt_split = true; }
+        else if (std.mem.eql(u8, a, "--loop-uniform")) { loop_cfg.prompt_split = false; }
+        else if (std.mem.eql(u8, a, "--loop-cd") and i + 1 < argv.len) {
+            i += 1;
+            loop_cfg.cd_omega = std.fmt.parseFloat(f32, std.mem.span(argv[i])) catch 0.0;
+        }
+        else if (std.mem.eql(u8, a, "--loop-mtp-adapter") and i + 1 < argv.len) {
+            i += 1;
+            loop_cfg.mtp_adapter_path = std.mem.span(argv[i]);
+        }
+        else if (std.mem.eql(u8, a, "--dflash2") and i + 1 < argv.len) {
+            i += 1;
+            dflash2_cfg.dir = std.mem.span(argv[i]);
+        }
+        else if (std.mem.eql(u8, a, "--dflash2-mode") and i + 1 < argv.len) {
+            i += 1;
+            dflash2_mode_str = std.mem.span(argv[i]);
+        }
+        else if (std.mem.eql(u8, a, "--dflash2-vocab") and i + 1 < argv.len) {
+            i += 1;
+            dflash2_cfg.lm_vocab = std.fmt.parseInt(u32, std.mem.span(argv[i]), 10) catch constants.vocab_size;
+        }
+        else if (std.mem.eql(u8, a, "--dflash2-k") and i + 1 < argv.len) {
+            i += 1;
+            const dk = std.fmt.parseInt(u32, std.mem.span(argv[i]), 10) catch dflash2_mod.gamma;
+            dflash2_cfg.max_draft_k = @min(@max(dk, 1), dflash2_mod.gamma);
+            dflash2_cfg.adaptive_k = false;
+        }
+        else if (std.mem.eql(u8, a, "--dflash2-no-adaptive")) {
+            dflash2_cfg.adaptive_k = false;
+        }
     }
 
     const qmode: constants.QuantMode = if (std.mem.eql(u8, mode_str, "exact")) .exact
@@ -123,9 +169,13 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return run_vision_test(model_dir, image_paths[0..image_count]);
     }
 
-    const load_mtp: bool = (mtp_k > 0);
-    const use_spec: bool = load_mtp or use_lookup;
-    const runtime_reserve = engine_mod.Engine.predict_runtime_vram_bytes(ctx, kv_fmt, kv_basin, load_mtp, use_spec);
+    dflash2_cfg.mode = if (std.mem.eql(u8, dflash2_mode_str, "exact")) .exact
+        else if (std.mem.eql(u8, dflash2_mode_str, "fp8")) .fp8
+        else .nvfp4;
+    // DFlash 2 supersedes native 1-layer MTP unless the user explicitly passed both (avoid wasting 520 MiB VRAM/RAM!)
+    const load_mtp: bool = (mtp_k > 0) and !dflash2_cfg.is_active();
+    const use_spec: bool = load_mtp or use_lookup or dflash2_cfg.is_active();
+    const runtime_reserve = engine_mod.Engine.predict_total_reserve_vram_bytes(ctx, kv_fmt, kv_basin, load_mtp, use_spec, loop_cfg, dflash2_cfg);
     var weights: weights_mod.ModelWeights = .{};
     if (!weights.load(model_dir, qmode, embed_host, load_mtp, enable_ple, runtime_reserve)) {
         return 1;
@@ -139,7 +189,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     defer tok.deinit();
 
     var eng: engine_mod.Engine = .{};
-    eng.init(&weights, model_dir, ctx, kv_fmt, kv_basin, true, prior_path, mtp_k, mtp_vocab, use_lookup);
+    eng.init(&weights, model_dir, ctx, kv_fmt, kv_basin, true, prior_path, if (load_mtp) mtp_k else 0, mtp_vocab, use_lookup, loop_cfg, dflash2_cfg);
     if (cache_dir.len > 0 or no_prefix_disk) {
         var ram_mb: usize = 2048;
         if (tiger.getenv("SQUID_PREFIX_RAM_MB")) |v| ram_mb = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 2048;
@@ -468,7 +518,18 @@ fn print_usage() void {
         \\  --no-ple                   Disable NVMe PLE table (ablation/testing)
         \\  --mtp [K]                  Enable native 1-layer MTP speculative decoding (K=1..7, default 1)
         \\  --mtp-vocab <N>            Pruned MTP draft LM-head vocab rows (default: 98304; 0 = full 248320)
+        \\  --dflash2 <DIR>            Enable DFlash 2 parallel block-8 speculative drafter directory
+        \\  --dflash2-mode <nvfp4|fp8|exact>  DFlash 2 draft backbone quantization (default: nvfp4)
+        \\  --dflash2-vocab <N>        DFlash 2 candidate LM-head vocab rows (default: 98304; 0 = full 248320)
+        \\  --dflash2-k <1..7>         Pin fixed DFlash 2 verify draft width K (disables adaptive width)
+        \\  --dflash2-no-adaptive      Always verify full block-8 (K=7) without confidence gating
         \\  --lookup                   Enable zero-VRAM Prompt Lookup n-gram speculative decoding
+        \\  --loop4hc <PATH>           Enable Loop4-HC v3.0 recurrent-depth sidecar (.safetensors)
+        \\  --loop-passes <1|2|3>      Recurrent passes through L12..27 (default: 3 when --loop4hc is set)
+        \\  --loop-prompt-split        Prompt-Split mode: T_prompt=1 -> T_gen=T (default, fast prefill)
+        \\  --loop-uniform             Uniform mode: full T passes across both prompt and generation
+        \\  --loop-cd <OMEGA>          Optional LoopCD-Hidden extrapolation weight (default: 0.0, e.g. 0.15)
+        \\  --loop-mtp-adapter <PATH>  Optional trained Loop4-HC MTP residual adapter (.safetensors)
         \\  --prior <PATH>             Routing prior binary for decode cache
         \\  --cache-dir <DIR>          Disk directory for persistent multi-turn Prefix KV+GDN store
         \\  --no-prefix-disk           Disable disk persistence for PrefixStore (RAM-only)
