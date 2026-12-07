@@ -218,6 +218,8 @@ pub extern "c" fn q4_embed_init_hc(embed_bf16: *const anyopaque, token_ids: [*]c
 pub extern "c" fn q4_hc_set_from_f32(hc_state: [*]f32, emb_f32: [*]const f32, n_tokens: i32, stream: ?*anyopaque) void;
 pub extern "c" fn q4_f32_to_f16(src: [*]const f32, dst_f16: *anyopaque, n: i32, stream: ?*anyopaque) void;
 pub extern "c" fn q4_linear_forward(w: *const CLinearWeight, x_f16: *const anyopaque, y_f32: [*]f32, scratch_f16: ?*anyopaque, B: i32, add_residual: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_linear_forward_pair(w0: *const CLinearWeight, y0_f32: [*]f32, w1: *const CLinearWeight, y1_f32: [*]f32, x_f16: *const anyopaque, scratch_f16: ?*anyopaque, B: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_linear_forward_triple(w0: *const CLinearWeight, y0_f32: [*]f32, w1: *const CLinearWeight, y1_f32: [*]f32, w2: *const CLinearWeight, y2_f32: [*]f32, x_f16: *const anyopaque, scratch_f16: ?*anyopaque, B: i32, stream: ?*anyopaque) void;
 pub extern "c" fn q4_linear_bf16_raw(w_bf16: *const anyopaque, x_f16: *const anyopaque, y_f32: [*]f32, N: i32, K: i32, B: i32, add_residual: i32, stream: ?*anyopaque) void;
 pub extern "c" fn q4_sample_logits(logits: [*]const f32, cfg_dev: ?*const CSampleConfig, out_tokens: [*]i32, B: i32, vocab_size: i32, stream: ?*anyopaque) void;
 

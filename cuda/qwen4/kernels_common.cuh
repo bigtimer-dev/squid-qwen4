@@ -214,4 +214,28 @@ __device__ __forceinline__ void mma_m16n8k16_f32_f16(
           "f"(c0), "f"(c1), "f"(c2), "f"(c3));
 }
 
+// Asynchronous global->shared copies (sm_80+, Ada sm_89!) for double-buffered TC GEMM
+__device__ __forceinline__ void cp_async_16(void* smem_ptr, const void* gmem_ptr, bool pred) {
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    int src_bytes = pred ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes));
+}
+
+__device__ __forceinline__ void cp_async_8(void* smem_ptr, const void* gmem_ptr, bool pred) {
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    int src_bytes = pred ? 8 : 0;
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
+                 :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes));
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int N_WAIT>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
+}
+
 } // namespace qwen4

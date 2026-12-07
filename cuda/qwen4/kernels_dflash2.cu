@@ -1034,38 +1034,107 @@ df2_ver_reject_k(
     const SampleConfig* __restrict__ cfg,
     int32_t stop_token_id,
     int n_draft,
+    int use_block_verify,
     int32_t* __restrict__ out_result
 ) {
     if (threadIdx.x != 0) return;
     const uint64_t seed = cfg->seed;
 
-    for (int e = 0; e < n_draft; ++e) {
-        const int32_t d_tok = draft_toks[e];
-        const int cnt = p_cnt[e];
-        const int32_t* pids = p_ids + e * VER_KMAX;
-        const float* ppr = p_probs + e * VER_KMAX;
+    int tau = 0;
+    float p_tau = 1.0f;
 
-        float p_d = 0.0f;
-        for (int k = 0; k < cnt; ++k) {
-            if (pids[k] == d_tok) { p_d = ppr[k]; break; }
-        }
-        const int cidx = chosen_idx[e];
-        const float q_d = (cidx >= 0 && cidx < DF2_SEL_TOPK) ? q_rows[e * DF2_SEL_TOPK + cidx] : 1.0f;
+    if (use_block_verify) {
+        // Lossless Block Verification (Sun et al., ICLR 2025 / arXiv:2403.10444, Algorithm 2):
+        // Couples acceptance jointly across the draft block (strictly dominates token verification
+        // while preserving exact target distribution M_b^*).
+        float p_cur = 1.0f;
+        for (int i = 1; i <= n_draft; ++i) {
+            const int e = i - 1;
+            const int32_t d_tok = draft_toks[e];
+            const int cnt = p_cnt[e];
+            const int32_t* pids = p_ids + e * VER_KMAX;
+            const float* ppr = p_probs + e * VER_KMAX;
 
-        const float u_acc = df2_rng_u01(seed, 0xA000ULL + (uint64_t)e);
-        const bool accept = (p_d > 0.0f) && (p_d >= q_d || (u_acc * q_d <= p_d));
-        if (accept) {
-            if (d_tok == stop_token_id || d_tok == EOS_TOKEN || d_tok == IM_END_TOKEN) {
-                out_result[0] = e + 1;
-                out_result[1] = d_tok; // unused past stop
-                return;
+            float p_d = 0.0f;
+            for (int k = 0; k < cnt; ++k) {
+                if (pids[k] == d_tok) { p_d = ppr[k]; break; }
             }
-            continue;
-        }
+            const int cidx = chosen_idx[e];
+            const float q_d = (cidx >= 0 && cidx < DF2_SEL_TOPK) ? q_rows[e * DF2_SEL_TOPK + cidx] : 1.0f;
 
-        // Rejected at slot e: sample exact residual r(x) = max(0, p(x) - q(x))
-        const int32_t* cids = cand_ids + e * DF2_SEL_TOPK;
-        const float* qrow = q_rows + e * DF2_SEL_TOPK;
+            p_cur = (p_d > 0.0f && q_d > 0.0f) ? fminf(p_cur * (p_d / q_d), 1.0f) : 0.0f;
+            if (p_cur <= 0.0f) break; // p_j == 0 for all j >= i
+
+            float h_i = p_cur;
+            if (i < n_draft) {
+                // Z_i = sum_x max(p_i * p_target(x | X^i) - q_draft(x | X^i), 0)
+                const int ncnt = p_cnt[i];
+                const int32_t* npids = p_ids + i * VER_KMAX;
+                const float* nppr = p_probs + i * VER_KMAX;
+                const int32_t* ncids = cand_ids + i * DF2_SEL_TOPK;
+                const float* nqrow = q_rows + i * DF2_SEL_TOPK;
+                float z_i = 0.0f;
+                for (int k = 0; k < ncnt; ++k) {
+                    const int32_t tok = npids[k];
+                    float qv = 0.0f;
+                    for (int c = 0; c < DF2_SEL_TOPK; ++c) {
+                        if (ncids[c] == tok) { qv = nqrow[c]; break; }
+                    }
+                    z_i += fmaxf(0.0f, p_cur * nppr[k] - qv);
+                }
+                const float denom = z_i + (1.0f - p_cur);
+                h_i = (denom > 0.0f) ? (z_i / denom) : 0.0f;
+            }
+
+            const float eta_i = df2_rng_u01(seed, 0xA000ULL + (uint64_t)e);
+            if (eta_i <= h_i) {
+                tau = i;
+                p_tau = p_cur;
+            }
+        }
+    } else {
+        // Legacy Token Verification (Leviathan et al., Algorithm 1)
+        tau = n_draft;
+        for (int e = 0; e < n_draft; ++e) {
+            const int32_t d_tok = draft_toks[e];
+            const int cnt = p_cnt[e];
+            const int32_t* pids = p_ids + e * VER_KMAX;
+            const float* ppr = p_probs + e * VER_KMAX;
+
+            float p_d = 0.0f;
+            for (int k = 0; k < cnt; ++k) {
+                if (pids[k] == d_tok) { p_d = ppr[k]; break; }
+            }
+            const int cidx = chosen_idx[e];
+            const float q_d = (cidx >= 0 && cidx < DF2_SEL_TOPK) ? q_rows[e * DF2_SEL_TOPK + cidx] : 1.0f;
+
+            const float u_acc = df2_rng_u01(seed, 0xA000ULL + (uint64_t)e);
+            const bool accept = (p_d > 0.0f) && (p_d >= q_d || (u_acc * q_d <= p_d));
+            if (!accept) {
+                tau = e;
+                p_tau = 1.0f;
+                break;
+            }
+        }
+    }
+
+    // Stop early if any accepted draft token is a stop/EOS token
+    for (int e = 0; e < tau; ++e) {
+        const int32_t d_tok = draft_toks[e];
+        if (d_tok == stop_token_id || d_tok == EOS_TOKEN || d_tok == IM_END_TOKEN) {
+            out_result[0] = e + 1;
+            out_result[1] = d_tok;
+            return;
+        }
+    }
+
+    if (tau < n_draft) {
+        // Sample exact residual r(x) = max(0, p_tau * p(x) - q(x)) at slot tau
+        const int cnt = p_cnt[tau];
+        const int32_t* pids = p_ids + tau * VER_KMAX;
+        const float* ppr = p_probs + tau * VER_KMAX;
+        const int32_t* cids = cand_ids + tau * DF2_SEL_TOPK;
+        const float* qrow = q_rows + tau * DF2_SEL_TOPK;
         float res[VER_KMAX];
         float rsum = 0.0f;
         for (int k = 0; k < cnt; ++k) {
@@ -1074,27 +1143,27 @@ df2_ver_reject_k(
             for (int c = 0; c < DF2_SEL_TOPK; ++c) {
                 if (cids[c] == tok) { qv = qrow[c]; break; }
             }
-            float rv = fmaxf(0.0f, ppr[k] - qv);
+            float rv = fmaxf(0.0f, p_tau * ppr[k] - qv);
             res[k] = rv;
             rsum += rv;
         }
         int32_t bonus = pids[0];
         if (rsum > 1e-12f) {
-            const float u_res = df2_rng_u01(seed, 0xB000ULL + (uint64_t)e) * rsum;
+            const float u_res = df2_rng_u01(seed, 0xB000ULL + (uint64_t)tau) * rsum;
             float acc = 0.0f;
             for (int k = 0; k < cnt; ++k) {
                 acc += res[k];
                 if (acc >= u_res) { bonus = pids[k]; break; }
             }
         } else {
-            const float u_res = df2_rng_u01(seed, 0xB000ULL + (uint64_t)e);
+            const float u_res = df2_rng_u01(seed, 0xB000ULL + (uint64_t)tau);
             float acc = 0.0f;
             for (int k = 0; k < cnt; ++k) {
                 acc += ppr[k];
                 if (acc >= u_res) { bonus = pids[k]; break; }
             }
         }
-        out_result[0] = e;
+        out_result[0] = tau;
         out_result[1] = bonus;
         return;
     }
@@ -1282,10 +1351,15 @@ void q4_dflash2_verify_stochastic(
         qwen4::g_ver_pool_v, qwen4::g_ver_pool_i, cfg_dev,
         qwen4::g_ver_p_probs, qwen4::g_ver_p_ids, qwen4::g_ver_p_cnt
     );
+    static int use_block_verify = -1;
+    if (use_block_verify < 0) {
+        const char* env = std::getenv("SQUID_DFLASH2_TOKEN_VERIFY");
+        use_block_verify = (env && env[0] == '1') ? 0 : 1;
+    }
     qwen4::df2_ver_reject_k<<<1, 32, 0, s>>>(
         qwen4::g_ver_p_probs, qwen4::g_ver_p_ids, qwen4::g_ver_p_cnt,
         draft_toks, cand_ids, q_rows, chosen_idx, cfg_dev,
-        stop_token_id, n_draft, out_result
+        stop_token_id, n_draft, use_block_verify, out_result
     );
 }
 

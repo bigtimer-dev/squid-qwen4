@@ -639,7 +639,14 @@ typedef struct {
     uint8_t toks[Q4_CPU_MOE_MT_MAX];
     uint8_t job_idx[Q4_CPU_MOE_MT_MAX];
     float weights[Q4_CPU_MOE_MT_MAX];
+    float total_wt;
 } ExpertGroup;
+
+// Optional cache-aware MoE-Spec CPU expert budgeting (OFF by default = 0; strictly env-gated!)
+static int g_moe_spec_budget = 0;      // SQUID_MOE_SPEC_BUDGET: max unique uncached CPU experts/layer (B > 1)
+static float g_moe_spec_min_wt = 0.0f; // SQUID_MOE_SPEC_MIN_WT: min aggregate weight across B tokens to execute on CPU
+static _Atomic uint64_t g_stat_groups_orig = 0;
+static _Atomic uint64_t g_stat_groups_kept = 0;
 static MoeJob g_jobs[Q4_CPU_MOE_MT_MAX * TOPK];
 static ExpertGroup g_groups[Q4_CPU_MOE_MT_MAX * TOPK];
 static XQ2048 g_xq[Q4_CPU_MOE_MT_MAX];
@@ -984,6 +991,7 @@ static void* worker_loop(void* argp) {
                     grp->toks[m] = g_jobs[j].tok;
                     grp->job_idx[m] = (uint8_t)j;
                     grp->weights[m] = g_jobs[j].weight;
+                    grp->total_wt += g_jobs[j].weight;
                 } else {
                     ExpertGroup* grp = &g_groups[n_groups++];
                     grp->expert = e;
@@ -991,8 +999,33 @@ static void* worker_loop(void* argp) {
                     grp->toks[0] = g_jobs[j].tok;
                     grp->job_idx[0] = (uint8_t)j;
                     grp->weights[0] = g_jobs[j].weight;
+                    grp->total_wt = g_jobs[j].weight;
                 }
             }
+
+            // Optional cache-aware MoE-Spec budgeting (only applies to uncached CPU experts during B > 1 verify!)
+            if (g_moe_spec_budget > 0 || g_moe_spec_min_wt > 0.0f) {
+                atomic_fetch_add_explicit(&g_stat_groups_orig, (uint64_t)n_groups, memory_order_relaxed);
+                for (int a = 1; a < n_groups; ++a) {
+                    ExpertGroup key = g_groups[a];
+                    int b = a - 1;
+                    while (b >= 0 && g_groups[b].total_wt < key.total_wt) {
+                        g_groups[b + 1] = g_groups[b];
+                        --b;
+                    }
+                    g_groups[b + 1] = key;
+                }
+                if (g_moe_spec_min_wt > 0.0f) {
+                    int keep = 0;
+                    while (keep < n_groups && g_groups[keep].total_wt >= g_moe_spec_min_wt) ++keep;
+                    n_groups = keep;
+                }
+                if (g_moe_spec_budget > 0 && n_groups > g_moe_spec_budget) {
+                    n_groups = g_moe_spec_budget;
+                }
+                atomic_fetch_add_explicit(&g_stat_groups_kept, (uint64_t)n_groups, memory_order_relaxed);
+            }
+
             // Sort descending by n_toks so heaviest multi-token groups start first for tight tail load balance!
             for (int a = 1; a < n_groups; ++a) {
                 ExpertGroup key = g_groups[a];
@@ -1007,7 +1040,7 @@ static void* worker_loop(void* argp) {
         g_cur_n_groups = n_groups;
         atomic_store_explicit(&g_keepalive_pause, (g_cur_n_tok > 1) ? 1 : 0, memory_order_relaxed);
 
-        if (n_jobs > 0) {
+        if (n_jobs > 0 && n_groups > 0) {
             atomic_store_explicit(&g_up_next, 0, memory_order_relaxed);
             atomic_store_explicit(&g_phase1_done, 0, memory_order_relaxed);
             atomic_store_explicit(&g_phase2_done, 0, memory_order_relaxed);
@@ -1101,6 +1134,15 @@ int q4_cpu_moe_start(Q4CpuMoeShared* shared_host, int n_threads, const int* cpus
             g_keepalive_running = 1;
         }
     }
+    const char* msb = getenv("SQUID_MOE_SPEC_BUDGET");
+    g_moe_spec_budget = (msb && atoi(msb) > 0) ? atoi(msb) : 0;
+    const char* msw = getenv("SQUID_MOE_SPEC_MIN_WT");
+    g_moe_spec_min_wt = (msw && atof(msw) > 0.0) ? (float)atof(msw) : 0.0f;
+    atomic_store(&g_stat_groups_orig, 0);
+    atomic_store(&g_stat_groups_kept, 0);
+    if (g_moe_spec_budget > 0 || g_moe_spec_min_wt > 0.0f) {
+        fprintf(stderr, "[cpu-moe] Cache-aware MoE-Spec enabled: budget=%d min_wt=%.4f\n", g_moe_spec_budget, g_moe_spec_min_wt);
+    }
     return 0;
 }
 
@@ -1123,6 +1165,16 @@ void q4_cpu_moe_stop(void) {
     if (g_keepalive_running) {
         pthread_join(g_keepalive_thread, NULL);
         g_keepalive_running = 0;
+    }
+    if (g_moe_spec_budget > 0 || g_moe_spec_min_wt > 0.0f) {
+        uint64_t orig = atomic_load_explicit(&g_stat_groups_orig, memory_order_relaxed);
+        uint64_t kept = atomic_load_explicit(&g_stat_groups_kept, memory_order_relaxed);
+        if (orig > 0) {
+            fprintf(stderr, "[cpu-moe] MoE-Spec kept %llu/%llu uncached CPU expert groups (%.1f%% kept, %.1f%% dropped)\n",
+                    (unsigned long long)kept, (unsigned long long)orig,
+                    100.0 * (double)kept / (double)orig,
+                    100.0 * (double)(orig - kept) / (double)orig);
+        }
     }
 }
 

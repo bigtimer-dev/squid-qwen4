@@ -1268,8 +1268,7 @@ pub const Engine = struct {
         // 2. Token Mixer: Gated DeltaNet (30L) OR Qwen Sparse Attention (10L)
         if (lw.is_full_attn == 0) {
             const gi = loop4hc_mod.gdn_slot_for(l, pass);
-            cuda.q4_linear_forward(&lw.gdn.in_proj_qkv, ab.x_f16, ab.qkv_buf, ab.gemm_scratch, Bi, 0, s);
-            cuda.q4_linear_forward(&lw.gdn.in_proj_z, ab.x_f16, ab.z_buf, ab.gemm_scratch, Bi, 0, s);
+            cuda.q4_linear_forward_pair(&lw.gdn.in_proj_qkv, ab.qkv_buf, &lw.gdn.in_proj_z, ab.z_buf, ab.x_f16, ab.gemm_scratch, Bi, s);
             cuda.q4_linear_bf16_raw(lw.gdn.in_proj_a.?, ab.x_f16, ab.ab_buf, constants.gdn_num_v_heads, constants.hidden_dim, Bi, 0, s);
             const b_ptr = ab.ab_buf + @as(usize, B) * constants.gdn_num_v_heads;
             cuda.q4_linear_bf16_raw(lw.gdn.in_proj_b.?, ab.x_f16, b_ptr, constants.gdn_num_v_heads, constants.hidden_dim, Bi, 0, s);
@@ -1293,9 +1292,7 @@ pub const Engine = struct {
             cuda.q4_linear_forward(&lw.gdn.out_proj, ab.attn_out_f16, ab.block_out, ab.gemm_scratch, Bi, 0, s);
         } else {
             const qi = loop4hc_mod.qsa_slot_for(l, pass);
-            cuda.q4_linear_forward(&lw.qsa.q_proj, ab.x_f16, ab.qkv_buf, ab.gemm_scratch, Bi, 0, s);
-            cuda.q4_linear_forward(&lw.qsa.k_proj, ab.x_f16, ab.kv_tmp_k, ab.gemm_scratch, Bi, 0, s);
-            cuda.q4_linear_forward(&lw.qsa.v_proj, ab.x_f16, ab.kv_tmp_v, ab.gemm_scratch, Bi, 0, s);
+            cuda.q4_linear_forward_triple(&lw.qsa.q_proj, ab.qkv_buf, &lw.qsa.k_proj, ab.kv_tmp_k, &lw.qsa.v_proj, ab.kv_tmp_v, ab.x_f16, ab.gemm_scratch, Bi, s);
             cuda.q4_linear_bf16_raw(lw.qsa.idx_qk_proj.?, ab.x_f16, ab.idx_qk_buf, constants.idx_qk_dim, constants.hidden_dim, Bi, 0, s);
 
             cuda.q4_qsa_prep_store_kv(
@@ -1381,6 +1378,9 @@ pub const Engine = struct {
 
         // 6. Sparse MoE + Shared Expert!
         if (is_prefill_chunk) {
+            if (self.dcache.active) {
+                cuda.q4_route_trace_accum(ab.topk_ids, self.live_counts_dev + @as(usize, l) * constants.expert_count, Bi, s);
+            }
             // Prefill (B > 8): shared expert into block_out, then staged PCIe MoE accumulated into block_out
             cuda.q4_moe_shared_expert(
                 &lw.shared_gate, &lw.shared_up, &lw.shared_down, lw.shared_s_gate.?,
@@ -1534,8 +1534,7 @@ pub const Engine = struct {
 
         if (lw.is_full_attn == 0) {
             const gi = loop4hc_mod.gdn_slot_for(l, pass);
-            cuda.q4_linear_forward(&lw.gdn.in_proj_qkv, ab.x_f16, ab.qkv_buf, ab.gemm_scratch, Bi, 0, s);
-            cuda.q4_linear_forward(&lw.gdn.in_proj_z, ab.x_f16, ab.z_buf, ab.gemm_scratch, Bi, 0, s);
+            cuda.q4_linear_forward_pair(&lw.gdn.in_proj_qkv, ab.qkv_buf, &lw.gdn.in_proj_z, ab.z_buf, ab.x_f16, ab.gemm_scratch, Bi, s);
             cuda.q4_linear_bf16_raw(lw.gdn.in_proj_a.?, ab.x_f16, ab.ab_buf, constants.gdn_num_v_heads, constants.hidden_dim, Bi, 0, s);
             const b_ptr = ab.ab_buf + @as(usize, B) * constants.gdn_num_v_heads;
             cuda.q4_linear_bf16_raw(lw.gdn.in_proj_b.?, ab.x_f16, b_ptr, constants.gdn_num_v_heads, constants.hidden_dim, Bi, 0, s);
@@ -1546,9 +1545,7 @@ pub const Engine = struct {
             cuda.q4_linear_forward(&lw.gdn.out_proj, ab.attn_out_f16, ab.block_out, ab.gemm_scratch, Bi, 0, s);
         } else {
             const qi = loop4hc_mod.qsa_slot_for(l, pass);
-            cuda.q4_linear_forward(&lw.qsa.q_proj, ab.x_f16, ab.qkv_buf, ab.gemm_scratch, Bi, 0, s);
-            cuda.q4_linear_forward(&lw.qsa.k_proj, ab.x_f16, ab.kv_tmp_k, ab.gemm_scratch, Bi, 0, s);
-            cuda.q4_linear_forward(&lw.qsa.v_proj, ab.x_f16, ab.kv_tmp_v, ab.gemm_scratch, Bi, 0, s);
+            cuda.q4_linear_forward_triple(&lw.qsa.q_proj, ab.qkv_buf, &lw.qsa.k_proj, ab.kv_tmp_k, &lw.qsa.v_proj, ab.kv_tmp_v, ab.x_f16, ab.gemm_scratch, Bi, s);
             cuda.q4_linear_bf16_raw(lw.qsa.idx_qk_proj.?, ab.x_f16, ab.idx_qk_buf, constants.idx_qk_dim, constants.hidden_dim, Bi, 0, s);
             cuda.q4_qsa_prep_store_kv(
                 ab.qkv_buf, ab.kv_tmp_k, ab.kv_tmp_v, lw.qsa.q_norm.?, lw.qsa.k_norm.?,
@@ -2408,8 +2405,7 @@ pub const Engine = struct {
             const gb_buf = self.gdn_replay_gb[gi].?;
 
             // Zero-copy: write directly into gdn_replay_* buffers!
-            cuda.q4_linear_forward(&lw.gdn.in_proj_qkv, ab.x_f16, qkv_in_buf, null, Bi, 0, s);
-            cuda.q4_linear_forward(&lw.gdn.in_proj_z, ab.x_f16, ab.z_buf, null, Bi, 0, s);
+            cuda.q4_linear_forward_pair(&lw.gdn.in_proj_qkv, qkv_in_buf, &lw.gdn.in_proj_z, ab.z_buf, ab.x_f16, null, Bi, s);
             cuda.q4_linear_bf16_raw(lw.gdn.in_proj_a.?, ab.x_f16, ab.ab_buf, constants.gdn_num_v_heads, constants.hidden_dim, Bi, 0, s);
             const b_ptr = ab.ab_buf + @as(usize, B) * constants.gdn_num_v_heads;
             cuda.q4_linear_bf16_raw(lw.gdn.in_proj_b.?, ab.x_f16, b_ptr, constants.gdn_num_v_heads, constants.hidden_dim, Bi, 0, s);
@@ -2430,9 +2426,7 @@ pub const Engine = struct {
             tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.idx_tail_k_bak[qi].?), @ptrCast(self.idx_tail_k[qi]), 4 * constants.idx_head_dim * @sizeOf(f32), s));
             tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.idx_tail_pos_bak[qi].?), @ptrCast(self.idx_tail_pos[qi]), 4 * 3 * @sizeOf(i32), s));
 
-            cuda.q4_linear_forward(&lw.qsa.q_proj, ab.x_f16, ab.qkv_buf, null, Bi, 0, s);
-            cuda.q4_linear_forward(&lw.qsa.k_proj, ab.x_f16, ab.kv_tmp_k, null, Bi, 0, s);
-            cuda.q4_linear_forward(&lw.qsa.v_proj, ab.x_f16, ab.kv_tmp_v, null, Bi, 0, s);
+            cuda.q4_linear_forward_triple(&lw.qsa.q_proj, ab.qkv_buf, &lw.qsa.k_proj, ab.kv_tmp_k, &lw.qsa.v_proj, ab.kv_tmp_v, ab.x_f16, null, Bi, s);
             cuda.q4_linear_bf16_raw(lw.qsa.idx_qk_proj.?, ab.x_f16, idx_qk_dst, constants.idx_qk_dim, constants.hidden_dim, Bi, 0, s);
 
             cuda.q4_qsa_prep_store_kv(
@@ -3117,6 +3111,7 @@ pub const Engine = struct {
             last_step_b = take;
             off += take;
         }
+        self.dcache.replan_bank_a_from_counts(self.weights, self.live_counts_dev, self.stream);
         self.dcache.ensure_populated(self.weights, self.stream);
         while (off < tokens.len) {
             const take = @min(tokens.len - off, 8);
@@ -3375,8 +3370,8 @@ pub const Engine = struct {
             think_guard.observe(next_tok);
             const force_close_think = think_guard.should_force_close();
 
-            // Dynamic online Bank-A adaptation: complete any finished async swap, and every >=16 tokens promote hot misses!
-            self.dcache.poll_async_swaps(self.stream);
+            // Dynamic online Bank-A adaptation: complete any finished async D2H/swap, and every >=16 tokens promote hot misses!
+            self.dcache.poll_async_swaps(self.weights, self.stream, self.copy_stream);
             if (gen - last_adapt_gen >= 16) {
                 last_adapt_gen = gen;
                 self.dcache.adapt_from_counts(self.weights, self.live_counts_dev, self.stream, self.copy_stream);

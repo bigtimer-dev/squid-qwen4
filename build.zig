@@ -94,6 +94,7 @@ pub fn build(b: *std.Build) void {
     qwen4_module.addLibraryPath(.{ .cwd_relative = cuda_lib });
     qwen4_module.linkSystemLibrary("cudart", .{});
     qwen4_module.linkSystemLibrary("cublas", .{});
+    qwen4_module.linkSystemLibrary("cublasLt", .{});
     qwen4_module.linkSystemLibrary("png16", .{});
     qwen4_module.linkSystemLibrary("turbojpeg", .{});
     qwen4_module.linkSystemLibrary("webp", .{});

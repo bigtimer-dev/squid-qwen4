@@ -567,9 +567,7 @@ pub const DFlash2 = struct {
             cuda.q4_dflash2_conv_prepare(self.conv_coeffs_f32.?, self.x_f16.?, lw.attn_conv.base_kernel.?, self.x_conv_f16.?, self.conv_d1_f32.?, stream);
 
             // QKV + causal SWA-2048 GQA attention + O proj
-            cuda.q4_linear_forward(&lw.q_proj, self.x_conv_f16.?, self.q_f32.?, null, Bi, 0, stream);
-            cuda.q4_linear_forward(&lw.k_proj, self.x_conv_f16.?, self.k_draft_f32.?, null, Bi, 0, stream);
-            cuda.q4_linear_forward(&lw.v_proj, self.x_conv_f16.?, self.v_draft_f32.?, null, Bi, 0, stream);
+            cuda.q4_linear_forward_triple(&lw.q_proj, self.q_f32.?, &lw.k_proj, self.k_draft_f32.?, &lw.v_proj, self.v_draft_f32.?, self.x_conv_f16.?, null, Bi, stream);
             cuda.q4_dflash2_gqa_attn(
                 self.q_f32.?,
                 self.k_draft_f32.?,
@@ -600,8 +598,7 @@ pub const DFlash2 = struct {
             cuda.q4_dflash2_conv_prepare(self.conv_coeffs_f32.?, self.x_f16.?, lw.mlp_conv.base_kernel.?, self.x_conv_f16.?, self.conv_d1_f32.?, stream);
 
             // SwiGLU MLP
-            cuda.q4_linear_forward(&lw.gate_proj, self.x_conv_f16.?, self.mlp_gate_f32.?, null, Bi, 0, stream);
-            cuda.q4_linear_forward(&lw.up_proj, self.x_conv_f16.?, self.mlp_up_f32.?, null, Bi, 0, stream);
+            cuda.q4_linear_forward_pair(&lw.gate_proj, self.mlp_gate_f32.?, &lw.up_proj, self.mlp_up_f32.?, self.x_conv_f16.?, null, Bi, stream);
             cuda.q4_dflash2_swiglu(self.mlp_gate_f32.?, self.mlp_up_f32.?, self.mlp_act_f16.?, stream);
             cuda.q4_linear_forward(&lw.down_proj, self.mlp_act_f16.?, self.sub_out_f32.?, null, Bi, 0, stream);
 

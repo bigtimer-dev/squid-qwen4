@@ -63,16 +63,18 @@ A) DAILY DRIVER — 128K VRAM Q4 KV + NVFP4 + DFlash 2 + Prompt Lookup (Recommen
        --prior tools/decode-cache/qwen4-35b-a3b-routing-prior.bin \
        --host 127.0.0.1 --port 8080
 
-   Measured (RTX 4060 Laptop 8 GB, DFlash 2 qualification 2026-12-07):
-     - Warm load time: ~19–20 s (DFlash 2 NVFP4 cache loads in 0.17–0.21 s; 159.2 MiB DFlash 2 VRAM + 3,095 cached experts = 126 MiB free)
+   Measured (RTX 4060 Laptop 8 GB, Session 4 qualification 2026-12-07):
+     - Cold load time: ~12.1 s on `chattr +C` nocow Btrfs (~19–20 s on compressed Btrfs; DFlash 2 NVFP4 cache loads in 0.17–0.27 s; 159.2 MiB DFlash 2 VRAM + 3,095 cached experts = 126 MiB free)
        First DFlash 2 launch writes `qwen4-dflash2-nvfp4.cache` inside the DFlash 2 dir; saves 242 MiB host RAM vs host-MoE MTP!
-     - DFlash 2 short decode (`--dflash2 --dflash2-mode nvfp4 --dflash2-vocab 98304 --lookup`, adaptive `{2, 7}`, TC NVFP4 dense + GPU MoE):
-         * Warm GSM8K Math (`effort=high`): 147.0–164.9 tok/s (peak 174.9 tok/s, +58–77% vs MTP 1's 93.09 tok/s; exact BF16 AL=5.86)
-         * Warm TypeScript CRUD Code (`effort=off`): 120.3–128.5 tok/s (up to 139.0 tok/s, +28–48% vs MTP 1's 93.85 tok/s)
-         * Open-ended prose (`effort=off`): 84.83+ tok/s (+68% vs fixed K=7's 50.57 tok/s)
-         * OBLITERATED (`effort=high`, stochastic `T=0.70, min_p=0.08, top_k=0`): 106.2–108.5 tok/s (lossless verification)
-     - DFlash 2 long-context decode (`1K -> 64K`, `--ctx 131072`): 68.46 / 139.64 / 140.36 / 138.86 tok/s (+72–80% vs MTP 1 @ 8K–64K!)
-     - Long-context prefill (`1K -> 64K`, B=2048 + TC QSA + 64-slot ring): 659.6 / 1,231.1 / 1,182.1 / 1,154.2 tok/s (64K in 56.8 s!)
+     - DFlash 2 short decode (`--dflash2 --dflash2-mode nvfp4 --dflash2-vocab 98304 --lookup`, adaptive `{2, 7}`, Block Verification, 2-stage cp.async + fused TC NVFP4 dense + GPU MoE, v2blend prior + bulk post-prefill Bank-A):
+         * HumanEval Coding (`40` problems, `effort=off`, executed unit tests): 196.15 tok/s median (38/40 = 95.0% pass@1, 0% loss; opt-in `SQUID_MOE_SPEC_BUDGET=12`: 206.25 tok/s @ 39/40)
+         * Warm GSM8K Math (`effort=high`): 147.0–164.9 tok/s (peak 174.9 tok/s, +58–77% vs MTP 1's 93.09 tok/s; exact BF16 AL=5.86; fixed B=8 step 37.46 ms)
+         * Warm TypeScript CRUD Code (`effort=off`): 120.3–139.0 tok/s (+28–48% vs MTP 1's 93.85 tok/s)
+         * Stochastic Stock (`T=1.0, top_p=0.95, top_k=20`, Block Verification): +6.0% median vs token verify (94.35 vs 89.08 tok/s, 64.2% acc)
+         * OBLITERATED (`effort=high`, stochastic `T=0.70, min_p=0.08, top_k=0`, Block Verification): +4.1% mean / +5.8% AL vs token verify (101.4–112+ tok/s, 100% lossless)
+     - DFlash 2 long-context decode (`1K -> 64K`, `--ctx 131072`): 98.38 / 153.02 / 146.71 / 141.71 tok/s (+27–93% vs MTP 1!)
+     - Long-context prefill (`1K -> 64K`, Ada `sm_89` FP8 `cublasLtMatmul` + B=2048 + TC QSA + 64-slot ring): 701.8 / 1,292.8 / 1,233.8 / 1,202.8 tok/s (64K in 54.5 s!)
+     - 16K Dual-Needle Retrieval (FP8 prefill): 2/2 exact PASS (`13.8 s` vs `14.2 s` FP16; MMLU-Pro 11/20 vs FP16 9/20)
      - Fallback Host-MoE MTP (`--mtp 1 --mtp-vocab 98304 --lookup`): 99.7–100.1 tok/s short median (peak 106.1 tok/s), 77–81 tok/s @ 8K–64K
      - No-spec baseline (`--mtp 0`): 71.45 tok/s median; short prefill median: 189–212 ms
      - 121,716-token (93% of 128K ctx, `--mtp 1`): 1,041.9 tok/s prefill (116.8 s), 67.30 tok/s decode (85.3% acc)
@@ -194,6 +196,14 @@ Environment variables:
   SQUID_PREFIX_RAM_MB=2048       Engine-level PrefixStore host RAM cap in MiB (0 = disable RAM store)
   SQUID_PREFIX_DIR=<DIR>         Engine-level PrefixStore disk directory (equivalent to `--cache-dir`)
   SQUID_PREFILL_CHUNK=2048       Prefill chunk size (default: 2048 for ctx<=256K, 1024 for >256K; range 256–2048)
+  SQUID_PREFILL_FP8=1            Ada sm_89 per-token row-scaled FP8 Tensor Core prefill (1=on default, 0=FP16 fallback)
+  SQUID_PREFILL_FP8_FAST=0       cuBLASLt FP8 fast_accum mode (0=full FP32 promotion default; 1=faster, slightly less exact)
+  SQUID_DFLASH2_TOKEN_VERIFY=0   0 = lossless Block Verification (default, +4–6% stochastic); 1 = legacy token verify
+  SQUID_MOE_SPEC_BUDGET=0        Opt-in cache-aware MoE-Spec CPU expert cap per layer during B>1 verify (0=exact default;
+                                 12 = coding turbo: +5% / 206 tok/s HumanEval @ 83/108 parity; 8 = +17% coding but -4.4pp MMLU-Pro)
+  SQUID_MOE_SPEC_MIN_WT=0        Opt-in min aggregate router weight for uncached CPU experts (0=off; BUDGET=12 is superior)
+  QWEN4_PREFILL_FP8=1            Launcher / SquidCtl wrapper for SQUID_PREFILL_FP8
+  QWEN4_MOE_SPEC_BUDGET=0        Launcher / SquidCtl wrapper for SQUID_MOE_SPEC_BUDGET
   SQUID_NO_WEIGHT_CACHE=1        Bypass disk-cached pre-quantized dense/MTP weight caches (force rebuild)
   SQUID_MTP_VRAM_EXPERTS=1       Escape hatch: pin MTP experts in VRAM instead of host RAM (-256 Bank-B slots)
   SQUID_CPU_MOE=1                Enable 8-thread AVX-512 VNNI i16 CPU MoE on CPUs 0–7
@@ -244,10 +254,16 @@ Environment variables:
 6. Only run ONE local engine at a time on 8 GB VRAM:
    `run-squid.sh` and `SquidCtl` enforce mutual exclusion between `squid5090`,
    `squid-qwen4`, and `llama-server`.
-7. Customizing the routing prior for your personal workload:
-   Run a normal coding/chat session with:
-     SQUID_ROUTE_TRACE=~/Work/models/qwen4-35b-a3b-routing-prior.bin SQUID_ROUTE_TRACE_ACCUM=1
-   On clean exit (`Ctrl+C` / `pkill -x squid-qwen4`), the prior updates automatically.
+7. Customizing the routing prior & nocow Btrfs storage:
+   - Store packed models in a `chattr +C` (nocow/uncompressed) Btrfs directory (`cp -a --reflink=never` into a
+     new `chattr +C` dir) to cut cold startup from ~20.6 s to ~12.1 s (-41%, 0% precision impact).
+   - Run a normal coding/chat session with:
+       SQUID_ROUTE_TRACE=~/Work/models/qwen4-35b-a3b-routing-prior.bin SQUID_ROUTE_TRACE_ACCUM=1
+     On clean exit (`Ctrl+C` / `pkill -x squid-qwen4`), the prior updates automatically.
+8. Cache-Aware MoE-Spec (`SQUID_MOE_SPEC_BUDGET`) guidance (108-task HumanEval+MMLU-Pro sweep):
+   - Default `0` (exact): `83/108` (`38/40` HumanEval @ `196.2 tok/s`, `45/68` MMLU-Pro).
+   - Opt-in `12` (coding turbo): `83/108` (`39/40` HumanEval @ `206.3 tok/s`, `44/68` MMLU-Pro) — drops 15.7% uncached CPU groups.
+   - Avoid `8` for hard knowledge tasks (`42/68` MMLU-Pro, `-4.4 pp`), though it pushes pure coding to `229 tok/s` (`38/40`).
 8. Vision defaults & tuning (`SQUID_VISION=1`, `SQUID_IMAGE_MAX_TOKENS=1600`):
    - Leave `SQUID_VISION=1` enabled: ViT weights (~855 MiB pinned RAM) load lazily only on the
      first image request and stream layer-by-layer through the prefill workspace (0 permanent VRAM).

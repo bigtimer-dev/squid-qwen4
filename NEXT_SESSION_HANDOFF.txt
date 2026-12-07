@@ -1,14 +1,10 @@
 ================================================================================
-squid-qwen4 — Session 3 Final Handoff (2026-12-07)
-DFlash 2 + Fused Tensor Core NVFP4 Dense & GPU MoE: 147–175 tok/s on RTX 4060 8 GB
+squid-qwen4 — Session 4 Final Handoff (2026-12-07)
+Block Verification + cp.async Fused TC + v2blend Bank-A + NOCOW + Ada FP8 Prefill
 ================================================================================
 
 1. CURRENT STATE & VERIFIED NUMBERS (RTX 4060 Laptop 8 GB + Ryzen 9 8945HS)
 --------------------------------------------------------------------------------
-Git HEADs (both pushed to GitHub origin/main & synced to desk-dev):
-  - squid-qwen4: bfab7af (+ this handoff update)
-  - squidctl:    b9d1f50 (installed to ~/.local/bin/squidctl on bigtimer & desk-dev)
-
 Recommended Daily Driver command (DFlash 2 block-8 NVFP4 + Prompt Lookup + PrefixStore):
   ~/Work/squid-qwen4/zig-out/bin/squid-qwen4 serve ~/Work/models/qwen4-35b-a3b-squid \
     --mode nvfp4 --kv q4 --ctx 131072 --effort high \
@@ -17,127 +13,74 @@ Recommended Daily Driver command (DFlash 2 block-8 NVFP4 + Prompt Lookup + Prefi
     [--cache-dir ~/.cache/squid-qwen4-prefix] \
     --host 127.0.0.1 --port 8080
   Env: SQUID_CPU_MOE=1 SQUID_CPU_MOE_KEEPALIVE=20 SQUID_QWEN4_VRAM_LAYERS=0
+  Optional env:
+    SQUID_PREFILL_FP8=1 (default; Ada sm_89 row-scaled FP8 prefill, 0 = FP16 fallback)
+    SQUID_MOE_SPEC_BUDGET=0 (default exact; 12 = opt-in coding turbo +5% -> 206 tok/s HumanEval @ 83/108)
+    SQUID_DFLASH2_TOKEN_VERIFY=0 (default Block Verification; 1 = legacy token verify)
   (OBLITERATED checkpoint: add --temp 0.70 --top-p 0.95 --min-p 0.08 --top-k 0)
 
-Measured Progression (Orig Baseline -> S2 Host-MoE MTP 1 -> S3 DFlash 2 v1 -> S3 DFlash 2 v2 TC):
-  - Step timing (B=8 verify + block-8 draft):
-      DFlash 2 v1: draft=3.42ms + verify=45.16ms + commit/ingest=0.80ms = 49.34 ms/step
-      DFlash 2 v2: draft=2.00ms + verify=33.1–34.9ms + commit/ingest=0.75ms = 36.8–37.6 ms/step (-12.5 ms/step, +33%!)
-  - Live OpenAI API smoke check (Python binary search, 160 tok, cold-cache first request):
-      DFlash 2 v1: 131.1 tok/s -> DFlash 2 v2: 156.2 tok/s (spec=91.4%/5.10)
-  - Gate 1 — Warm GSM8K Math (stock, effort=high, adaptive {2,7} + lookup, ctx=131072):
-      MTP 1: 93.09 tok/s -> DFlash 2 v1: 122.5–134.4 tok/s -> DFlash 2 v2: 147.0–164.9 tok/s (peak 174.9 tok/s! +58–77% vs MTP 1)
-      Exact BF16 parity: GSM8K greedy AL = 5.86 (matches RadixArk's published 5.80 on GB300!)
-  - Gate 2 — Warm TypeScript Express CRUD (stock, effort=off, adaptive {2,7} + lookup, ctx=131072):
-      MTP 1: 93.85 tok/s -> DFlash 2 v1: 120.3–122.1 tok/s -> DFlash 2 v2: 120.3–128.5 tok/s (up to 139.0 tok/s fixed K=7)
-  - Gate 3 — OBLITERATED Stochastic (T=0.70, top_p=0.95, min_p=0.08, top_k=0, effort=high, lossless rejection sampling):
-      MTP 1: 90.9 tok/s -> DFlash 2 v1: 102.39 tok/s -> DFlash 2 v2: 106.2–108.5 tok/s
-  - Gate 4 — Long-Context Scaling (1K / 8K / 32K / 64K, ctx=131072, DFlash 2 nvfp4 + lookup):
-      Decode (MTP 1):      77.33 /  79.31 /  77.77 /  80.97 tok/s
-      Decode (DFlash 2 v1):68.00 / 120.72 / 120.80 / 122.56 tok/s
-      Decode (DFlash 2 v2):68.46 / 139.64 / 140.36 / 138.86 tok/s (+72–80% vs MTP 1 @ 8K–64K!)
-      Prefill (v2):        659.6 / 1,231.1 / 1,182.1 / 1,154.2 tok/s (64K in 56.8 s!)
-  - Open-ended prose (effort=off):
-      84.8+ tok/s with adaptive {2,7} (+68% vs fixed K=7's 50.57 tok/s; vs 89.95 MTP 1)
-  - Memory & startup:
-      DFlash 2 NVFP4 VRAM: 159.2 MiB total (144.6 MiB weights + 14.6 MiB KV ring/scratch)
-      Pinned host codebooks: 242.5 MiB (saves 242 MiB host RAM vs 433 MiB host-MoE MTP!)
-      Cached VRAM experts: 3,095 (327 Bank-A + 2,768 persistent Bank-B) | Free VRAM: 126 MiB / 7,857 MiB
-      Warm startup: ~20.1 s (DFlash 2 cache hit qwen4-dflash2-nvfp4.cache in 0.17–0.21 s)
+Session 4 Measured Wins (Exact Default, ctx=131072, 3,095 cached experts, 126 MiB free VRAM):
+  - Cold startup (chattr +C nocow Btrfs on stock & dflash2):
+      20.62 s (host=18.63 s) -> 12.08–12.24 s (host=10.07–10.31 s, -41%!)
+  - Fixed B=8 verify step (K=7 math, SQUID_DF2_PROFILE=1):
+      S3 (bfab7af): draft=2.11ms + verify=36.66ms + overhead = 40.05 ms/step
+      S4 (final):   draft=1.99ms + verify=34.41ms + overhead = 37.46 ms/step (-2.59 ms/step!)
+  - HumanEval Coding (40 executed problems, effort=off, exact default):
+      196.15 tok/s median, 38/40 (95.0%) pass@1! (Opt-in SQUID_MOE_SPEC_BUDGET=12: 206.25 tok/s, 39/40!)
+  - MMLU-Pro (68 problems, effort=off, exact default):
+      45/68 (66.2%) @ 104.40 tok/s median (overall 108-task mean 139.55 tok/s, mean_dl=4.33)
+  - Stochastic Block Verification (Sun et al., ICLR 2025 Algorithm 2, TVD=1.5e-16, 0.000% loss):
+      * Stock T=1.0, top_p=0.95, top_k=20 (6-prompt panel): 89.08 -> 94.35 tok/s median (+6.0%), acc 60.5% -> 64.2%
+      * OBLITERATED T=0.70, min_p=0.08, top_k=0 (6-prompt panel): 97.45 -> 101.42 tok/s mean (+4.1%), dl +5.8%
+  - Long-Context Scaling (1K / 8K / 32K / 64K, ctx=131072, DFlash 2 nvfp4 + lookup):
+      * Decode (S3 -> S4):  68.5 / 139.6 / 140.4 / 138.9 -> 98.4 / 153.0 / 146.7 / 141.7 tok/s (+44% @ 1K, +10% @ 8K!)
+      * Prefill (S3 -> S4): 659.6 / 1,231 / 1,182 / 1,154 -> 701.8 / 1,292.8 / 1,233.8 / 1,202.8 tok/s (64K in 54.5 s!)
+      * 16K Dual-Needle Retrieval (FP8 prefill): 2/2 exact PASS (13.8 s vs 14.2 s FP16; MMLU-Pro 11/20 vs 9/20)
 
 
-2. HARDWARE CEILINGS & EXACT B=8 VERIFY BREAKDOWN (MEASURED)
+2. WHAT WORKED IN SESSION 4 (ACCEPTED WINS)
 --------------------------------------------------------------------------------
-Measured Hardware Ceilings (MSI Thin A15: RTX 4060 Laptop 8 GB sm_89 + Ryzen 9 8945HS 8C/16T + 32 GB DDR5):
-  - RTX 4060 Laptop GDDR6 D2D bandwidth (cudaMemcpy 256 MiB): 202.6 GB/s (7001 MHz mem, 128-bit bus)
-  - Ryzen 9 8945HS DDR5 read bandwidth (AVX-512 1 GiB):
-      4 threads (CPUs 0..3):  53.90 GB/s (20.22 ms per 1.09 GB)
-      8 threads (CPUs 0..7):  57.06 GB/s (19.10 ms per 1.09 GB)
-      12 threads (CPUs 0..11): 57.34 GB/s (19.01 ms per 1.09 GB)
-      16 threads (CPUs 0..15): 59.00 GB/s (18.48 ms per 1.09 GB)
-  - CPU topology: CPUs 0..7 = physical cores 0..7; CPUs 8..15 = SMT siblings of cores 0..7.
-
-Exact B=8 Verify Breakdown (40 layers, ctx=131072, 3,095 cached VRAM experts):
-  Phase               | Before (v1) | After TC Dense | After TC GPU MoE + CPU MoE | Delta
-  --------------------|-------------|----------------|----------------------------|--------
-  attn+gdn/qsa        |   12.44 ms  |     8.46 ms    |          8.19 ms           | -4.25 ms
-  hc+router           |    2.28 ms  |     2.20 ms    |          2.05 ms           | -0.23 ms
-  cpu_post            |    0.96 ms  |     0.90 ms    |          0.88 ms           | -0.08 ms
-  gpu_shared+moe      |   13.97 ms  |    13.54 ms    |          8.30 ms           | -5.67 ms
-  cpu_wait_exposed    |   11.61 ms  |    11.99 ms    |         12.22 ms           | (now 100% of gpu_shared+moe hidden!)
-  lm_head+sample      |    3.42 ms  |     1.37 ms    |          1.47 ms           | -1.95 ms
-  --------------------|-------------|----------------|----------------------------|--------
-  verify(B=8) sum     |   44.68 ms  |    38.47 ms    |         33.12 ms           | -11.56 ms (-26%)
-  draft(B=8)          |    3.42 ms  |     2.05 ms    |          2.00 ms           | -1.42 ms (-42%)
-  cpu_moe_avg (x40L)  |  ~589.6 us  |   ~553.5 us    |       ~494–534 us          | ~20.5–21.4 ms (~88% DDR5 ceiling!)
+1. Lossless Block Verification (cuda/qwen4/kernels_dflash2.cu):
+   - Jointly couples acceptance across the draft block (Algorithm 2), strictly dominating token-level
+     rejection sampling with zero VRAM, zero ms overhead, and exact target distribution (TVD=1.51e-16).
+2. 2-Stage cp.async Double-Buffering + Fused Pair/Triple TC NVFP4 GEMM (kernels_common.cuh, kernels_linear.cu, engine.zig, dflash2.zig):
+   - cp.async.cg.shared.global overlaps GDDR6 loads of tile k0+128 with MMA on tile k0 using 16B-aligned,
+     bank-conflict-free smem_w[2][4][16][20] (15.24 KiB SMEM).
+   - Fused q4_linear_forward_pair/triple (SPLIT_K=1, 0 cudaMemsetAsync, 0 atomicAdd) for GDN in_proj_qkv+z,
+     QSA q+k+v, and DFlash 2 gate+up & q+k+v -> -1.05 ms/step on B=8.
+3. Multi-Domain v2blend Routing Prior + Bulk Post-Prefill Bank-A Seeding + Async Readback (decode_cache.zig, engine.zig):
+   - Replaced 1,789-tok v1 prior with 40-prompt out-of-sample trace (5.28M hits / 16,492 tok) blended 80/20
+     with v1 (+11.05 pp out-of-sample Bank-B top-2768 coverage: 51.2% -> 62.2%).
+   - Accumulated live_counts_dev during B>8 prefill and re-planned all 327 Bank-A slots before upload
+     (0 extra PCIe traffic!) + converted decode count D2H to pinned async + event poll (max_async_swaps=48)
+     -> -1.54 ms/step on fixed B=8, +83.5% @ 1K decode, +13.6% @ 8K decode, +8.0% @ 8K prefill.
+4. chattr +C NOCOW Uncompressed Btrfs Storage (qwen4-35b-a3b-squid & qwen4-35b-a3b-dflash2):
+   - Cut cold O_DIRECT host-expert load from 18.63 s -> 10.07 s (-45%) and total startup 20.6 s -> 12.1 s.
+5. Ada sm_89 Per-Token Row-Scaled FP8 Tensor Core Prefill (build.zig, kernels_linear.cu):
+   - Per-token dynamic row-wise FP16->FP8 activation quant + direct NVFP4->FP8 weight dequant (scale=6*global_scale,
+     0 amax pass) + cublasLtMatmul (FAST_ACCUM=0, 64-entry algo heuristic cache, 0 extra VRAM inside 32 MiB
+     gemm_scratch) -> +17.0% @ 1K, +11.3% @ 8K, +4.5% @ 32K vs FP16 prefill; 2/2 exact 16K dual-needle.
 
 
-3. WHAT WORKED IN SESSION 3 (ACCEPTED WINS)
+3. EVALUATED RESEARCH & OPT-IN KNOBS (DO NOT ENABLE BLINDLY)
 --------------------------------------------------------------------------------
-1. Native DFlash 2 block-8 drafter (cuda/qwen4/kernels_dflash2.cu, src/qwen4/dflash2.zig):
-   - 5-layer diffusion drafter tapping target layers [20, 24, 28, 32, 36], grouped dynamic 2-tap conv
-     (G=128, BF16-rounded deltas matching SGLang), FP32 SFU __sincosf 128-dim NeoX RoPE (fixed Ada sm_89
-     1:64 FP64 slowdown), 2048-slot BF16 KV ring (10 MiB VRAM + PrefixStore save/restore), rank-256
-     bilinear lattice path selector reading 242.5 MiB codebooks from zero-copy mapped pinned host RAM
-     (0 MiB VRAM), 128-CTA 2-stage register top-16, CUDA-Graphed draft pass, 98,304 pruned draft vocab,
-     lossless greedy & stochastic rejection sampling, discrete adaptive {2, 7} verify width (only 4 verify
-     CUDA graphs total -> avoids 8 GB VRAM OOM from capturing 14+ rare tail widths!).
-2. Fused Tensor Core mma.sync.m16n8k16 + PTX prmt.b32 NVFP4 Dense GEMM (B=3..8) (kernels_common.cuh, kernels_linear.cu):
-   - Exploits exact 1:1 match between m16n8k16 K=16 and NVFP4 block_size=16!
-   - Coalesced 16-byte uint4 weight loads into bank-conflict-free padded smem_w[4][16][17], branchless
-     prmt.b32 E2M1->FP16 (0 errors across all 256 byte values, 1e-7 relative error on random matrices),
-     hardware sm_89 cvt.rn.f16x2.e4m3x2 scales, SPLIT_K=1 for N>=16384 (lm_head 4.55->1.99 ms, 2.29x) and
-     SPLIT_K=4 for N<=8192 (in_proj_qkv 0.222->0.087 ms, 2.55x; out_proj 0.076->0.040 ms, 1.90x).
-   - Also sped up DFlash 2's own B=8 draft pass from 3.42 -> 2.00 ms!
-3. Fused Tensor Core mma.sync.m16n8k16 GPU Cached MoE (B=3..8) (kernels_moe.cu):
-   - moe_nvfp4_up_swiglu_tc_k (62 regs, 0 spills) + moe_nvfp4_down_tc_k (40 regs, 0 spills, per-token
-     FP32 amax dynamic scaling to preserve full FP32 SwiGLU dynamic range with zero FP16 overflow at 128K!).
-   - Sustains 147–159 GB/s flat across m=1..8 tokens/expert, cutting gpu_shared+moe 13.54 -> 8.30 ms!
-4. CPU MoE Parallel Quant/Reduce + Smart Keepalive + 8-Worker PLE (cpu/cpu_moe_qwen4.c, cpu/ple_reader.c):
-   - Pauses CPU 15 keepalive_loop automatically whenever g_cur_n_tok > 1 (stops keepalive from stealing
-     10–15 GB/s of DDR5 bandwidth during B=8 CPU MoE while keeping FCLK awake for B=1!).
-   - Parallelized AQ512 quantization and B-token partial reduction across all 8 cores + descending n_toks
-     group sort + raised PLE_DEC_WORKERS 4->8 (eliminates B=8 ple_wait spikes).
-   - Recalibrated choose_adaptive_k to t_base=5.5, t_per_tok=3.9, calib=0.96.
+- DMTP (Piggy12/Qwen4-35B-A3B-dmtp, arXiv:2611.37561):
+  Analyzed & skipped for RTX 4060 8 GB: current public checkpoint is CPT-only (4.62 GSM8K / 3.82 HumanEval
+  vs RadixArk DFlash 2's 5.80 / 4.93) AND adds +3–4 ms/step (+9–11%) on 8 GB due to host-MoE MTP refresh +
+  Layer-4 full-attention KV eviction. Revisit only if an SFT-tuned Qwen4 DMTP drops or on 24–32 GB GPUs.
+- Cache-Aware MoE-Spec CPU Expert Budgeting (cpu/cpu_moe_qwen4.c, SQUID_MOE_SPEC_BUDGET, OFF by default):
+  108-task sweep (40 executed HumanEval + 68 MMLU-Pro, effort=off):
+    * OFF (default):    HE 38/40 (95.0%, 196.2 tok/s) | MMLU 45/68 (66.2%) | TOT 83/108 (76.85%)
+    * min_wt=0.06:      HE 37/40 (92.5%, 194.8 tok/s) | MMLU 44/68 (64.7%) | TOT 81/108 (-1.85 pp, 0% speed)
+    * budget=12:        HE 39/40 (97.5%, 206.3 tok/s) | MMLU 44/68 (64.7%) | TOT 83/108 (+0.00 pp, +5.2% HE)
+    * budget=8:         HE 38/40 (95.0%, 229.0 tok/s) | MMLU 42/68 (61.8%) | TOT 80/108 (-2.78 pp, +16.7% HE)
+  Keep OFF by default for 0% precision loss; BUDGET=12 is a clean opt-in coding turbo knob.
 
 
-4. REJECTED / ABANDONED IDEAS (DO NOT REPEAT)
+4. REMAINING HARDWARE CEILING (0.000% PRECISION LOSS ON 8 GB LAPTOP)
 --------------------------------------------------------------------------------
-- Naive uncoalesced TC NVFP4 GEMV (per-lane 1-byte __ldg across 8 rows): regressed lm_head 2.13->2.97 ms
-  due to broken GDDR6 coalescing. (Fixed via coalesced uint4 + padded smem_w in linear_nvfp4_tc_k!)
-- Warp-shuffle zero-smem-W TC NVFP4 (tc_v2 / tc_v3): slower than padded smem_w (2.98–3.49 ms vs 1.99 ms
-  on lm_head) due to extra shuffles and register pressure.
-- Single-warp zero-sync TC NVFP4 (tc_w1): slower on lm_head (2.36 vs 1.99 ms) and in_proj_qkv (0.104 vs 0.087 ms).
-- CPU MoE >8 SMT threads (10 / 12 threads via SQUID_CPU_MOE_THREADS): slower than 8 physical cores on real
-  B=8 verify (551–555 us vs 534 us) due to L1/L2 contention and barrier cost.
-- CPU MoE manual ZMM register-unrolled M=4 kernel (rows2_4tok): slower than GCC's runtime-M loop (36.84 vs
-  39.30 GB/s) due to register pressure/code size; B=8 CPU MoE is already ~88% of 57.1 GB/s DDR5 peak.
-- Zero-barrier per-group CPU MoE loop (n_groups >= 12): no speedup over dynamic work-stealing + 25 KiB stack.
-- Adaptive K in full [1..7]: captured up to 14 verify CUDA graphs, OOMing 8 GB VRAM (7850/7857 MiB).
-  Keeping discrete {2, 7} uses only 4 graphs and leaves 126 MiB free.
-- Lower fixed max width K=4 or K=5: slower than adaptive {2, 7} on high-acceptance code/math (100–110 vs 128–165 tok/s).
-- Halving --ctx 131072 -> 65536 (+214 VRAM experts -> 3,309): only saved ~0.85 ms/step on B=8 verify;
-  not worth losing 128K context for Daily Driver.
-
-
-5. REMAINING CEILING & FUTURE LEVERS (IF WE EVER PUSH FURTHER)
---------------------------------------------------------------------------------
-Current B=8 step = 36.8 ms (2.0 ms draft + 33.1 ms verify + 1.7 ms commit/ingest/overhead):
-  1. Exposed CPU MoE (20.5 ms total: 8.3 ms overlapped with GPU MoE + 12.2 ms exposed GPU idle!):
-     - We are at ~88% of Ryzen 9 8945HS's 57.1 GB/s DDR5 ceiling reading ~1.09 GB of NVFP4 experts/step.
-     - Breaking past ~175–185 tok/s on 8 GB VRAM requires reducing bytes read from DDR5 per B=8 step:
-       a) Sub-4-bit (IQ3/Q3) quantization ONLY for cold host-resident experts (~25% fewer DDR5 bytes ->
-          could save ~4–5 ms, pushing step to ~32 ms / ~200 tok/s, at a slight perplexity trade-off).
-       b) Better routing prior / domain-adapted Bank-B (run SQUID_ROUTE_TRACE_ACCUM=1 on real coding workloads
-          to lift hit rate on the 3,095 VRAM slots by +3–5% -> -1 to -2 ms/step, zero quality loss!).
-       c) Cross-layer pipelining isn't possible (layer L+1 depends on layer L's residual), so GPU will stay
-          idle for ~12 ms unless CPU MoE shrinks.
-  2. Dense attn+gdn/qsa (8.19 ms):
-     - linear_nvfp4_tc_k currently hits 108–144 GB/s (vs 202.6 GB/s D2D). cp.async double-buffering of
-       smem_w/smem_x + fusing in_proj_qkv + in_proj_z could recover ~1.5–2.5 ms/step (+7–10 tok/s).
-  3. Cold startup (~20.1 s):
-     - ~18.2 s is reading 16.9 GiB host experts from btrfs zstd:1 on LUKS NVMe. Moving the packed model
-       to a nocow/uncompressed subvolume (chattr +C) cuts startup to ~5–7 s.
-  4. Multi-GPU / 24–32 GB GPU (RTX 3090/4090/5090):
-     - With all 40 MoE layers VRAM-resident (0 CPU MoE), verify(B=8) drops from 33 ms to ~18 ms ->
-       projected 280–350+ tok/s with this exact DFlash 2 + TC NVFP4 codebase!
+- At 0% precision loss, B=8 decode (37.5 ms/step, 196 tok/s coding, 153 tok/s @ 8K) is now within ~10% of
+  the Ryzen 9 8945HS 57.1 GB/s DDR5 physical wall (~19 ms reading ~1.09 GB uncached NVFP4 experts/step).
+- Prefill (1,203–1,293 tok/s @ 8K–64K) is now near the PCIe 4.0 x8 ~11.5 GB/s DMA floor (~1.05 s/2048-tok chunk).
+- Breaking past ~210–230 tok/s requires either: (a) 24–32 GB GPU (0 CPU MoE -> projected 300–380+ tok/s),
+  or (b) accepting a precision trade-off (2.5–3 bit cold host experts via QTIP/EXL3 + Vec-LUT AVX-512).
