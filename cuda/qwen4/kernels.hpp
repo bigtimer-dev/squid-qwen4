@@ -73,6 +73,19 @@ void q4_linear_forward(
     void* stream
 );
 
+void q4_linear_forward_pair(
+    const qwen4::LinearWeight* w0, float* y0_f32,
+    const qwen4::LinearWeight* w1, float* y1_f32,
+    const void* x_f16, void* scratch_f16, int B, void* stream
+);
+
+void q4_linear_forward_triple(
+    const qwen4::LinearWeight* w0, float* y0_f32,
+    const qwen4::LinearWeight* w1, float* y1_f32,
+    const qwen4::LinearWeight* w2, float* y2_f32,
+    const void* x_f16, void* scratch_f16, int B, void* stream
+);
+
 void q4_linear_bf16_raw(
     const void* w_bf16,  // [N, K] BF16
     const void* x_f16,   // [B, K] FP16
