@@ -110,7 +110,7 @@ def query_model(
     )
     t0 = time.monotonic()
     with urllib.request.urlopen(req, timeout=600) as resp:
-        raw = json.loads(resp.read().decode("utf-8"))
+        raw = json.loads(resp.read().decode("utf-8", errors="replace"))
     dt = time.monotonic() - t0
     msg = raw["choices"][0]["message"]
     usage = raw.get("usage", {})

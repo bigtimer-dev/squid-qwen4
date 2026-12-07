@@ -410,4 +410,167 @@ void q4_mtp_fuse_inputs(
     void* stream
 );
 
+// ---- Loop4-HC v3.0 Recurrent-Depth Bridges & MTP Residual Adapter ----
+void q4_loop4hc_workspace_entry(
+    const qwen4::Loop4HCEntryWeights* w,
+    const float* anchor_hc,     // [B, 8192] FP32
+    const float* prev0_hc,      // [B, 8192] FP32 (m0)
+    const float* prev1_hc,      // optional [B, 8192] FP32 (m1 when num_prev == 2)
+    int num_prev,               // 1 or 2
+    float* out_hc,              // [B, 8192] FP32
+    float* scratch_f32,         // >= B * 33024 floats (fits inside ab.ple_scratch!)
+    int B,
+    void* stream
+);
+
+void q4_loop4hc_cross_pass_mixer(
+    const qwen4::Loop4HCMixerWeights* w,
+    const float* x_hc,          // [B, 8192] FP32 (current pass layer exit)
+    const float* tap0_hc,       // [B, 8192] FP32 (pass 0 tap)
+    const float* tap1_hc,       // optional [B, 8192] FP32 (pass 1 tap when num_prev == 2)
+    int num_prev,               // 1 or 2
+    float* out_hc,              // [B, 8192] FP32 (may alias x_hc)
+    float* scratch_f32,         // >= B * 24832 floats (fits inside ab.ple_scratch!)
+    int B,
+    void* stream
+);
+
+void q4_loop4hc_cd_hidden(
+    const float* final_hc,      // [B, 8192] FP32
+    const float* ref_hc,        // [B, 8192] FP32 (m0)
+    float omega,
+    float* out_hc,              // [B, 8192] FP32 (may alias final_hc)
+    int B,
+    void* stream
+);
+
+void q4_loop4hc_mtp_adapter(
+    const qwen4::Loop4HCMtpAdapterWeights* w,
+    void* mtp_x_inout_f16,      // [2048] FP16 (in-place residual add)
+    const void* target_x_f16,   // [2048] FP16 (saved target final_hc output)
+    void* scratch_buf,          // >= (4096 + inter_dim) * 2 bytes (fits in ab.ple_scratch!)
+    void* stream
+);
+
+// ---- DFlash 2 Parallel Block-8 Speculative Draft Kernels ----
+void q4_dflash2_capture_tap(
+    const void* src_x_f16,      // [B, 2048] FP16 (target attn_hc output)
+    void* dst_taps_f16,         // [max_rows, 10240] FP16 (VRAM or mapped pinned host)
+    int B,
+    int start_row,              // first row in src to capture (0 <= start_row < B)
+    int dst_row_off,            // row offset in dst_taps_f16
+    int tap_idx,                // 0..4 (for layers 20, 24, 28, 32, 36)
+    void* stream
+);
+
+void q4_dflash2_rmsnorm_f32_to_f16(
+    const float* x_f32,         // [B, 2048] FP32
+    const void* w_bf16,         // [2048] BF16 (1-centered!)
+    void* y_f16,                // [B, 2048] FP16
+    int B,
+    void* stream
+);
+
+void q4_dflash2_embed_block(
+    const void* embed_bf16,     // [248320, 2048] BF16 (VRAM or mapped pinned host)
+    const int32_t* anchor_tok_dev, // [1] device pointer
+    int32_t mask_token_id,      // 248077
+    const void* input_ln0_bf16, // [2048] BF16 (1-centered)
+    float* residual_f32,        // [8, 2048] FP32
+    void* x_f16,                // [8, 2048] FP16
+    void* stream
+);
+
+void q4_dflash2_conv_prepare(
+    const float* coeffs_f32,    // [8, 512] FP32 ([side=2, tap=2, group=128])
+    const void* x_f16,          // [8, 2048] FP16
+    const void* base_bf16,      // [2, 2, 2048] BF16
+    void* y_f16,                // [8, 2048] FP16
+    float* d1_out_f32,          // [8, 2, 128] FP32 (rounded via BF16)
+    void* stream
+);
+
+void q4_dflash2_conv_finish_add_rmsnorm(
+    const float* x_f32,         // [8, 2048] FP32
+    const float* d1_f32,        // [8, 2, 128] FP32
+    const void* base_bf16,      // [2, 2, 2048] BF16
+    float* residual_inout_f32,  // [8, 2048] FP32
+    const void* norm_w_bf16,    // [2048] BF16 (1-centered)
+    void* y_f16,                // [8, 2048] FP16
+    void* stream
+);
+
+void q4_dflash2_kv_store(
+    const float* k_f32,         // [N, 256] FP32
+    const float* v_f32,         // [N, 256] FP32
+    const void* k_norm_bf16,    // [128] BF16 (1-centered)
+    void* k_ring_bf16,          // [2048, 256] BF16 circular ring
+    void* v_ring_bf16,          // [2048, 256] BF16 circular ring
+    const int32_t* pos_dev,     // optional device pointer to start_pos
+    int start_pos_host,         // >= 0 overrides pos_dev[0]
+    int N,
+    void* stream
+);
+
+void q4_dflash2_gqa_attn(
+    float* q_inout_f32,         // [8, 2048] FP32 (in-place q_norm + RoPE!)
+    float* k_draft_inout_f32,   // [8, 256] FP32 (in-place k_norm + RoPE!)
+    const float* v_draft_f32,   // [8, 256] FP32
+    const void* q_norm_bf16,    // [128] BF16 (1-centered)
+    const void* k_norm_bf16,    // [128] BF16 (1-centered)
+    const void* k_ring_bf16,    // [2048, 256] BF16
+    const void* v_ring_bf16,    // [2048, 256] BF16
+    const int32_t* ctx_len_dev, // [1] device pointer to current context len
+    void* out_f16,              // [8, 2048] FP16
+    void* stream
+);
+
+void q4_dflash2_swiglu(
+    const float* gate_f32,      // [8, 6144] FP32
+    const float* up_f32,        // [8, 6144] FP32
+    void* out_f16,              // [8, 6144] FP16
+    void* stream
+);
+
+void q4_dflash2_topk16(
+    const float* logits_f32,    // [7, vocab_size] FP32
+    float* pool_v_scratch,      // [7, 128 * 16] FP32
+    int32_t* pool_i_scratch,    // [7, 128 * 16] INT32
+    int32_t* cand_ids_out,      // [7, 16] INT32
+    float* unary_logits_out,    // [7, 16] FP32
+    int vocab_size,
+    void* stream
+);
+
+void q4_dflash2_select_path(
+    const float* h_proj_f32,    // [7, 256] FP32
+    const int32_t* cand_ids,    // [7, 16] INT32
+    const float* unary_logits,  // [7, 16] FP32
+    const int32_t* anchor_tok_dev, // [1] INT32
+    const void* pred_cb_bf16,   // [248320, 256] BF16 (mapped pinned host)
+    const void* succ_cb_bf16,   // [248320, 256] BF16 (mapped pinned host)
+    float* scores_scratch,      // [7, 16, 16] FP32
+    const qwen4::SampleConfig* cfg_dev, // nullable (null or inv_temp <= 0 => greedy)
+    int32_t* out_draft_toks,    // [7] INT32
+    int32_t* out_verify_toks,   // [8] INT32 ([anchor_tok, draft[0..6]])
+    float* out_q_rows,          // [7, 16] FP32
+    int32_t* out_chosen_idx,    // [7] INT32
+    float* out_conf,            // [7] FP32 (per-slot top-16 softmax confidence)
+    void* stream
+);
+
+void q4_dflash2_verify_stochastic(
+    const float* target_logits, // [B_ver, vocab_size] FP32
+    const int32_t* draft_toks,  // [n_draft] INT32
+    const int32_t* cand_ids,    // [7, 16] INT32
+    const float* q_rows,        // [7, 16] FP32
+    const int32_t* chosen_idx,  // [7] INT32
+    const qwen4::SampleConfig* cfg_dev, // [1] (with base seed, inv_temp, top_p, top_k, min_p, seen_bits, presence_penalty)
+    int32_t stop_token_id,
+    int n_draft,
+    int vocab_size,
+    int32_t* out_result,        // [2] INT32: [n_accept, bonus_tok]
+    void* stream
+);
+
 } // extern "C"

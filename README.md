@@ -2,8 +2,8 @@
 
 A high-performance, zero-dependency Zig + CUDA + AVX-512 VNNI inference engine built specifically for **`Qwen/Qwen4-35B-A3B`** (and **`OBLITERATUS/Qwen4-35B-A3B-OBLITERATED`**) on **8 GB VRAM consumer laptops** (tested on **NVIDIA RTX 4060 Laptop 8 GB `sm_89` + AMD Ryzen 9 8945HS + 32 GB DDR5 + NVMe SSD**).
 
-- **`~100 tok/s` unseen decode at 128K active context on 8 GB VRAM** (`99.7–100.1 tok/s` 6-prompt median, peak `104.0–106.1 tok/s` with native host-MoE MTP + Prompt Lookup; `71.45 tok/s` raw no-spec; `90.9–100.9 tok/s` verified on OBLITERATED)
-- **`77–81 tok/s` speculative decode & `1,102–1,193 tok/s` Tensor Core prefill across `8K–64K`** (`64K` prefill in **`59.5 s`** — nearly **2× faster** via `B=2048` aliased prefill scratch, 64-slot ring-buffered PCIe staging, and `mma.sync.m16n8k16` Tensor Core QSA indexer + attention)
+- **`128–165 tok/s` speculative decode with native DFlash 2 (`RadixArk/Qwen4-35B-A3B-Dflash2`)** (`147–165 tok/s` math, `120–139 tok/s` code, **`139–140 tok/s` across `8K–64K` (`+72–80%` vs MTP 1)**, `106–109 tok/s` verified on stochastic `OBLITERATED`) via fused `mma.sync.m16n8k16` + `prmt.b32` Tensor Core NVFP4 dense & GPU cached MoE kernels in only **`159 MiB` VRAM**, keeping `3,095` cached host experts; or **`~100 tok/s`** with built-in host-MoE MTP + Prompt Lookup (`71.45 tok/s` raw no-spec)
+- **`139–140 tok/s` DFlash 2 (`77–81 tok/s` MTP) decode & `1,154–1,231 tok/s` Tensor Core prefill across `8K–64K`** (`64K` prefill in **`56.8 s`** — nearly **2× faster** via `B=2048` aliased prefill scratch, 64-slot ring-buffered PCIe staging, and `mma.sync.m16n8k16` Tensor Core QSA indexer + attention)
 - **Exact `121,716`-token (93% ctx) & `106,358`-token dual-needle retrieval** (`1,041.9 tok/s` prefill at `121.7K` in `116.8 s`, `67.3–69.9 tok/s` decode; 2/2 exact recall verified on both stock and OBLITERATED)
 - **`27×` faster multi-turn TTFT (`4,689 ms → 166 ms`)** via zero-VRAM 16-slot LRU **PrefixStore** (`2 GiB` host RAM default + optional `--cache-dir` atomic `.q4kv` disk persistence with `7.1×` warm cross-restart restore)
 - **`19.2–20.2 s` warm startup** via disk-cached pre-quantized NVFP4 dense & host-MoE MTP arenas + 4-thread `O_DIRECT` host loader
@@ -24,9 +24,9 @@ A high-performance, zero-dependency Zig + CUDA + AVX-512 VNNI inference engine b
 2. **4-Stream Hyper-Connections + Layer-1 NVMe PLE**
    - Zero-centered grouped RMSNorm `(1 + w)`, split-K 132-CTA `hc_down_and_inject_nvfp4_k`, and fused `B=1..8` 4-stream HC pre-mix/post-combine (`cuda/qwen4/kernels_hc_ple.cu`).
    - Exact 64-bit Qwen4 n-gram hashing (`cpu/ple_reader.c`, EOS-boundary aware) streams the **19.07 GiB FP8 PLE table** (`160,003,584 × 128`) directly from NVMe with a 16 MiB direct-mapped RAM cache and a 4-thread reader pool pinned to SMT CPUs 9–12, prefetched asynchronously on CPU 8 while the GPU runs Embed + Layer 0.
-3. **Native Host-MoE MTP + Prompt Lookup Speculative Decoding**
-   - Uses Qwen4's built-in 1-layer Multi-Token Prediction (`mtp.*`, 31 tensors, present in both stock and OBLITERATED checkpoints) with **host-resident MTP NVFP4 experts** (`+433 MiB` pinned host RAM, reclaiming `+432 MiB` VRAM for `+256` persistent Target Bank-B slots -> `3,129` cached experts), pruned `98,304`-row draft LM head, fused deferred `B=2` refresh+draft CUDA Graph (`n_accept == 1`, ~92% of steps), and graph-captured greedy verify argmax.
-   - Stacks seamlessly with **zero-VRAM Prompt Lookup (`--lookup`)** n-gram speculation for code edits, JSON, and tool calls, verified through split `B=2..8` CUDA Graphs with exact zero-copy GDN/PLE/QSA rollback.
+3. **Native DFlash 2 Block-8 & Host-MoE MTP + Prompt Lookup Speculative Decoding**
+   - **DFlash 2 (`--dflash2 <DIR>`, `RadixArk/Qwen4-35B-A3B-Dflash2`)**: 5-layer block-8 diffusion drafter with target taps at layers `[20, 24, 28, 32, 36]`, grouped dynamic 2-tap conv (`G=128`), causal SWA-2048 GQA-8 BF16 KV ring (`10 MiB` VRAM), rank-256 bilinear lattice path selector reading codebooks from zero-copy pinned host RAM (`242.5 MiB` RAM, `0 MiB` VRAM), CUDA-Graph-captured **`2.0 ms`** draft pass (`98,304`-row pruned draft vocab), fused `mma.sync.m16n8k16` + `prmt.b32` Tensor Core NVFP4 verify (`33–35 ms` at `B=8` for both dense projections and GPU cached MoE with full-FP32 SwiGLU dynamic scaling), parallel CPU MoE reduction with smart keepalive pausing, and confidence-gated discrete adaptive `{2, 7}` verify width (`--dflash2-mode nvfp4|fp8|exact`, `159.2 MiB` total VRAM, `0.17–0.21 s` warm cache load, lossless greedy & stochastic rejection sampling, full `PrefixStore` KV-ring snapshotting).
+   - **Built-in Host-MoE MTP (`--mtp 1`) + Prompt Lookup (`--lookup`)**: Uses Qwen4's built-in 1-layer Multi-Token Prediction (`mtp.*`, 31 tensors, present in both stock and OBLITERATED checkpoints) with **host-resident MTP NVFP4 experts** (`+433 MiB` pinned host RAM, reclaiming `+432 MiB` VRAM for `+256` persistent Target Bank-B slots -> `3,129` cached experts), pruned `98,304`-row draft LM head, and zero-VRAM Prompt Lookup n-gram speculation, verified through zero-spill deduplicated GPU NVFP4 MoE + `B=2..8` split CUDA Graphs with exact zero-copy GDN/PLE/QSA rollback.
 4. **Global Top-K VRAM Decode Cache + AVX-512 VNNI CPU MoE**
    - Each NVFP4 expert is only **`1.6875 MiB`** (`hidden=2048`, `inter=512`, dual `es_gate`/`es_up` scales).
    - All 40 target layers + 1 MTP layer of NVFP4 experts (`17.30 GiB`) live in `2 MiB` THP pinned host RAM; **3,129 hottest target experts globally across all 40 layers** (`327` dynamic online EWMA-adapting Bank-A slots aliased in the disjoint-aliased `B=2048` prefill workspace + `2,802` persistent Bank-B slots; `3,255` with `--mtp 0`) are cached in spare VRAM seeded from a multi-domain routing prior (`tools/decode-cache/qwen4-35b-a3b-routing-prior.bin`). Prefill streams uncached experts through a **64-slot ring-buffered async PCIe pipeline** overlapping Bank-B Tensor Core compute with continuous DMA.
@@ -39,24 +39,26 @@ A high-performance, zero-dependency Zig + CUDA + AVX-512 VNNI inference engine b
 
 ## Measured Benchmarks (RTX 4060 Laptop 8 GB + Ryzen 9 8945HS)
 
-Default configuration: `--mode nvfp4 --kv q4 --ctx 131072 --mtp 1 --mtp-vocab 98304 --lookup`, `SQUID_QWEN4_VRAM_LAYERS=0` (`3,129` cached experts: `327` dynamic Bank-A + `2,802` persistent Bank-B, `126 MiB` free VRAM, `19.2–20.4 s` warm load).
+Default configuration: `--mode nvfp4 --kv q4 --ctx 131072 --dflash2 ~/Work/models/qwen4-35b-a3b-dflash2 --dflash2-mode nvfp4 --dflash2-vocab 98304 --lookup` (or `--mtp 1 --mtp-vocab 98304 --lookup` fallback), `SQUID_QWEN4_VRAM_LAYERS=0` (`3,095` cached experts w/ DFlash 2 or `3,129` w/ MTP, `126 MiB` free VRAM, `~19–20 s` warm load).
 
-### Short-Context Unseen Decode (`256` tokens)
+### Short-Context Decode (DFlash 2 vs Host-MoE MTP vs No-Spec)
 | Workload | Decode Speed | Notes |
 | :--- | ---: | :--- |
+| Warm GSM8K Math (`effort=high`, `--dflash2`, adaptive `{2,7}`) | **`147.0–164.9 tok/s`** | **`+58% to +77%` vs MTP 1 (`93.09 tok/s`)**; peak **`174.9 tok/s`**; exact BF16 AL=`5.86` (matches RadixArk `5.80`) |
+| Warm TypeScript Express CRUD (`effort=off`, `--dflash2`, adaptive `{2,7}`) | **`120.3–128.5 tok/s`** | **`+28% to +37%` vs MTP 1 (`93.85 tok/s`)**; up to **`139.0 tok/s`** |
+| `Qwen4-35B-A3B OBLITERATED` (`effort=high`, `T=0.70, min_p=0.08`, `--dflash2`) | **`106.2–108.5 tok/s`** | Stochastic lossless verification (`70.9%` acc, coherent invariant proof) |
 | 6-prompt unseen panel median (`--mtp 1 --mtp-vocab 98304 --lookup`) | **`99.70–100.10 tok/s`** | Peak **`104.0–106.1 tok/s`** (`+41.0%` vs `70.75` no-spec) |
 | 6-prompt unseen panel median (no-spec baseline, `--mtp 0`) | **`71.45 tok/s`** | Short prefill median **`211.6 ms`** (`-13.8%` vs `245.4 ms`) |
-| `Qwen4-35B-A3B OBLITERATED` (`effort=off`, greedy Rust code) | **`100.88 tok/s`** | `96.3%` MTP acc (`dl=1.96`), `19.20 s` warm load |
-| `Qwen4-35B-A3B OBLITERATED` (`effort=low`, `T=0.70, min_p=0.08`) | **`90.94 tok/s`** | Stochastic thinking (`72.8%` MTP acc, `dl=1.73`) |
+| `Qwen4-35B-A3B OBLITERATED` (`effort=off`, greedy Rust code, `--mtp 1`) | **`100.88 tok/s`** | `96.3%` MTP acc (`dl=1.96`), `19.20 s` warm load |
 
-### Long-Context Scaling (`1K → 122K`, `--ctx 131072` VRAM Q4 KV, `--mtp 1 --mtp-vocab 98304`)
-| Context | Prefill | Decode (`--mtp 1`) | Free VRAM |
-| ---: | ---: | ---: | ---: |
-| `1,024` | **`646.9 tok/s`** (`1.58 s`) | **`77.33 tok/s`** | `126 MiB` |
-| `8,192` | **`1,192.8 tok/s`** (`6.87 s`) | **`79.31 tok/s`** | `126 MiB` |
-| `32,768` | **`1,132.3 tok/s`** (`28.94 s`) | **`77.77 tok/s`** | `126 MiB` |
-| `65,536` | **`1,101.8 tok/s`** (`59.48 s`) | **`80.97 tok/s`** | `126 MiB` |
-| **`121,716` (93% ctx)** | **`1,041.9 tok/s`** (`116.8 s`) | **`67.30 tok/s`** | `126 MiB` |
+### Long-Context Scaling (`1K → 122K`, `--ctx 131072` VRAM Q4 KV)
+| Context | Prefill | Decode (`--dflash2`) | Decode (`--mtp 1`) | Free VRAM |
+| ---: | ---: | ---: | ---: | ---: |
+| `1,024` | **`659.6 tok/s`** | `68.46 tok/s` | **`77.33 tok/s`** | `126 MiB` |
+| `8,192` | **`1,231.1 tok/s`** | **`139.64 tok/s`** (`+76%`) | `79.31 tok/s` | `126 MiB` |
+| `32,768` | **`1,182.1 tok/s`** | **`140.36 tok/s`** (`+80%`) | `77.77 tok/s` | `126 MiB` |
+| `65,536` | **`1,154.2 tok/s`** | **`138.86 tok/s`** (`+72%`) | `80.97 tok/s` | `126 MiB` |
+| **`121,716` (93% ctx)** | **`1,041.9 tok/s`** (`116.8 s`) | — | **`67.30 tok/s`** | `126 MiB` |
 
 ### Multi-Turn PrefixStore TTFT (`2,335`-token system prompt + diverging user turns)
 | Path | Prefill TTFT | Speedup |
@@ -105,11 +107,11 @@ python3 tools/pack-qwen4/pack_obliterated.py
 
 ### 3. Run the OpenAI-Compatible API Server
 ```bash
-# Stock Qwen4-35B-A3B (~100 tok/s with host-MoE MTP + Prompt Lookup + 2 GiB RAM PrefixStore)
+# Stock Qwen4-35B-A3B (120-134 tok/s with DFlash 2 NVFP4 + Prompt Lookup + 2 GiB RAM PrefixStore)
 SQUID_CPU_MOE=1 SQUID_CPU_MOE_KEEPALIVE=20 SQUID_QWEN4_VRAM_LAYERS=0 \
 ./zig-out/bin/squid-qwen4 serve ~/Work/models/qwen4-35b-a3b-squid \
   --mode nvfp4 --kv q4 --ctx 131072 --effort high \
-  --mtp 1 --mtp-vocab 98304 --lookup \
+  --dflash2 ~/Work/models/qwen4-35b-a3b-dflash2 --dflash2-mode nvfp4 --dflash2-vocab 98304 --lookup \
   --prior tools/decode-cache/qwen4-35b-a3b-routing-prior.bin \
   --host 127.0.0.1 --port 8080
 
@@ -117,11 +119,12 @@ SQUID_CPU_MOE=1 SQUID_CPU_MOE_KEEPALIVE=20 SQUID_QWEN4_VRAM_LAYERS=0 \
 SQUID_CPU_MOE=1 SQUID_CPU_MOE_KEEPALIVE=20 SQUID_QWEN4_VRAM_LAYERS=0 \
 ./zig-out/bin/squid-qwen4 serve ~/Work/models/qwen4-35b-a3b-obliterated-squid \
   --mode nvfp4 --kv q4 --ctx 131072 --effort high \
-  --mtp 1 --mtp-vocab 98304 --lookup \
+  --dflash2 ~/Work/models/qwen4-35b-a3b-dflash2 --dflash2-mode nvfp4 --dflash2-vocab 98304 --lookup \
   --temp 0.70 --top-p 0.95 --min-p 0.08 --top-k 0 \
   --prior tools/decode-cache/qwen4-35b-a3b-routing-prior.bin \
   --host 127.0.0.1 --port 8080
 ```
+*(No DFlash 2 checkpoint downloaded? Replace `--dflash2 ...` with `--mtp 1 --mtp-vocab 98304` to use Qwen4's built-in host-MoE MTP drafter.)*
 Or test single prompts / vision / benchmarks / long-context sweeps:
 ```bash
 ./zig-out/bin/squid-qwen4 generate ~/Work/models/qwen4-35b-a3b-squid --effort low --mtp 1 --mtp-vocab 98304 --lookup --prompt "Write a lock-free ring buffer in Rust."
@@ -137,7 +140,7 @@ Or test single prompts / vision / benchmarks / long-context sweeps:
 
 See [USAGE_AND_RECOMMENDATIONS.txt](USAGE_AND_RECOMMENDATIONS.txt) for complete presets, memory budgets, environment variables, and tuning notes:
 
-- **Daily Driver (`<= 128K`):** `--mode nvfp4 --kv q4 --ctx 131072 --effort high --mtp 1 --mtp-vocab 98304 --lookup`, `SQUID_QWEN4_VRAM_LAYERS=0` with `--prior` (`~100 tok/s` short, `78–81 tok/s` @ 8K–64K, `1,102–1,193 tok/s` prefill @ 8K–64K, `1,042 tok/s` @ 122K, `27×` multi-turn prefix TTFT, `3,129` cached experts, `126 MiB` free VRAM). For **`Qwen4-35B-A3B OBLITERATED`**, add `--temp 0.70 --top-p 0.95 --min-p 0.08 --top-k 0` (`91–101 tok/s` decode, `1,030 tok/s` prefill verified).
-- **Fast Instant Reply:** Same as Daily Driver with `--effort off` (`~100 tok/s`, zero thinking delay; for OBLITERATED use `--temp 0.70 --top-p 0.80 --min-p 0 --top-k 20`).
+- **Daily Driver (`<= 128K`):** `--mode nvfp4 --kv q4 --ctx 131072 --effort high --dflash2 ~/Work/models/qwen4-35b-a3b-dflash2 --dflash2-mode nvfp4 --dflash2-vocab 98304 --lookup`, `SQUID_QWEN4_VRAM_LAYERS=0` with `--prior` (`128–165 tok/s` math/code, **`139–140 tok/s` @ 8K–64K**, `1,154–1,231 tok/s` prefill @ 8K–64K, `1,042 tok/s` @ 122K, `27×` multi-turn prefix TTFT, `3,095` cached experts, `126 MiB` free VRAM). For **`Qwen4-35B-A3B OBLITERATED`**, add `--temp 0.70 --top-p 0.95 --min-p 0.08 --top-k 0` (`106–109 tok/s` stochastic verified).
+- **Fast Instant Reply:** Same as Daily Driver with `--effort off` (`~120–122 tok/s` code, zero thinking delay; for OBLITERATED use `--temp 0.70 --top-p 0.80 --min-p 0 --top-k 20`).
 - **High-Precision:** `--mode fp8 --kv bf16 --ctx 65536 --mtp 1 --mtp-vocab 98304 --lookup` (lossless KV + FP8 dense weights + host-MoE MTP).
 - **Ultra-Long (`256K–1M`):** Add `--kv-basin` (BasinQSA host-backed cold QSA KV) for `256K+` contexts on 8 GB VRAM.

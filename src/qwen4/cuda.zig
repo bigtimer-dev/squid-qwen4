@@ -85,6 +85,73 @@ pub const CMtpWeights = extern struct {
     final_hc: CHyperConnWeights = .{},
 };
 
+pub const CLoop4HCEntryWeights = extern struct {
+    q_proj: ?[*]const f32 = null,
+    k_proj: ?[*]const f32 = null,
+    q_horizon_emb: ?[*]const f32 = null,
+    slot_biases: ?[*]const f32 = null,
+    norm_s_w1: ?[*]const f32 = null,
+    norm_a_w1: ?[*]const f32 = null,
+    entry_a: ?[*]const f32 = null,
+    entry_b: ?[*]const f32 = null,
+    g_open_eff: ?[*]const f32 = null,
+    g_mix_eff: ?[*]const f32 = null,
+};
+
+pub const CLoop4HCMixerWeights = extern struct {
+    q_proj: ?[*]const f32 = null,
+    k_proj: ?[*]const f32 = null,
+    q_horizon_emb: ?[*]const f32 = null,
+    slot_biases: ?[*]const f32 = null,
+    norm_w1: ?[*]const f32 = null,
+    mix_a: ?[*]const f32 = null,
+    mix_b: ?[*]const f32 = null,
+    g_state_eff: ?[*]const f32 = null,
+    gamma_eff: ?[*]const f32 = null,
+};
+
+pub const CLoop4HCMtpAdapterWeights = extern struct {
+    enabled: i32 = 0,
+    inter_dim: i32 = 0,
+    norm_m_f16: ?*const anyopaque = null,
+    norm_t_f16: ?*const anyopaque = null,
+    w_gate_f16: ?*const anyopaque = null,
+    w_up_f16: ?*const anyopaque = null,
+    w_down_f16: ?*const anyopaque = null,
+};
+
+pub const CDFlash2ConvWeights = extern struct {
+    base_kernel: ?*const anyopaque = null,
+    kernel_proj: CLinearWeight = .{},
+};
+
+pub const CDFlash2LayerWeights = extern struct {
+    input_ln: ?*const anyopaque = null,
+    post_attn_ln: ?*const anyopaque = null,
+    q_proj: CLinearWeight = .{},
+    k_proj: CLinearWeight = .{},
+    v_proj: CLinearWeight = .{},
+    o_proj: CLinearWeight = .{},
+    q_norm: ?*const anyopaque = null,
+    k_norm: ?*const anyopaque = null,
+    gate_proj: CLinearWeight = .{},
+    up_proj: CLinearWeight = .{},
+    down_proj: CLinearWeight = .{},
+    attn_conv: CDFlash2ConvWeights = .{},
+    mlp_conv: CDFlash2ConvWeights = .{},
+};
+
+pub const CDFlash2Weights = extern struct {
+    loaded: u8 = 0,
+    fc: CLinearWeight = .{},
+    hidden_norm: ?*const anyopaque = null,
+    final_norm: ?*const anyopaque = null,
+    sel_hidden_proj: CLinearWeight = .{},
+    pred_codebook: ?*const anyopaque = null,
+    succ_codebook: ?*const anyopaque = null,
+    layers: [5]CDFlash2LayerWeights = @splat(.{}),
+};
+
 pub const CSampleConfig = extern struct {
     inv_temp: f32 = 0.0,
     top_p: f32 = 0.95,
@@ -266,6 +333,25 @@ pub extern "c" fn q4_mtp_fuse_inputs(
     scratch_buf: *anyopaque, gemm_scratch: ?*anyopaque, H_mtp_out: [*]f32,
     B: i32, global_h_norm: i32, stream: ?*anyopaque,
 ) void;
+pub extern "c" fn q4_loop4hc_workspace_entry(
+    w: *const CLoop4HCEntryWeights,
+    anchor_hc: [*]const f32, prev0_hc: [*]const f32, prev1_hc: ?[*]const f32, num_prev: i32,
+    out_hc: [*]f32, scratch_f32: [*]f32, B: i32, stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_loop4hc_cross_pass_mixer(
+    w: *const CLoop4HCMixerWeights,
+    x_hc: [*]const f32, tap0_hc: [*]const f32, tap1_hc: ?[*]const f32, num_prev: i32,
+    out_hc: [*]f32, scratch_f32: [*]f32, B: i32, stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_loop4hc_cd_hidden(
+    final_hc: [*]const f32, ref_hc: [*]const f32, omega: f32,
+    out_hc: [*]f32, B: i32, stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_loop4hc_mtp_adapter(
+    w: *const CLoop4HCMtpAdapterWeights,
+    mtp_x_inout_f16: *anyopaque, target_x_f16: *const anyopaque,
+    scratch_buf: *anyopaque, stream: ?*anyopaque,
+) void;
 
 // ---- CPU AVX-512 VNNI MoE ----
 pub extern "c" fn q4_cpu_moe_available() i32;
@@ -319,3 +405,114 @@ pub extern "c" fn q4_vision_forward(args: *const Q4VisionArgs, stream: ?*anyopaq
 pub extern "c" fn squid_image_probe(buf: [*]const u8, len: usize, w: *c_int, h: *c_int) c_int;
 pub extern "c" fn squid_image_decode_rgb(buf: [*]const u8, len: usize, w: *c_int, h: *c_int) ?[*]u8;
 pub extern "c" fn squid_image_free(p: ?[*]u8) void;
+
+// ---- DFlash 2 Parallel Block-8 Speculative Draft ----
+pub extern "c" fn q4_dflash2_capture_tap(
+    src_x_f16: *const anyopaque,
+    dst_taps_f16: *anyopaque,
+    B: i32,
+    start_row: i32,
+    dst_row_off: i32,
+    tap_idx: i32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_dflash2_rmsnorm_f32_to_f16(
+    x_f32: [*]const f32,
+    w_bf16: *const anyopaque,
+    y_f16: *anyopaque,
+    B: i32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_dflash2_embed_block(
+    embed_bf16: *const anyopaque,
+    anchor_tok_dev: [*]const i32,
+    mask_token_id: i32,
+    input_ln0_bf16: *const anyopaque,
+    residual_f32: [*]f32,
+    x_f16: *anyopaque,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_dflash2_conv_prepare(
+    coeffs_f32: [*]const f32,
+    x_f16: *const anyopaque,
+    base_bf16: *const anyopaque,
+    y_f16: *anyopaque,
+    d1_out_f32: [*]f32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_dflash2_conv_finish_add_rmsnorm(
+    x_f32: [*]const f32,
+    d1_f32: [*]const f32,
+    base_bf16: *const anyopaque,
+    residual_inout_f32: [*]f32,
+    norm_w_bf16: *const anyopaque,
+    y_f16: *anyopaque,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_dflash2_kv_store(
+    k_f32: [*]const f32,
+    v_f32: [*]const f32,
+    k_norm_bf16: *const anyopaque,
+    k_ring_bf16: *anyopaque,
+    v_ring_bf16: *anyopaque,
+    pos_dev: ?[*]const i32,
+    start_pos_host: i32,
+    N: i32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_dflash2_gqa_attn(
+    q_inout_f32: [*]f32,
+    k_draft_inout_f32: [*]f32,
+    v_draft_f32: [*]const f32,
+    q_norm_bf16: *const anyopaque,
+    k_norm_bf16: *const anyopaque,
+    k_ring_bf16: *const anyopaque,
+    v_ring_bf16: *const anyopaque,
+    ctx_len_dev: [*]const i32,
+    out_f16: *anyopaque,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_dflash2_swiglu(
+    gate_f32: [*]const f32,
+    up_f32: [*]const f32,
+    out_f16: *anyopaque,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_dflash2_topk16(
+    logits_f32: [*]const f32,
+    pool_v_scratch: [*]f32,
+    pool_i_scratch: [*]i32,
+    cand_ids_out: [*]i32,
+    unary_logits_out: [*]f32,
+    vocab_size: i32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_dflash2_select_path(
+    h_proj_f32: [*]const f32,
+    cand_ids: [*]const i32,
+    unary_logits: [*]const f32,
+    anchor_tok_dev: [*]const i32,
+    pred_cb_bf16: *const anyopaque,
+    succ_cb_bf16: *const anyopaque,
+    scores_scratch: [*]f32,
+    cfg_dev: ?*const CSampleConfig,
+    out_draft_toks: [*]i32,
+    out_verify_toks: [*]i32,
+    out_q_rows: [*]f32,
+    out_chosen_idx: [*]i32,
+    out_conf: [*]f32,
+    stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_dflash2_verify_stochastic(
+    target_logits: [*]const f32,
+    draft_toks: [*]const i32,
+    cand_ids: [*]const i32,
+    q_rows: [*]const f32,
+    chosen_idx: [*]const i32,
+    cfg_dev: *const CSampleConfig,
+    stop_token_id: i32,
+    n_draft: i32,
+    vocab_size: i32,
+    out_result: [*]i32,
+    stream: ?*anyopaque,
+) void;
