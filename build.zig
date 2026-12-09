@@ -87,7 +87,7 @@ pub fn build(b: *std.Build) void {
         for (q4_cuda_headers) |hdr| nvcc.addFileInput(b.path(hdr));
         qwen4_module.addObjectFile(obj_file);
     }
-    qwen4_module.addCSourceFile(.{ .file = b.path("cpu/cpu_moe_qwen4.c"), .flags = &.{ "-O3", "-std=gnu11", "-fno-strict-aliasing" } });
+    qwen4_module.addCSourceFile(.{ .file = b.path("cpu/cpu_moe_qwen4.c"), .flags = &.{ "-O3", "-std=gnu11", "-fno-strict-aliasing", "-mtune=znver4" } });
     qwen4_module.addCSourceFile(.{ .file = b.path("cpu/ple_reader.c"), .flags = &.{ "-O3", "-std=gnu11" } });
     qwen4_module.addCSourceFile(.{ .file = b.path("cpu/image_decode.c"), .flags = &.{ "-O3", "-std=gnu11" } });
     qwen4_module.addIncludePath(b.path("cpu"));
@@ -138,7 +138,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     q4_test_mod.addCSourceFile(.{ .file = b.path("cpu/ple_reader.c"), .flags = &.{ "-O2", "-std=gnu11" } });
-    q4_test_mod.addCSourceFile(.{ .file = b.path("cpu/cpu_moe_qwen4.c"), .flags = &.{ "-O3", "-std=gnu11", "-fno-strict-aliasing" } });
+    q4_test_mod.addCSourceFile(.{ .file = b.path("cpu/cpu_moe_qwen4.c"), .flags = &.{ "-O3", "-std=gnu11", "-fno-strict-aliasing", "-mtune=znver4" } });
     q4_test_mod.addCSourceFile(.{ .file = b.path("cpu/image_decode.c"), .flags = &.{ "-O2", "-std=gnu11" } });
     q4_test_mod.addIncludePath(b.path("cpu"));
     q4_test_mod.linkSystemLibrary("png16", .{});
