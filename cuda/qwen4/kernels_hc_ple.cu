@@ -351,8 +351,8 @@ __global__ void ple_dilated_conv_add_k(
     const float* __restrict__ norm_gated,    // [B, 8192]
     const float* __restrict__ gated,         // [B, 8192]
     const __nv_bfloat16* __restrict__ w,     // [8192, 4]
-    const float* __restrict__ conv_state_in, // [9, 8192]
-    float* __restrict__ conv_state_out,      // [9, 8192] (may alias conv_state_in)
+    const float* conv_state_in,              // [9, 8192]
+    float* conv_state_out,                   // [9, 8192] (may alias conv_state_in)
     float* __restrict__ H_inout,             // [B, 8192]
     int B
 ) {

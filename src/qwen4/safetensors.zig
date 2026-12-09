@@ -353,6 +353,7 @@ pub const SafetensorsFile = struct {
             var off1: u64 = 0;
             while (pos < hdr.len) {
                 skip_ws(hdr, &pos);
+                tiger.assert(pos < hdr.len);
                 if (hdr[pos] == '}') {
                     pos += 1;
                     break;
@@ -364,25 +365,28 @@ pub const SafetensorsFile = struct {
                 const fkey = parse_string(hdr, &pos);
                 const fname = hdr[fkey.off .. fkey.off + fkey.len];
                 skip_ws(hdr, &pos);
-                tiger.assert(hdr[pos] == ':');
+                tiger.assert(pos < hdr.len and hdr[pos] == ':');
                 pos += 1;
                 skip_ws(hdr, &pos);
+                tiger.assert(pos < hdr.len);
                 if (std.mem.eql(u8, fname, "dtype")) {
                     const ds = parse_string(hdr, &pos);
                     dtype = parse_dtype(hdr[ds.off .. ds.off + ds.len]);
                 } else if (std.mem.eql(u8, fname, "data_offsets")) {
-                    tiger.assert(hdr[pos] == '[');
+                    tiger.assert(pos < hdr.len and hdr[pos] == '[');
                     pos += 1;
                     skip_ws(hdr, &pos);
                     off0 = parse_u64(hdr, &pos);
                     skip_ws(hdr, &pos);
-                    tiger.assert(hdr[pos] == ',');
+                    tiger.assert(pos < hdr.len and hdr[pos] == ',');
                     pos += 1;
                     skip_ws(hdr, &pos);
                     off1 = parse_u64(hdr, &pos);
                     skip_ws(hdr, &pos);
-                    tiger.assert(hdr[pos] == ']');
+                    tiger.assert(pos < hdr.len and hdr[pos] == ']');
                     pos += 1;
+                    tiger.assert(off1 >= off0);
+                    tiger.assert(self.data_base_offset + off1 <= self.file_bytes);
                 } else {
                     skip_value(hdr, &pos);
                 }

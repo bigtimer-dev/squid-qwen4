@@ -5,6 +5,7 @@ import argparse
 import gzip
 import json
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -12,6 +13,7 @@ import urllib.request
 from pathlib import Path
 
 FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+UNCLOSED_FENCE_RE = re.compile(r"^\s*```(?:python|py)?\s*\n(.*)$", re.DOTALL | re.IGNORECASE)
 
 
 def load_problems(path: Path) -> list[dict]:
@@ -42,7 +44,11 @@ def extract_code(content: str, problem: dict) -> str:
         def_blocks = [b for b in blocks if re.search(rf"\bdef\s+{re.escape(entry)}\b", b)]
         code = (def_blocks[-1] if def_blocks else blocks[-1]).strip("\n")
     else:
-        code = (content or "").strip()
+        m_unclosed = UNCLOSED_FENCE_RE.search(content or "")
+        if m_unclosed:
+            code = m_unclosed.group(1).rstrip("`").strip("\n")
+        else:
+            code = (content or "").strip()
 
     if re.search(rf"^\s*def\s+{re.escape(entry)}\b", code, re.MULTILINE):
         preamble = extract_preamble(prompt, entry)
@@ -57,11 +63,58 @@ def extract_code(content: str, problem: dict) -> str:
     return prompt + code + "\n"
 
 
-def check_solution(code: str, problem: dict, timeout_s: float = 10.0) -> tuple[bool, str]:
+_SANDBOX_RUNNER = (
+    "import resource, sys\n"
+    "def _cap(lim, v):\n"
+    "    try: resource.setrlimit(lim, (v, v))\n"
+    "    except Exception: pass\n"
+    "_cap(resource.RLIMIT_AS, 1024 * 1024 * 1024)\n"
+    "_cap(resource.RLIMIT_CPU, int(sys.argv[1]))\n"
+    "_cap(resource.RLIMIT_FSIZE, 16 * 1024 * 1024)\n"
+    "_cap(resource.RLIMIT_NPROC, 32)\n"
+    "code = sys.stdin.read()\n"
+    "exec(compile(code, '<humaneval>', 'exec'), {'__name__': '__main__'})\n"
+)
+
+
+def check_solution(
+    code: str,
+    problem: dict,
+    timeout_s: float = 10.0,
+    unsafe_no_sandbox: bool = False,
+) -> tuple[bool, str]:
     script = f"{code}\n\n{problem['test']}\n\ncheck({problem['entry_point']})\n"
+    cpu_lim = str(max(2, int(timeout_s) + 2))
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        if not unsafe_no_sandbox:
+            return False, "bwrap sandbox not found (install bubblewrap or pass --unsafe-no-sandbox)"
+        cmd = [sys.executable, "-c", _SANDBOX_RUNNER, cpu_lim]
+    else:
+        cmd = [
+            bwrap,
+            "--unshare-all",
+            "--die-with-parent",
+            "--ro-bind", "/usr", "/usr",
+            "--ro-bind-try", "/lib", "/lib",
+            "--ro-bind-try", "/lib64", "/lib64",
+            "--ro-bind-try", "/bin", "/bin",
+            "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
+            "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
+            "--tmpfs", "/tmp",
+            "--proc", "/proc",
+            "--dev", "/dev",
+            "--chdir", "/tmp",
+            "--",
+            sys.executable,
+            "-c",
+            _SANDBOX_RUNNER,
+            cpu_lim,
+        ]
     try:
         proc = subprocess.run(
-            [sys.executable, "-c", script],
+            cmd,
+            input=script,
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -138,7 +191,12 @@ def main():
     ap.add_argument("--effort", default="high")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--unsafe-no-sandbox", action="store_true", help="Allow running untrusted LLM code without bwrap if bwrap is unavailable")
     args = ap.parse_args()
+
+    if not args.unsafe_no_sandbox and not shutil.which("bwrap"):
+        print("ERROR: bubblewrap (bwrap) not found in PATH; install bwrap or pass --unsafe-no-sandbox", file=sys.stderr)
+        sys.exit(2)
 
     problems = load_problems(args.data)
     if args.limit > 0:
@@ -147,7 +205,7 @@ def main():
     if args.self_test:
         passed = 0
         for p in problems:
-            ok, err = check_solution(p["prompt"] + p["canonical_solution"], p)
+            ok, err = check_solution(p["prompt"] + p["canonical_solution"], p, unsafe_no_sandbox=args.unsafe_no_sandbox)
             if ok:
                 passed += 1
             else:
@@ -155,14 +213,16 @@ def main():
         print(f"[self-test] Canonical solutions: {passed}/{len(problems)}", flush=True)
         sys.exit(0 if passed == len(problems) else 1)
 
+    prob_ids = {p["task_id"] for p in problems}
     done: dict[str, dict] = {}
     if args.out.exists():
         with open(args.out, "r", encoding="utf-8") as f:
             for line in f:
                 if line.strip():
                     rec = json.loads(line)
-                    done[rec["task_id"]] = rec
-        print(f"[resume] Loaded {len(done)} completed tasks from {args.out}", flush=True)
+                    if rec.get("task_id") in prob_ids:
+                        done[rec["task_id"]] = rec
+        print(f"[resume] Loaded {len(done)}/{len(problems)} completed tasks from {args.out}", flush=True)
 
     t_start = time.monotonic()
     passed = sum(1 for r in done.values() if r["passed"])
@@ -181,7 +241,7 @@ def main():
                 args.max_tokens, args.effort,
             )
             code = extract_code(resp["content"], p)
-            ok, err = check_solution(code, p)
+            ok, err = check_solution(code, p, unsafe_no_sandbox=args.unsafe_no_sandbox)
             rec = {
                 "task_id": tid,
                 "entry_point": p["entry_point"],

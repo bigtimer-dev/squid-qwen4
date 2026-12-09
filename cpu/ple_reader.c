@@ -28,6 +28,7 @@ static uint16_t* g_cache_val = NULL; // [PLE_CACHE_SLOTS * 128]
 // 8-thread parallel reader pool for decode (drives NVMe queue depth 8 -> 2x lower B=8 PLE latency!)
 #define PLE_DEC_WORKERS 8
 static pthread_t g_dec_th[PLE_DEC_WORKERS];
+static int g_dec_n_threads = 0;
 static int g_dec_running = 0;
 static _Atomic int g_dec_stop = 0;
 static _Atomic uint32_t g_dec_gen = 0;
@@ -157,6 +158,7 @@ void qwen4_ple_hash_tokens(
         int64_t* dst = out_rows + (size_t)i * QWEN4_PLE_NUM_HEADS;
         for (int h = 0; h < QWEN4_PLE_HEADS_PER_NGRAM; ++h) {
             const int64_t vs = cfg->head_vocab_sizes[h];
+            if (vs <= 0) { dst[h] = cfg->head_offsets[h]; continue; }
             int64_t r = mix2_s % vs;
             if (r < 0) r += vs;
             dst[h] = r + cfg->head_offsets[h];
@@ -164,6 +166,7 @@ void qwen4_ple_hash_tokens(
         for (int h = 0; h < QWEN4_PLE_HEADS_PER_NGRAM; ++h) {
             const int hh = QWEN4_PLE_HEADS_PER_NGRAM + h;
             const int64_t vs = cfg->head_vocab_sizes[hh];
+            if (vs <= 0) { dst[hh] = cfg->head_offsets[hh]; continue; }
             int64_t r = mix3_s % vs;
             if (r < 0) r += vs;
             dst[hh] = r + cfg->head_offsets[hh];
@@ -209,6 +212,10 @@ static void read_one_row_f16(int64_t row, uint16_t* dst_128, int use_cache) {
         if (r == 0) break;
         got += r;
     }
+    if (got < QWEN4_PLE_HEAD_DIM) {
+        memset(dst_128, 0, QWEN4_PLE_HEAD_DIM * sizeof(uint16_t));
+        return;
+    }
     for (int k = 0; k < QWEN4_PLE_HEAD_DIM; ++k) {
         dst_128[k] = g_fp8_to_f16_lut[raw[k]];
     }
@@ -220,6 +227,9 @@ static void read_one_row_f16(int64_t row, uint16_t* dst_128, int use_cache) {
 }
 
 static void ple_pin_cpu(int cpu) {
+    if (cpu < 0) return;
+    long n_onln = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n_onln <= 0 || cpu >= n_onln) return;
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
@@ -233,16 +243,16 @@ static void* ple_dec_worker_loop(void* argp) {
     while (!atomic_load_explicit(&g_dec_stop, memory_order_relaxed)) {
         uint32_t g;
         int spins = 0;
-        while ((g = atomic_load_explicit(&g_dec_gen, memory_order_acquire)) == seen) {
+        while ((g = atomic_load_explicit(&g_dec_gen, memory_order_seq_cst)) == seen) {
             if (atomic_load_explicit(&g_dec_stop, memory_order_relaxed)) return NULL;
             if (++spins > 20000) {
                 pthread_mutex_lock(&g_dec_mu);
-                atomic_fetch_add_explicit(&g_dec_asleep, 1, memory_order_release);
-                if (atomic_load_explicit(&g_dec_gen, memory_order_acquire) == seen &&
+                atomic_fetch_add_explicit(&g_dec_asleep, 1, memory_order_seq_cst);
+                if (atomic_load_explicit(&g_dec_gen, memory_order_seq_cst) == seen &&
                     !atomic_load_explicit(&g_dec_stop, memory_order_relaxed)) {
                     pthread_cond_wait(&g_dec_cv, &g_dec_mu);
                 }
-                atomic_fetch_sub_explicit(&g_dec_asleep, 1, memory_order_release);
+                atomic_fetch_sub_explicit(&g_dec_asleep, 1, memory_order_seq_cst);
                 pthread_mutex_unlock(&g_dec_mu);
                 spins = 0;
             }
@@ -320,8 +330,8 @@ static void gather_rows_internal(const int64_t* rows, int n_tokens, uint16_t* ou
             g_dec_out = miss_buf;
             atomic_store_explicit(&g_dec_done, 0, memory_order_relaxed);
             uint32_t ng = atomic_load_explicit(&g_dec_gen, memory_order_relaxed) + 1;
-            atomic_store_explicit(&g_dec_gen, ng, memory_order_release);
-            if (atomic_load_explicit(&g_dec_asleep, memory_order_acquire) > 0) {
+            atomic_store_explicit(&g_dec_gen, ng, memory_order_seq_cst);
+            if (atomic_load_explicit(&g_dec_asleep, memory_order_seq_cst) > 0) {
                 pthread_mutex_lock(&g_dec_mu);
                 pthread_cond_broadcast(&g_dec_cv);
                 pthread_mutex_unlock(&g_dec_mu);
@@ -372,6 +382,7 @@ static void gather_rows_internal(const int64_t* rows, int n_tokens, uint16_t* ou
     PleWorkerArg args[8];
     const size_t chunk = (total + (size_t)nt - 1) / (size_t)nt;
     int launched = 0;
+    int th_ok[8] = {0};
     for (int t = 0; t < nt; ++t) {
         size_t b = (size_t)t * chunk;
         if (b >= total) break;
@@ -382,12 +393,18 @@ static void gather_rows_internal(const int64_t* rows, int n_tokens, uint16_t* ou
         args[launched].end = e;
         args[launched].out_f16 = out_f16;
         if (launched > 0) {
-            pthread_create(&th[launched], NULL, ple_prefill_worker, &args[launched]);
+            if (pthread_create(&th[launched], NULL, ple_prefill_worker, &args[launched]) == 0) {
+                th_ok[launched] = 1;
+            } else {
+                ple_prefill_worker(&args[launched]);
+            }
         }
         launched++;
     }
     if (launched > 0) ple_prefill_worker(&args[0]);
-    for (int t = 1; t < launched; ++t) pthread_join(th[t], NULL);
+    for (int t = 1; t < launched; ++t) {
+        if (th_ok[t]) pthread_join(th[t], NULL);
+    }
     free(items);
 }
 
@@ -451,12 +468,20 @@ int qwen4_ple_init(const char* ple_fp8_path, const Qwen4PleConfig* cfg, int n_pr
 
     atomic_store(&g_dec_stop, 0);
     atomic_store(&g_dec_gen, 0);
+    g_dec_n_threads = 0;
     g_dec_running = 1;
     for (int i = 0; i < PLE_DEC_WORKERS; ++i) {
         if (pthread_create(&g_dec_th[i], NULL, ple_dec_worker_loop, (void*)(intptr_t)i) != 0) {
+            atomic_store_explicit(&g_dec_stop, 1, memory_order_release);
+            pthread_mutex_lock(&g_dec_mu);
+            pthread_cond_broadcast(&g_dec_cv);
+            pthread_mutex_unlock(&g_dec_mu);
+            for (int j = 0; j < g_dec_n_threads; ++j) pthread_join(g_dec_th[j], NULL);
+            g_dec_n_threads = 0;
             g_dec_running = 0;
             break;
         }
+        g_dec_n_threads++;
     }
 
     g_bg_stop = 0;
@@ -481,7 +506,8 @@ void qwen4_ple_close(void) {
         pthread_mutex_lock(&g_dec_mu);
         pthread_cond_broadcast(&g_dec_cv);
         pthread_mutex_unlock(&g_dec_mu);
-        for (int i = 0; i < PLE_DEC_WORKERS; ++i) pthread_join(g_dec_th[i], NULL);
+        for (int i = 0; i < g_dec_n_threads; ++i) pthread_join(g_dec_th[i], NULL);
+        g_dec_n_threads = 0;
         g_dec_running = 0;
     }
     free(g_cache_tag); g_cache_tag = NULL;

@@ -120,7 +120,8 @@ df2_embed_block_k(
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const int32_t tok = (t == 0) ? anchor_tok_dev[0] : mask_token_id;
+    int32_t tok = (t == 0) ? anchor_tok_dev[0] : mask_token_id;
+    if (tok < 0 || tok >= VOCAB_SIZE) tok = 0;
     const int col = tid * 8;
     const __nv_bfloat16* ep = embed + (size_t)tok * DF2_HIDDEN + col;
 
@@ -692,7 +693,9 @@ df2_score_lattice_k(
     // Load all 16 successor rows ONCE from pinned host RAM
     for (int c = 0; c < DF2_SEL_TOPK; ++c) {
         const int32_t cid = cand_ids[e * DF2_SEL_TOPK + c];
-        sh_succ[c][tid] = __bfloat162float(succ_cb[(size_t)cid * DF2_SEL_RANK + tid]);
+        sh_succ[c][tid] = (cid >= 0 && cid < VOCAB_SIZE)
+            ? __bfloat162float(succ_cb[(size_t)cid * DF2_SEL_RANK + tid])
+            : 0.0f;
     }
     __syncthreads();
 
@@ -703,7 +706,9 @@ df2_score_lattice_k(
     for (int p = 0; p < n_p; ++p) {
         const int32_t pred_id = (e == 0) ? anchor_tok_dev[0] : cand_ids[(e - 1) * DF2_SEL_TOPK + p];
         // Match reference BF16 * BF16 precision closely while running fast in FP32
-        sh_ph[tid] = __bfloat162float(pred_cb[(size_t)pred_id * DF2_SEL_RANK + tid]) * sh_h[tid];
+        sh_ph[tid] = (pred_id >= 0 && pred_id < VOCAB_SIZE)
+            ? (__bfloat162float(pred_cb[(size_t)pred_id * DF2_SEL_RANK + tid]) * sh_h[tid])
+            : 0.0f;
         __syncthreads();
 
         float dot = 0.0f;
@@ -1087,7 +1092,7 @@ df2_ver_reject_k(
             }
 
             const float eta_i = df2_rng_u01(seed, 0xA000ULL + (uint64_t)e);
-            if (eta_i <= h_i) {
+            if (eta_i < h_i) {
                 tau = i;
                 p_tau = p_cur;
             }
@@ -1109,7 +1114,7 @@ df2_ver_reject_k(
             const float q_d = (cidx >= 0 && cidx < DF2_SEL_TOPK) ? q_rows[e * DF2_SEL_TOPK + cidx] : 1.0f;
 
             const float u_acc = df2_rng_u01(seed, 0xA000ULL + (uint64_t)e);
-            const bool accept = (p_d > 0.0f) && (p_d >= q_d || (u_acc * q_d <= p_d));
+            const bool accept = (p_d > 0.0f) && (p_d >= q_d || (u_acc * q_d < p_d));
             if (!accept) {
                 tau = e;
                 p_tau = 1.0f;
@@ -1333,6 +1338,10 @@ void q4_dflash2_verify_stochastic(
     const qwen4::SampleConfig* cfg_dev, int32_t stop_token_id,
     int n_draft, int vocab_size, int32_t* out_result, void* stream
 ) {
+    if (n_draft <= 0 || n_draft > 7) {
+        fprintf(stderr, "[df2] q4_dflash2_verify_stochastic: n_draft=%d out of range [1, 7]\n", n_draft);
+        return;
+    }
     cudaStream_t s = (cudaStream_t)stream;
     if (!qwen4::g_ver_pool_v) {
         size_t np = (size_t)8 * qwen4::VER_CTAS * qwen4::VER_PER_CTA;

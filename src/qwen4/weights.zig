@@ -588,10 +588,10 @@ pub const ModelWeights = struct {
                 .region_bytes = region_bytes,
             };
             var pbuf: [1024]u8 = undefined;
-            var tbuf: [1040]u8 = undefined;
+            var tbuf: [1064]u8 = undefined;
             const p_slice = std.fmt.bufPrint(&pbuf, "{s}/qwen4-mtp-experts-nvfp4.cache\x00", .{model_dir}) catch unreachable;
             const p_z: [*:0]const u8 = @ptrCast(p_slice.ptr);
-            const t_slice = std.fmt.bufPrint(&tbuf, "{s}/qwen4-mtp-experts-nvfp4.cache.tmp\x00", .{model_dir}) catch unreachable;
+            const t_slice = std.fmt.bufPrint(&tbuf, "{s}/qwen4-mtp-experts-nvfp4.cache.tmp.{d}\x00", .{ model_dir, tiger.getpid() }) catch unreachable;
             const t_z: [*:0]const u8 = @ptrCast(t_slice.ptr);
 
             var host_hit = false;
@@ -631,6 +631,8 @@ pub const ModelWeights = struct {
 
                 const info_gu = sf.lookup("mtp.layers.0.mlp.experts.gate_up_proj");
                 const info_dn = sf.lookup("mtp.layers.0.mlp.experts.down_proj");
+                tiger.assert(info_gu.byte_length == @as(u64, constants.expert_count) * gu_e_bytes);
+                tiger.assert(info_dn.byte_length == @as(u64, constants.expert_count) * dn_e_bytes);
                 const gu_slice = sf.data_slice(info_gu);
                 const dn_slice = sf.data_slice(info_dn);
                 const h_es13: [*]f32 = @ptrCast(@alignCast(w13e.host));
@@ -691,6 +693,8 @@ pub const ModelWeights = struct {
             var h_es2: [constants.expert_count]f32 = undefined;
             const gu_e_bytes: u64 = @as(u64, 2 * constants.intermediate_dim) * constants.hidden_dim * 2;
             const dn_e_bytes: u64 = @as(u64, constants.hidden_dim) * constants.intermediate_dim * 2;
+            tiger.assert(info_gu.byte_length == @as(u64, constants.expert_count) * gu_e_bytes);
+            tiger.assert(info_dn.byte_length == @as(u64, constants.expert_count) * dn_e_bytes);
             const gu_slice = sf.data_slice(info_gu);
             const dn_slice = sf.data_slice(info_dn);
 
@@ -938,24 +942,35 @@ pub const ModelWeights = struct {
             lw.global_scale = cuda.q4_pack_bf16_to_nvfp4(tmp_dev.?, @ptrCast(dst), sc, d_amax, @intCast(rows), @intCast(cols));
         } else {
             const chunk_rows: u32 = @intCast(@min(@as(u64, rows), stage_bytes / (@as(u64, cols) * 2)));
+            tiger.assert(chunk_rows > 0);
             const raw_slice = sf.data_slice(info);
+            tiger.assert(raw_slice.len == @as(usize, rows) * cols * 2);
+            var amax: f32 = 0.0;
+            var bi: usize = 0;
+            while (bi + 1 < raw_slice.len) : (bi += 2) {
+                const bits: u16 = std.mem.readInt(u16, raw_slice[bi..][0..2], .little);
+                const f: f32 = @bitCast(@as(u32, bits) << 16);
+                if (!std.math.isNan(f)) {
+                    const af = @abs(f);
+                    if (af > amax) amax = af;
+                }
+            }
+            const global_scale: f32 = if (amax > 1e-12) (amax / (6.0 * 448.0)) else 1.0;
             var r0: u32 = 0;
-            var gscale: f32 = 1.0;
             while (r0 < rows) : (r0 += chunk_rows) {
                 const nr = @min(chunk_rows, rows - r0);
                 const nb = @as(usize, nr) * cols * 2;
                 tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(d_stage, @ptrCast(raw_slice.ptr + @as(usize, r0) * cols * 2), nb));
-                const s = cuda.q4_pack_bf16_to_nvfp4(
+                cuda.q4_pack_bf16_to_nvfp4_with_scale(
                     d_stage,
                     @ptrCast(dst + @as(usize, r0) * (cols / 2)),
                     sc + @as(usize, r0) * (cols / 16),
-                    d_amax,
                     @intCast(nr),
                     @intCast(cols),
+                    global_scale,
                 );
-                if (r0 == 0) gscale = s;
             }
-            lw.global_scale = gscale;
+            lw.global_scale = global_scale;
         }
         scales.record(lw.global_scale);
         lw.data = dst;

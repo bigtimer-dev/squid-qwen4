@@ -321,7 +321,7 @@ qsa_indexer_score_smallb_k(
 ) {
     const int b = blockIdx.y;
     const int kv_pos = ((pos_host >= 0) ? pos_host : pos_dev[0]) + b;
-    const int complete_groups = (kv_pos + 1) >> 2;
+    const int complete_groups = min((kv_pos + 1) >> 2, max_blocks);
     if (complete_groups <= IDX_BUDGET_BLOCKS) return;
 
     int pt, ph, pw;
@@ -498,7 +498,7 @@ qsa_indexer_select_smallb_k(
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
     const int pos = ((pos_host >= 0) ? pos_host : *pos_dev) + b;
-    const int complete_groups = (pos + 1) >> 2;
+    const int complete_groups = min((pos + 1) >> 2, max_blocks);
     int32_t* out = topk_blocks_out + (size_t)b * IDX_BUDGET_BLOCKS;
     if (complete_groups <= IDX_BUDGET_BLOCKS) {
         for (int i = tid; i < IDX_BUDGET_BLOCKS; i += blockDim.x) {
@@ -533,7 +533,7 @@ qsa_indexer_score_select_k(
     int warp = tid >> 5;
     int lane = tid & 31;
     const int kv_pos = ((pos_host >= 0) ? pos_host : pos_dev[0]) + b;
-    const int complete_groups = (kv_pos + 1) >> 2;
+    const int complete_groups = min((kv_pos + 1) >> 2, max_blocks);
 
     int32_t* out = topk_blocks_out + (size_t)b * IDX_BUDGET_BLOCKS;
     if (complete_groups <= IDX_BUDGET_BLOCKS) {
@@ -1117,7 +1117,7 @@ qsa_indexer_score_tc_k(
 
     const int pos_base = (pos_host >= 0) ? pos_host : pos_dev[0];
     const int b_end = min(b_base + 16, B);
-    const int max_cg = (pos_base + (b_end - 1) + 1) >> 2;
+    const int max_cg = min((pos_base + (b_end - 1) + 1) >> 2, max_blocks);
     if (max_cg <= IDX_BUDGET_BLOCKS) return;
 
     __shared__ __half s_q[8][8][IDX_HEAD_DIM]; // 16 KiB: [warp][2 tok x 4 heads][128]
@@ -1187,7 +1187,7 @@ qsa_indexer_score_tc_k(
     const int d_base = (tid & 15) * 8;     // 0, 8, ..., 120
     const int tok_sub = (lane & 2) >> 1;   // 0 -> b0, 1 -> b1
     const int tb = b_base + warp * 2 + tok_sub;
-    const int cg_tb = (tb < B) ? ((pos_base + tb + 1) >> 2) : 0;
+    const int cg_tb = (tb < B) ? min((pos_base + tb + 1) >> 2, max_blocks) : 0;
     float* sc_tb = (tb < B) ? (scores_buf + (size_t)tb * max_blocks) : nullptr;
 
     for (int blk0 = 0; blk0 < max_cg; blk0 += 16) {

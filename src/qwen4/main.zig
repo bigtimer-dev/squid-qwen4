@@ -5,6 +5,7 @@ const cuda = @import("cuda.zig");
 const dflash2_mod = @import("dflash2.zig");
 const engine_mod = @import("engine.zig");
 const loop4hc_mod = @import("loop4hc.zig");
+const lora_mod = @import("lora.zig");
 const server_mod = @import("server.zig");
 const tiger = @import("../tiger.zig");
 const tokenizer_mod = @import("tokenizer.zig");
@@ -53,6 +54,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var loop_cfg: loop4hc_mod.Loop4HCConfig = .{};
     var dflash2_cfg: dflash2_mod.DFlash2Config = .{};
     var dflash2_mode_str: []const u8 = "nvfp4";
+    var lora_cfg: lora_mod.LoraConfig = .{};
     var image_paths: [vision_mod.images_per_request_max][]const u8 = @splat("");
     var image_count: usize = 0;
 
@@ -103,7 +105,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 mtp_k = 1;
             }
         }
-        else if (std.mem.eql(u8, a, "--mtp-vocab") and i + 1 < argv.len) { i += 1; mtp_vocab = std.fmt.parseInt(u32, std.mem.span(argv[i]), 10) catch 65536; }
+        else if (std.mem.eql(u8, a, "--mtp-vocab") and i + 1 < argv.len) { i += 1; mtp_vocab = std.fmt.parseInt(u32, std.mem.span(argv[i]), 10) catch 98304; }
         else if (std.mem.eql(u8, a, "--lookup")) { use_lookup = true; }
         else if (std.mem.eql(u8, a, "--no-lookup")) { use_lookup = false; }
         else if (std.mem.eql(u8, a, "--no-ple")) { enable_ple = false; }
@@ -138,7 +140,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         }
         else if (std.mem.eql(u8, a, "--dflash2-vocab") and i + 1 < argv.len) {
             i += 1;
-            dflash2_cfg.lm_vocab = std.fmt.parseInt(u32, std.mem.span(argv[i]), 10) catch constants.vocab_size;
+            dflash2_cfg.lm_vocab = std.fmt.parseInt(u32, std.mem.span(argv[i]), 10) catch 98304;
         }
         else if (std.mem.eql(u8, a, "--dflash2-k") and i + 1 < argv.len) {
             i += 1;
@@ -148,6 +150,17 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         }
         else if (std.mem.eql(u8, a, "--dflash2-no-adaptive")) {
             dflash2_cfg.adaptive_k = false;
+        }
+        else if (std.mem.eql(u8, a, "--lora") and i + 1 < argv.len) {
+            i += 1;
+            lora_cfg.path = std.mem.span(argv[i]);
+        }
+        else if (std.mem.eql(u8, a, "--lora-scale") and i + 1 < argv.len) {
+            i += 1;
+            lora_cfg.scale = std.fmt.parseFloat(f32, std.mem.span(argv[i])) catch 1.0;
+        }
+        else {
+            tiger.print_stderr("[main] warning: unrecognized argument '{s}' ignored\n", .{a});
         }
     }
 
@@ -175,7 +188,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // DFlash 2 supersedes native 1-layer MTP unless the user explicitly passed both (avoid wasting 520 MiB VRAM/RAM!)
     const load_mtp: bool = (mtp_k > 0) and !dflash2_cfg.is_active();
     const use_spec: bool = load_mtp or use_lookup or dflash2_cfg.is_active();
-    const runtime_reserve = engine_mod.Engine.predict_total_reserve_vram_bytes(ctx, kv_fmt, kv_basin, load_mtp, use_spec, loop_cfg, dflash2_cfg);
+    const runtime_reserve = engine_mod.Engine.predict_total_reserve_vram_bytes(ctx, kv_fmt, kv_basin, load_mtp, use_spec, loop_cfg, dflash2_cfg, lora_cfg);
     var weights: weights_mod.ModelWeights = .{};
     if (!weights.load(model_dir, qmode, embed_host, load_mtp, enable_ple, runtime_reserve)) {
         return 1;
@@ -188,13 +201,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
     defer tok.deinit();
 
+    const prefix_override: ?[]const u8 = if (no_prefix_disk) "" else if (cache_dir.len > 0) cache_dir else null;
     var eng: engine_mod.Engine = .{};
-    eng.init(&weights, model_dir, ctx, kv_fmt, kv_basin, true, prior_path, if (load_mtp) mtp_k else 0, mtp_vocab, use_lookup, loop_cfg, dflash2_cfg);
-    if (cache_dir.len > 0 or no_prefix_disk) {
-        var ram_mb: usize = 2048;
-        if (tiger.getenv("SQUID_PREFIX_RAM_MB")) |v| ram_mb = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 2048;
-        eng.configure_prefix_store(model_dir, ram_mb, if (no_prefix_disk) "" else cache_dir);
-    }
+    eng.init(&weights, model_dir, ctx, kv_fmt, kv_basin, true, prior_path, if (load_mtp) mtp_k else 0, mtp_vocab, use_lookup, loop_cfg, dflash2_cfg, lora_cfg, prefix_override);
     defer eng.deinit();
 
     if (std.mem.eql(u8, cmd, "serve")) {
@@ -334,7 +343,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 .min_p = min_p,
                 .presence_penalty = presence_penalty,
                 .max_think_tokens = if (max_think_tokens > 0) @intCast(max_think_tokens) else 0,
-                .detect_think_loop = false,
+                .detect_think_loop = detect_think_loop,
             },
             tok.id_im_end,
             @ptrCast(&pctx),
@@ -506,11 +515,13 @@ fn print_usage() void {
         \\  --kv-basin                 BasinQSA: keep cold QSA KV in mapped pinned RAM (256K-1M on 8 GB!)
         \\  --ctx <N>                  Max context tokens (default: 65536)
         \\  --max-tokens <N>           Max generated tokens (default: 128, serve: 16384)
+        \\  --runs <N>                 Number of bench iterations (default: 3)
         \\  --effort <xhigh|high|low|off> Qwen4 reasoning effort (default: high)
         \\  --temp <F> --top-p <F> --top-k <N> --min-p <F> --presence-penalty <F>  Sampling defaults
         \\  --max-think-tokens <N>     Thinking token budget before forcing </think> (0=auto by effort, -1=unlimited)
         \\  --no-think-loop-guard      Disable n-gram repetition loop breaker inside <think>
         \\  --keep-history-thinking    Preserve <think> blocks from earlier user turns (default: false)
+        \\  --embed-vram               Keep embed_tokens in VRAM instead of pinned host RAM
         \\  --prompt <TEXT>            Prompt for generate/bench
         \\  --prompt-file <PATH>       Load prompt text from file (for long-context / needle tests)
         \\  --image <PATH>             Image file (PNG/JPEG/WebP, repeatable) for generate/vision-test
@@ -524,16 +535,20 @@ fn print_usage() void {
         \\  --dflash2-k <1..7>         Pin fixed DFlash 2 verify draft width K (disables adaptive width)
         \\  --dflash2-no-adaptive      Always verify full block-8 (K=7) without confidence gating
         \\  --lookup                   Enable zero-VRAM Prompt Lookup n-gram speculative decoding
+        \\  --no-lookup                Disable Prompt Lookup speculative decoding
         \\  --loop4hc <PATH>           Enable Loop4-HC v3.0 recurrent-depth sidecar (.safetensors)
         \\  --loop-passes <1|2|3>      Recurrent passes through L12..27 (default: 3 when --loop4hc is set)
         \\  --loop-prompt-split        Prompt-Split mode: T_prompt=1 -> T_gen=T (default, fast prefill)
         \\  --loop-uniform             Uniform mode: full T passes across both prompt and generation
         \\  --loop-cd <OMEGA>          Optional LoopCD-Hidden extrapolation weight (default: 0.0, e.g. 0.15)
         \\  --loop-mtp-adapter <PATH>  Optional trained Loop4-HC MTP residual adapter (.safetensors)
+        \\  --lora <PATH>              Optional PEFT LoRA adapter dir or .safetensors (e.g. Pi-LoRA)
+        \\  --lora-scale <F>           Multiplier on top of adapter lora_alpha/r (default: 1.0)
         \\  --prior <PATH>             Routing prior binary for decode cache
         \\  --cache-dir <DIR>          Disk directory for persistent multi-turn Prefix KV+GDN store
         \\  --no-prefix-disk           Disable disk persistence for PrefixStore (RAM-only)
         \\  --host <ADDR> --port <P>   HTTP server bind address (default: 127.0.0.1:8080)
+        \\  --model-name <NAME>        Reported OpenAI model id (default: qwen4-35b-a3b)
         \\
     , .{});
 }
