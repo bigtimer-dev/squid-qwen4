@@ -2244,7 +2244,7 @@ void q4_moe_prefill_staged(
     static int cpu_debug = -1;
     if (cpu_cnt_max < 0) {
         const char* e = std::getenv("SQUID_PREFILL_CPU_CNT_MAX");
-        cpu_cnt_max = (e && e[0]) ? std::atoi(e) : 12;
+        cpu_cnt_max = (e && e[0]) ? std::atoi(e) : 36;
         if (cpu_cnt_max < 0) cpu_cnt_max = 0;
         const char* b = std::getenv("SQUID_PREFILL_CPU_BALANCE");
         cpu_balance = (b && b[0]) ? std::atoi(b) : 1;
