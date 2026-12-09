@@ -634,6 +634,11 @@ pub const Engine = struct {
     cpu_moe_host: ?*anyopaque = null,
     cpu_moe_dev: ?*anyopaque = null,
 
+    // Reusable 2 x 8 MiB = 16 MiB pinned ping-pong bounce buffer for PrefixStore D2H/H2D on copy_stream (0 VRAM!)
+    prefix_bounce: ?[*]u8 = null,
+    ev_prefix_bounce: [2]?*anyopaque = @splat(null),
+    ev_prefix_fence: ?*anyopaque = null,
+
     // Vision encoder (zero permanent VRAM; runs in prefill_ws_ptr on demand!)
     vision: vision_mod.Vision = .{},
 
@@ -1161,6 +1166,10 @@ pub const Engine = struct {
         if (self.pinned_io) |p| _ = cuda.q4_cuda_free_host(@ptrCast(p));
         if (self.seen_bits_host) |p| _ = cuda.q4_cuda_free_host(@ptrCast(p));
         if (self.ple_host_f16) |p| _ = cuda.q4_cuda_free_host(@ptrCast(p));
+        if (self.prefix_bounce) |p| _ = cuda.q4_cuda_free_host(@ptrCast(p));
+        if (self.ev_prefix_bounce[0]) |ev| _ = cuda.q4_cuda_event_destroy(ev);
+        if (self.ev_prefix_bounce[1]) |ev| _ = cuda.q4_cuda_event_destroy(ev);
+        if (self.ev_prefix_fence) |ev| _ = cuda.q4_cuda_event_destroy(ev);
         if (self.host_kv_pinned) |p| _ = cuda.q4_cuda_free_host(p);
         if (self.ev_df2_tap_ready) |ev| _ = cuda.q4_cuda_event_destroy(ev);
         if (self.ev_df2_kv_ready) |ev| _ = cuda.q4_cuda_event_destroy(ev);
@@ -3112,6 +3121,144 @@ pub const Engine = struct {
         return total;
     }
 
+    const prefix_bounce_half_bytes: usize = 8 * 1024 * 1024;
+
+    fn ensure_prefix_bounce(self: *Engine) bool {
+        if (self.prefix_bounce != null) return true;
+        if (self.copy_stream == null) return false;
+        var hp: ?*anyopaque = null;
+        if (cuda.q4_cuda_malloc_host_pinned(&hp, 2 * prefix_bounce_half_bytes, 0) != 0 or hp == null) {
+            return false;
+        }
+        self.prefix_bounce = @ptrCast(hp.?);
+        if (self.ev_prefix_bounce[0] == null) tiger.assert_cuda(cuda.q4_cuda_event_create(&self.ev_prefix_bounce[0]));
+        if (self.ev_prefix_bounce[1] == null) tiger.assert_cuda(cuda.q4_cuda_event_create(&self.ev_prefix_bounce[1]));
+        if (self.ev_prefix_fence == null) tiger.assert_cuda(cuda.q4_cuda_event_create(&self.ev_prefix_fence));
+        return true;
+    }
+
+    fn wait_event_host(ev: *anyopaque) void {
+        while (true) {
+            const rc = cuda.q4_cuda_event_query(ev);
+            if (rc == 0) return;
+            tiger.assert_cuda(if (rc == 600) 0 else rc); // 600 == cudaErrorNotReady
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    const D2HBouncer = struct {
+        dst_buf: []u8,
+        bounce: [2][*]u8,
+        ev: [2]*anyopaque,
+        stream: ?*anyopaque,
+        half: usize,
+        cur: usize = 0,
+        cur_used: usize = 0,
+        cur_dst_off: usize = 0,
+        total_off: usize = 0,
+        inflight_len: [2]usize = .{ 0, 0 },
+        inflight_dst_off: [2]usize = .{ 0, 0 },
+
+        fn drain_slot(self: *D2HBouncer, slot: usize) void {
+            const len = self.inflight_len[slot];
+            if (len == 0) return;
+            wait_event_host(self.ev[slot]);
+            @memcpy(self.dst_buf[self.inflight_dst_off[slot]..][0..len], self.bounce[slot][0..len]);
+            self.inflight_len[slot] = 0;
+        }
+
+        fn flush_cur(self: *D2HBouncer) void {
+            if (self.cur_used == 0) return;
+            tiger.assert_cuda(cuda.q4_cuda_event_record(self.ev[self.cur], self.stream));
+            self.inflight_len[self.cur] = self.cur_used;
+            self.inflight_dst_off[self.cur] = self.cur_dst_off;
+            self.cur = 1 - self.cur;
+            self.cur_used = 0;
+            self.cur_dst_off = self.total_off;
+            if (self.inflight_len[self.cur] > 0) self.drain_slot(self.cur);
+        }
+
+        fn push(self: *D2HBouncer, src_dev: *const anyopaque, nbytes: usize) void {
+            if (nbytes == 0) return;
+            const src_u8: [*]const u8 = @ptrCast(src_dev);
+            var src_off: usize = 0;
+            var rem: usize = nbytes;
+            while (rem > 0) {
+                if (self.cur_used == self.half) self.flush_cur();
+                const take = @min(rem, self.half - self.cur_used);
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(
+                    @ptrCast(self.bounce[self.cur] + self.cur_used),
+                    @ptrCast(src_u8 + src_off),
+                    take,
+                    self.stream,
+                ));
+                self.cur_used += take;
+                src_off += take;
+                self.total_off += take;
+                rem -= take;
+            }
+        }
+
+        fn finish(self: *D2HBouncer) usize {
+            self.flush_cur();
+            self.drain_slot(self.cur);
+            self.drain_slot(1 - self.cur);
+            return self.total_off;
+        }
+    };
+
+    const H2DBouncer = struct {
+        src_buf: []const u8,
+        bounce: [2][*]u8,
+        ev: [2]*anyopaque,
+        stream: ?*anyopaque,
+        half: usize,
+        cur: usize = 0,
+        cur_used: usize = 0,
+        total_off: usize = 0,
+        inflight: [2]bool = .{ false, false },
+
+        fn flush_cur(self: *H2DBouncer) void {
+            if (self.cur_used == 0) return;
+            tiger.assert_cuda(cuda.q4_cuda_event_record(self.ev[self.cur], self.stream));
+            self.inflight[self.cur] = true;
+            self.cur = 1 - self.cur;
+            self.cur_used = 0;
+            if (self.inflight[self.cur]) {
+                wait_event_host(self.ev[self.cur]);
+                self.inflight[self.cur] = false;
+            }
+        }
+
+        fn push(self: *H2DBouncer, dst_dev: *anyopaque, nbytes: usize) void {
+            if (nbytes == 0) return;
+            const dst_u8: [*]u8 = @ptrCast(dst_dev);
+            var dst_off: usize = 0;
+            var rem: usize = nbytes;
+            while (rem > 0) {
+                if (self.cur_used == self.half) self.flush_cur();
+                const take = @min(rem, self.half - self.cur_used);
+                @memcpy(self.bounce[self.cur][self.cur_used..][0..take], self.src_buf[self.total_off..][0..take]);
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(
+                    @ptrCast(dst_u8 + dst_off),
+                    @ptrCast(self.bounce[self.cur] + self.cur_used),
+                    take,
+                    self.stream,
+                ));
+                self.cur_used += take;
+                dst_off += take;
+                self.total_off += take;
+                rem -= take;
+            }
+        }
+
+        fn finish(self: *H2DBouncer, compute_stream: ?*anyopaque, ev_done: *anyopaque) usize {
+            tiger.assert_cuda(cuda.q4_cuda_event_record(ev_done, self.stream));
+            tiger.assert_cuda(cuda.q4_cuda_stream_wait_event(compute_stream, ev_done));
+            return self.total_off;
+        }
+    };
+
     fn save_prefix_snapshot(
         self: *Engine,
         tokens: []const i32,
@@ -3122,20 +3269,39 @@ pub const Engine = struct {
         if (self.prefix_store.has_exact_prefix(tokens, images)) return;
 
         self.wait_pending_commit();
-        tiger.assert_cuda(cuda.q4_cuda_stream_sync(self.stream.?));
         const seq_pos: u32 = @intCast(tokens.len);
         const mtp_pos: u32 = self.mtp_pos;
         const total = self.snapshot_payload_bytes(seq_pos, mtp_pos);
         if (total > self.prefix_store.ram_budget_bytes and !self.prefix_store.disk_enabled) return;
 
-        const buf = tiger.alloc_host_zeroed(u8, total);
+        const buf = prefix_store_mod.alloc_host_uninit(u8, total);
+        const use_bounce = self.ensure_prefix_bounce();
         var off: usize = 0;
 
+        if (use_bounce) {
+            tiger.assert_cuda(cuda.q4_cuda_event_record(self.ev_prefix_fence.?, self.stream));
+            tiger.assert_cuda(cuda.q4_cuda_stream_wait_event(self.copy_stream, self.ev_prefix_fence.?));
+        } else {
+            tiger.assert_cuda(cuda.q4_cuda_stream_sync(self.stream.?));
+        }
+
+        var bouncer: D2HBouncer = if (use_bounce) .{
+            .dst_buf = buf,
+            .bounce = .{ self.prefix_bounce.?, self.prefix_bounce.? + prefix_bounce_half_bytes },
+            .ev = .{ self.ev_prefix_bounce[0].?, self.ev_prefix_bounce[1].? },
+            .stream = self.copy_stream,
+            .half = prefix_bounce_half_bytes,
+        } else undefined;
+
         const copy_d2h = struct {
-            fn go(dst_buf: []u8, pos: *usize, src_dev: *const anyopaque, nbytes: usize) void {
+            fn go(use_b: bool, bnc: *D2HBouncer, dst_buf: []u8, pos: *usize, src_dev: *const anyopaque, nbytes: usize) void {
                 if (nbytes == 0) return;
-                tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h(@ptrCast(dst_buf[pos.*..].ptr), src_dev, nbytes));
-                pos.* += nbytes;
+                if (use_b) {
+                    bnc.push(src_dev, nbytes);
+                } else {
+                    tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h(@ptrCast(dst_buf[pos.*..].ptr), src_dev, nbytes));
+                    pos.* += nbytes;
+                }
             }
         }.go;
 
@@ -3143,10 +3309,10 @@ pub const Engine = struct {
         const gdn_conv_b: usize = constants.gdn_conv_state_len * constants.gdn_conv_dim * @sizeOf(f32);
         var gi: u32 = 0;
         while (gi < self.n_gdn_slots) : (gi += 1) {
-            copy_d2h(buf, &off, @ptrCast(self.cur_gdn_ssm(gi)), gdn_ssm_b);
-            copy_d2h(buf, &off, @ptrCast(self.cur_gdn_conv(gi)), gdn_conv_b);
+            copy_d2h(use_bounce, &bouncer, buf, &off, @ptrCast(self.cur_gdn_ssm(gi)), gdn_ssm_b);
+            copy_d2h(use_bounce, &bouncer, buf, &off, @ptrCast(self.cur_gdn_conv(gi)), gdn_conv_b);
         }
-        copy_d2h(buf, &off, @ptrCast(self.cur_ple_conv()), constants.ple_conv_state_len * constants.hc_dim * @sizeOf(f32));
+        copy_d2h(use_bounce, &bouncer, buf, &off, @ptrCast(self.cur_ple_conv()), constants.ple_conv_state_len * constants.hc_dim * @sizeOf(f32));
 
         const qsa_kv = self.kv_slice_bytes(seq_pos);
         const n_blks: usize = seq_pos / constants.idx_compress_ratio;
@@ -3154,40 +3320,51 @@ pub const Engine = struct {
         const tail_p_b: usize = 4 * 3 * @sizeOf(i32);
         var qi: u32 = 0;
         while (qi < self.n_qsa_slots) : (qi += 1) {
-            copy_d2h(buf, &off, self.qsa_k[qi], qsa_kv.kv_b);
-            copy_d2h(buf, &off, self.qsa_v[qi], qsa_kv.kv_b);
+            copy_d2h(use_bounce, &bouncer, buf, &off, self.qsa_k[qi], qsa_kv.kv_b);
+            copy_d2h(use_bounce, &bouncer, buf, &off, self.qsa_v[qi], qsa_kv.kv_b);
             if (qsa_kv.sc_b > 0) {
-                copy_d2h(buf, &off, self.qsa_ks[qi].?, qsa_kv.sc_b);
-                copy_d2h(buf, &off, self.qsa_vs[qi].?, qsa_kv.sc_b);
+                copy_d2h(use_bounce, &bouncer, buf, &off, self.qsa_ks[qi].?, qsa_kv.sc_b);
+                copy_d2h(use_bounce, &bouncer, buf, &off, self.qsa_vs[qi].?, qsa_kv.sc_b);
             }
-            copy_d2h(buf, &off, @ptrCast(self.idx_tail_k[qi]), tail_k_b);
-            copy_d2h(buf, &off, @ptrCast(self.idx_tail_pos[qi]), tail_p_b);
-            copy_d2h(buf, &off, self.idx_k_pool[qi], n_blks * constants.idx_head_dim);
-            copy_d2h(buf, &off, @ptrCast(self.idx_k_scales[qi]), n_blks * @sizeOf(f32));
+            copy_d2h(use_bounce, &bouncer, buf, &off, @ptrCast(self.idx_tail_k[qi]), tail_k_b);
+            copy_d2h(use_bounce, &bouncer, buf, &off, @ptrCast(self.idx_tail_pos[qi]), tail_p_b);
+            copy_d2h(use_bounce, &bouncer, buf, &off, self.idx_k_pool[qi], n_blks * constants.idx_head_dim);
+            copy_d2h(use_bounce, &bouncer, buf, &off, @ptrCast(self.idx_k_scales[qi]), n_blks * @sizeOf(f32));
         }
 
         if (self.weights.mtp.loaded != 0) {
             const mtp_kv = self.kv_slice_bytes(mtp_pos);
             const mtp_blks: usize = mtp_pos / constants.idx_compress_ratio;
-            copy_d2h(buf, &off, @ptrCast(self.mtp_last_hc.?), constants.hc_dim * @sizeOf(f32));
+            copy_d2h(use_bounce, &bouncer, buf, &off, @ptrCast(self.mtp_last_hc.?), constants.hc_dim * @sizeOf(f32));
             if (self.mtp_last_target_x) |ltx| {
-                copy_d2h(buf, &off, ltx, constants.hidden_dim * 2);
+                copy_d2h(use_bounce, &bouncer, buf, &off, ltx, constants.hidden_dim * 2);
             }
-            copy_d2h(buf, &off, self.mtp_k.?, mtp_kv.kv_b);
-            copy_d2h(buf, &off, self.mtp_v.?, mtp_kv.kv_b);
+            copy_d2h(use_bounce, &bouncer, buf, &off, self.mtp_k.?, mtp_kv.kv_b);
+            copy_d2h(use_bounce, &bouncer, buf, &off, self.mtp_v.?, mtp_kv.kv_b);
             if (mtp_kv.sc_b > 0) {
-                copy_d2h(buf, &off, self.mtp_ks.?, mtp_kv.sc_b);
-                copy_d2h(buf, &off, self.mtp_vs.?, mtp_kv.sc_b);
+                copy_d2h(use_bounce, &bouncer, buf, &off, self.mtp_ks.?, mtp_kv.sc_b);
+                copy_d2h(use_bounce, &bouncer, buf, &off, self.mtp_vs.?, mtp_kv.sc_b);
             }
-            copy_d2h(buf, &off, @ptrCast(self.mtp_idx_tail_k.?), tail_k_b);
-            copy_d2h(buf, &off, @ptrCast(self.mtp_idx_tail_pos.?), tail_p_b);
-            copy_d2h(buf, &off, self.mtp_idx_k_pool.?, mtp_blks * constants.idx_head_dim);
-            copy_d2h(buf, &off, @ptrCast(self.mtp_idx_k_scales.?), mtp_blks * @sizeOf(f32));
+            copy_d2h(use_bounce, &bouncer, buf, &off, @ptrCast(self.mtp_idx_tail_k.?), tail_k_b);
+            copy_d2h(use_bounce, &bouncer, buf, &off, @ptrCast(self.mtp_idx_tail_pos.?), tail_p_b);
+            copy_d2h(use_bounce, &bouncer, buf, &off, self.mtp_idx_k_pool.?, mtp_blks * constants.idx_head_dim);
+            copy_d2h(use_bounce, &bouncer, buf, &off, @ptrCast(self.mtp_idx_k_scales.?), mtp_blks * @sizeOf(f32));
         }
         if (self.dflash2.enabled) {
-            const ring_b: usize = @intCast(dflash2_mod.kv_ring_total_bytes());
-            self.dflash2.save_kv_ring(buf[off .. off + ring_b]);
-            off += ring_b;
+            if (use_bounce) {
+                const lb: usize = @intCast(dflash2_mod.kv_ring_layer_bytes());
+                for (0..dflash2_mod.num_layers) |dl| {
+                    bouncer.push(self.dflash2.k_ring[dl].?, lb);
+                    bouncer.push(self.dflash2.v_ring[dl].?, lb);
+                }
+            } else {
+                const ring_b: usize = @intCast(dflash2_mod.kv_ring_total_bytes());
+                self.dflash2.save_kv_ring(buf[off .. off + ring_b]);
+                off += ring_b;
+            }
+        }
+        if (use_bounce) {
+            off = bouncer.finish();
         }
         tiger.assert(off == total);
 
@@ -3203,18 +3380,38 @@ pub const Engine = struct {
     }
 
     fn restore_prefix_snapshot(self: *Engine, loaded: *const prefix_store_mod.LoadedSlot, prompt_tokens: []const i32) void {
+        self.wait_pending_commit();
         const s = self.stream.?;
         const expected = self.snapshot_payload_bytes(loaded.seq_pos, loaded.mtp_pos);
         tiger.assert(loaded.payload.len == expected);
 
         self.state_parity = 0;
         const buf = loaded.payload;
+        const use_bounce = self.ensure_prefix_bounce();
         var off: usize = 0;
+
+        if (use_bounce) {
+            tiger.assert_cuda(cuda.q4_cuda_event_record(self.ev_prefix_fence.?, s));
+            tiger.assert_cuda(cuda.q4_cuda_stream_wait_event(self.copy_stream, self.ev_prefix_fence.?));
+        }
+
+        var bouncer: H2DBouncer = if (use_bounce) .{
+            .src_buf = buf,
+            .bounce = .{ self.prefix_bounce.?, self.prefix_bounce.? + prefix_bounce_half_bytes },
+            .ev = .{ self.ev_prefix_bounce[0].?, self.ev_prefix_bounce[1].? },
+            .stream = self.copy_stream,
+            .half = prefix_bounce_half_bytes,
+        } else undefined;
+
         const copy_h2d = struct {
-            fn go(dst_dev: *anyopaque, src_buf: []const u8, pos: *usize, nbytes: usize, st: ?*anyopaque) void {
+            fn go(use_b: bool, bnc: *H2DBouncer, dst_dev: *anyopaque, src_buf: []const u8, pos: *usize, nbytes: usize, st: ?*anyopaque) void {
                 if (nbytes == 0) return;
-                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(dst_dev, @ptrCast(src_buf[pos.*..].ptr), nbytes, st));
-                pos.* += nbytes;
+                if (use_b) {
+                    bnc.push(dst_dev, nbytes);
+                } else {
+                    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(dst_dev, @ptrCast(src_buf[pos.*..].ptr), nbytes, st));
+                    pos.* += nbytes;
+                }
             }
         }.go;
 
@@ -3222,10 +3419,10 @@ pub const Engine = struct {
         const gdn_conv_b: usize = constants.gdn_conv_state_len * constants.gdn_conv_dim * @sizeOf(f32);
         var gi: u32 = 0;
         while (gi < self.n_gdn_slots) : (gi += 1) {
-            copy_h2d(@ptrCast(self.gdn_ssm_bufs[0][gi].?), buf, &off, gdn_ssm_b, s);
-            copy_h2d(@ptrCast(self.gdn_conv_bufs[0][gi].?), buf, &off, gdn_conv_b, s);
+            copy_h2d(use_bounce, &bouncer, @ptrCast(self.gdn_ssm_bufs[0][gi].?), buf, &off, gdn_ssm_b, s);
+            copy_h2d(use_bounce, &bouncer, @ptrCast(self.gdn_conv_bufs[0][gi].?), buf, &off, gdn_conv_b, s);
         }
-        copy_h2d(@ptrCast(self.ple_conv_bufs[0].?), buf, &off, constants.ple_conv_state_len * constants.hc_dim * @sizeOf(f32), s);
+        copy_h2d(use_bounce, &bouncer, @ptrCast(self.ple_conv_bufs[0].?), buf, &off, constants.ple_conv_state_len * constants.hc_dim * @sizeOf(f32), s);
 
         const qsa_kv = self.kv_slice_bytes(loaded.seq_pos);
         const n_blks: usize = loaded.seq_pos / constants.idx_compress_ratio;
@@ -3233,40 +3430,51 @@ pub const Engine = struct {
         const tail_p_b: usize = 4 * 3 * @sizeOf(i32);
         var qi: u32 = 0;
         while (qi < self.n_qsa_slots) : (qi += 1) {
-            copy_h2d(self.qsa_k[qi], buf, &off, qsa_kv.kv_b, s);
-            copy_h2d(self.qsa_v[qi], buf, &off, qsa_kv.kv_b, s);
+            copy_h2d(use_bounce, &bouncer, self.qsa_k[qi], buf, &off, qsa_kv.kv_b, s);
+            copy_h2d(use_bounce, &bouncer, self.qsa_v[qi], buf, &off, qsa_kv.kv_b, s);
             if (qsa_kv.sc_b > 0) {
-                copy_h2d(self.qsa_ks[qi].?, buf, &off, qsa_kv.sc_b, s);
-                copy_h2d(self.qsa_vs[qi].?, buf, &off, qsa_kv.sc_b, s);
+                copy_h2d(use_bounce, &bouncer, self.qsa_ks[qi].?, buf, &off, qsa_kv.sc_b, s);
+                copy_h2d(use_bounce, &bouncer, self.qsa_vs[qi].?, buf, &off, qsa_kv.sc_b, s);
             }
-            copy_h2d(@ptrCast(self.idx_tail_k[qi]), buf, &off, tail_k_b, s);
-            copy_h2d(@ptrCast(self.idx_tail_pos[qi]), buf, &off, tail_p_b, s);
-            copy_h2d(self.idx_k_pool[qi], buf, &off, n_blks * constants.idx_head_dim, s);
-            copy_h2d(@ptrCast(self.idx_k_scales[qi]), buf, &off, n_blks * @sizeOf(f32), s);
+            copy_h2d(use_bounce, &bouncer, @ptrCast(self.idx_tail_k[qi]), buf, &off, tail_k_b, s);
+            copy_h2d(use_bounce, &bouncer, @ptrCast(self.idx_tail_pos[qi]), buf, &off, tail_p_b, s);
+            copy_h2d(use_bounce, &bouncer, self.idx_k_pool[qi], buf, &off, n_blks * constants.idx_head_dim, s);
+            copy_h2d(use_bounce, &bouncer, @ptrCast(self.idx_k_scales[qi]), buf, &off, n_blks * @sizeOf(f32), s);
         }
 
         if (self.weights.mtp.loaded != 0) {
             const mtp_kv = self.kv_slice_bytes(loaded.mtp_pos);
             const mtp_blks: usize = loaded.mtp_pos / constants.idx_compress_ratio;
-            copy_h2d(@ptrCast(self.mtp_last_hc.?), buf, &off, constants.hc_dim * @sizeOf(f32), s);
+            copy_h2d(use_bounce, &bouncer, @ptrCast(self.mtp_last_hc.?), buf, &off, constants.hc_dim * @sizeOf(f32), s);
             if (self.mtp_last_target_x) |ltx| {
-                copy_h2d(ltx, buf, &off, constants.hidden_dim * 2, s);
+                copy_h2d(use_bounce, &bouncer, ltx, buf, &off, constants.hidden_dim * 2, s);
             }
-            copy_h2d(self.mtp_k.?, buf, &off, mtp_kv.kv_b, s);
-            copy_h2d(self.mtp_v.?, buf, &off, mtp_kv.kv_b, s);
+            copy_h2d(use_bounce, &bouncer, self.mtp_k.?, buf, &off, mtp_kv.kv_b, s);
+            copy_h2d(use_bounce, &bouncer, self.mtp_v.?, buf, &off, mtp_kv.kv_b, s);
             if (mtp_kv.sc_b > 0) {
-                copy_h2d(self.mtp_ks.?, buf, &off, mtp_kv.sc_b, s);
-                copy_h2d(self.mtp_vs.?, buf, &off, mtp_kv.sc_b, s);
+                copy_h2d(use_bounce, &bouncer, self.mtp_ks.?, buf, &off, mtp_kv.sc_b, s);
+                copy_h2d(use_bounce, &bouncer, self.mtp_vs.?, buf, &off, mtp_kv.sc_b, s);
             }
-            copy_h2d(@ptrCast(self.mtp_idx_tail_k.?), buf, &off, tail_k_b, s);
-            copy_h2d(@ptrCast(self.mtp_idx_tail_pos.?), buf, &off, tail_p_b, s);
-            copy_h2d(self.mtp_idx_k_pool.?, buf, &off, mtp_blks * constants.idx_head_dim, s);
-            copy_h2d(@ptrCast(self.mtp_idx_k_scales.?), buf, &off, mtp_blks * @sizeOf(f32), s);
+            copy_h2d(use_bounce, &bouncer, @ptrCast(self.mtp_idx_tail_k.?), buf, &off, tail_k_b, s);
+            copy_h2d(use_bounce, &bouncer, @ptrCast(self.mtp_idx_tail_pos.?), buf, &off, tail_p_b, s);
+            copy_h2d(use_bounce, &bouncer, self.mtp_idx_k_pool.?, buf, &off, mtp_blks * constants.idx_head_dim, s);
+            copy_h2d(use_bounce, &bouncer, @ptrCast(self.mtp_idx_k_scales.?), buf, &off, mtp_blks * @sizeOf(f32), s);
         }
         if (self.dflash2.enabled) {
-            const ring_b: usize = @intCast(dflash2_mod.kv_ring_total_bytes());
-            self.dflash2.restore_kv_ring(buf[off .. off + ring_b], s);
-            off += ring_b;
+            if (use_bounce) {
+                const lb: usize = @intCast(dflash2_mod.kv_ring_layer_bytes());
+                for (0..dflash2_mod.num_layers) |dl| {
+                    bouncer.push(self.dflash2.k_ring[dl].?, lb);
+                    bouncer.push(self.dflash2.v_ring[dl].?, lb);
+                }
+            } else {
+                const ring_b: usize = @intCast(dflash2_mod.kv_ring_total_bytes());
+                self.dflash2.restore_kv_ring(buf[off .. off + ring_b], s);
+                off += ring_b;
+            }
+        }
+        if (use_bounce) {
+            off = bouncer.finish(s, self.ev_prefix_fence.?);
         }
         tiger.assert(off == expected);
 
