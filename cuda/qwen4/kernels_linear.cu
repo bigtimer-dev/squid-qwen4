@@ -14,7 +14,12 @@ namespace qwen4 {
 // Persistent cuBLAS & cuBLASLt handles (initialized lazily once on first prefill GEMM)
 static cublasHandle_t g_cublas = nullptr;
 static cublasLtHandle_t g_cublas_lt = nullptr;
-static __half* g_bf16_tile_f16 = nullptr; // 4 MiB lazy tile for BF16->FP16 cuBLAS prefill (B > 8)
+// Borrowed pointer to the active 32 MiB prefill gemm_scratch (recorded by q4_linear_forward* for B > 8).
+// Disjoint slices during B > 8 prefill (NEVER touched when B <= 8 where Bank-A aliases prefill_ws_ptr!):
+//   [0 .. 4 MiB) : BF16->FP16 tile for q4_linear_bf16_raw (4 MiB)
+//   [4 .. 6 MiB) : Router logits for q4_moe_router_topk8 (B <= 2048 -> <= 2 MiB)
+void* g_prefill_gemm_scratch = nullptr;
+static __half* g_bf16_tile_f16_fallback = nullptr; // Defensive fallback only if B>8 called before q4_linear_forward*
 
 static cublasLtHandle_t get_cublas_lt() {
     if (!g_cublas_lt) {
@@ -2001,6 +2006,9 @@ void q4_linear_forward(
         qwen4::launch_gemv_b(w, xh, y_f32, B, add_residual != 0, s);
         return;
     }
+    if (scratch_f16 != nullptr) {
+        qwen4::g_prefill_gemm_scratch = scratch_f16;
+    }
 
     // Prefill (B > 8):
     // Ada sm_89 W4A8 FP8 Tensor Core path (2x Tensor Core TFLOPS, 0 extra VRAM, per-token dynamic row scaling!)
@@ -2105,6 +2113,9 @@ void q4_linear_forward_pair(
         return;
     }
     // Prefill FP8 path: quantize x_f16 -> x_fp8 + row_scales ONCE and share across w0 & w1!
+    if (B > 8 && scratch_f16 != nullptr) {
+        qwen4::g_prefill_gemm_scratch = scratch_f16;
+    }
     int use_fp8_pf = 0;
     int8_t fp8_fast_accum = 0;
     qwen4::get_prefill_fp8_flags(use_fp8_pf, fp8_fast_accum);
@@ -2181,6 +2192,9 @@ void q4_linear_forward_triple(
         return;
     }
     // Prefill FP8 path: quantize x_f16 -> x_fp8 + row_scales ONCE and share across w0, w1 & w2!
+    if (B > 8 && scratch_f16 != nullptr) {
+        qwen4::g_prefill_gemm_scratch = scratch_f16;
+    }
     int use_fp8_pf = 0;
     int8_t fp8_fast_accum = 0;
     qwen4::get_prefill_fp8_flags(use_fp8_pf, fp8_fast_accum);
@@ -2236,9 +2250,13 @@ void q4_linear_bf16_raw(
         qwen4::launch_gemv_b(&lw, xh, y_f32, B, add_residual != 0, s);
         return;
     }
-    // For B > 8: use cuBLAS FP16 Tensor Cores with a 4 MiB BF16->FP16 row tile (38x faster than B=8 GEMV loop!)
-    if (!qwen4::g_bf16_tile_f16) {
-        Q4_CUDA_CHECK(cudaMalloc(&qwen4::g_bf16_tile_f16, 4 * 1024 * 1024));
+    // For B > 8: alias [0 .. 4 MiB) of existing 32 MiB prefill gemm_scratch for BF16->FP16 cuBLAS tile (0 permanent VRAM!)
+    __half* tile_f16 = reinterpret_cast<__half*>(qwen4::g_prefill_gemm_scratch);
+    if (!tile_f16) {
+        if (!qwen4::g_bf16_tile_f16_fallback) {
+            Q4_CUDA_CHECK(cudaMalloc(&qwen4::g_bf16_tile_f16_fallback, 4 * 1024 * 1024));
+        }
+        tile_f16 = qwen4::g_bf16_tile_f16_fallback;
     }
     const int tile_elems = 2 * 1024 * 1024; // 2M FP16 = 4 MiB
     int max_tile = tile_elems / K;
@@ -2248,9 +2266,9 @@ void q4_linear_bf16_raw(
         int nt = min(max_tile, N - r0);
         size_t tot = (size_t)nt * K;
         qwen4::cvt_bf16_tile_to_f16_k<<<(int)((tot + 255) / 256), 256, 0, s>>>(
-            reinterpret_cast<const __nv_bfloat16*>(w_bf16), qwen4::g_bf16_tile_f16, nt, K, r0);
+            reinterpret_cast<const __nv_bfloat16*>(w_bf16), tile_f16, nt, K, r0);
         qwen4::cublas_gemm_f16_f32(
-            qwen4::g_bf16_tile_f16, xh, y_f32 + r0, nt, B, K, N, add_residual != 0, s);
+            tile_f16, xh, y_f32 + r0, nt, B, K, N, add_residual != 0, s);
     }
 }
 
