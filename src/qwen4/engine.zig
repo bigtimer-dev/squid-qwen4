@@ -1013,11 +1013,16 @@ pub const Engine = struct {
         if (tiger.getenv("SQUID_DECODE_CACHE_N2")) |v| {
             bank_b_slots = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
         } else if (w.host_layer_mask != 0) {
-            // Auto-size persistent Bank B to leave ~128 MiB free VRAM headroom (supports global top-K up to 4096 slots!)
+            // Auto-size persistent Bank B: reclaim ~60 MiB of idle 128 MiB headroom (+35 Bank-B slots)
+            // while keeping >=68 MiB for steady-state CUDA Graphs (~40 MiB) + cuBLAS runtime headroom!
             var free_b: u64 = 0;
             var tot_b: u64 = 0;
             _ = cuda.q4_cuda_get_mem_info(&free_b, &tot_b);
-            const keep: u64 = 128 * 1024 * 1024;
+            var keep_mb: u64 = 68;
+            if (tiger.getenv("SQUID_DECODE_CACHE_KEEP_MB")) |kv| {
+                if (std.fmt.parseInt(u64, std.mem.span(kv), 10)) |parsed| keep_mb = @max(parsed, 48) else |_| {}
+            }
+            const keep: u64 = keep_mb * 1024 * 1024;
             if (free_b > keep) {
                 bank_b_slots = @intCast(@min((free_b - keep) / dcache_mod.DecodeCache.slot_bytes(), 4096));
             }
@@ -3182,7 +3187,7 @@ pub const Engine = struct {
         const win_start: usize = if (loaded.seq_pos > PromptLookupIndex.hist_cap) (loaded.seq_pos - PromptLookupIndex.hist_cap) else 0;
         for (prompt_tokens[win_start..loaded.seq_pos]) |t| self.lookup.push(t);
         tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(self.live_counts_dev), 0, constants.layer_count * constants.expert_count * 4, s));
-        self.dcache.reset_dynamic();
+        self.dcache.soft_decay_dynamic();
         tiger.assert_cuda(cuda.q4_cuda_stream_sync(s));
     }
 
@@ -3230,9 +3235,10 @@ pub const Engine = struct {
             last_step_b = take;
             off += take;
         }
-        self.dcache.replan_bank_a_from_counts(self.weights, self.live_counts_dev, self.stream);
+        self.dcache.replan_bank_a_from_counts(self.weights, self.live_counts_dev, self.stream, self.copy_stream, off == tokens.len);
         self.dcache.ensure_populated(self.weights, self.stream);
         while (off < tokens.len) {
+            self.dcache.poll_async_swaps(self.weights, self.stream, self.copy_stream);
             const take = @min(tokens.len - off, 8);
             const is_last = compute_last_logits and (off + take == tokens.len);
             var rope_scalar: i32 = 0;
@@ -3491,7 +3497,6 @@ pub const Engine = struct {
         const starts_in_think = (prompt_tokens.len > 0 and prompt_tokens[prompt_tokens.len - 1] == constants.think_open_id);
         var think_guard = ThinkGuard.init(starts_in_think, sample.max_think_tokens, sample.detect_think_loop);
         var gen: u32 = 0;
-        var last_adapt_gen: u32 = 0;
         while (gen < max_new_tokens) {
             stats.generated_tokens += 1;
             stats.last_token_id = next_tok;
@@ -3509,12 +3514,10 @@ pub const Engine = struct {
             think_guard.observe(next_tok);
             const force_close_think = think_guard.should_force_close();
 
-            // Dynamic online Bank-A adaptation: complete any finished async D2H/swap, and every >=16 tokens promote hot misses!
+            // Dynamic online Bank-A + Cold Bank-B adaptation: complete finished async D2H/swap waves
+            // and sample per-step unique expert presence (16-slot waves, zero stall!).
             self.dcache.poll_async_swaps(self.weights, self.stream, self.copy_stream);
-            if (gen - last_adapt_gen >= 16) {
-                last_adapt_gen = gen;
-                self.dcache.adapt_from_counts(self.weights, self.live_counts_dev, self.stream, self.copy_stream);
-            }
+            self.dcache.adapt_from_counts(self.weights, self.live_counts_dev, self.stream, self.copy_stream);
 
             // Speculative decoding path: Prompt Lookup (0 VRAM) -> Native 1-Layer MTP!
             const rem_gen = max_new_tokens - gen;
