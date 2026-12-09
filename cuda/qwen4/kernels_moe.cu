@@ -958,28 +958,22 @@ moe_cpu_post_k(
     const int tid = threadIdx.x;
     if (B == 1) {
         __shared__ uint32_t s_mask;
-        if (tid == 0) {
-            uint32_t mask = 0;
-            if (!slot_map) {
-                mask = (1u << TOP_K) - 1u;
-                if (live_counts) {
-                    for (int s = 0; s < TOP_K; ++s) {
-                        int e = topk_ids[s];
-                        if (e >= 0 && e < NUM_EXPERTS) live_counts[e] += 1u;
-                    }
-                }
-            } else {
-                for (int s = 0; s < TOP_K; ++s) {
-                    int e = topk_ids[s];
-                    if (e >= 0 && e < NUM_EXPERTS) {
-                        if (live_counts) live_counts[e] += 1u;
-                        if (slot_map[e] < 0) mask |= (1u << s);
-                    }
+        if (tid < 32) {
+            uint32_t bit = 0u;
+            if (tid < TOP_K) {
+                const int e = topk_ids[tid];
+                if (e >= 0 && e < NUM_EXPERTS) {
+                    if (live_counts) atomicAdd(&live_counts[e], 1u);
+                    if (!slot_map || slot_map[e] < 0) bit = (1u << tid);
                 }
             }
-            s_mask = mask;
-            if (mask == 0) {
-                seq_ctr[1] = 0;
+            // Reduce 8 lanes (0..7) with full warp 0 converged
+            bit |= __shfl_xor_sync(0xffffffffu, bit, 4);
+            bit |= __shfl_xor_sync(0xffffffffu, bit, 2);
+            bit |= __shfl_xor_sync(0xffffffffu, bit, 1);
+            if (tid == 0) {
+                s_mask = bit;
+                if (bit == 0) seq_ctr[1] = 0;
             }
         }
         __syncthreads();
@@ -1005,45 +999,54 @@ moe_cpu_post_k(
             st_release_sys_u32(&sh->req_seq, next_s);
         }
     } else {
+        __shared__ uint32_t s_mt_mask[Q4_CPU_MOE_MT_MAX];
         __shared__ uint32_t s_any;
-        if (tid == 0) {
-            uint32_t any = 0;
-            for (int t = 0; t < B; ++t) {
-                uint32_t mask = 0;
-                if (!slot_map) {
-                    mask = (1u << TOP_K) - 1u;
-                    if (live_counts) {
-                        for (int s = 0; s < TOP_K; ++s) {
-                            int e = topk_ids[t * TOP_K + s];
-                            if (e >= 0 && e < NUM_EXPERTS) live_counts[e] += 1u;
-                        }
-                    }
-                } else {
-                    for (int s = 0; s < TOP_K; ++s) {
-                        int e = topk_ids[t * TOP_K + s];
-                        if (e >= 0 && e < NUM_EXPERTS) {
-                            if (live_counts) live_counts[e] += 1u;
-                            if (slot_map[e] < 0) mask |= (1u << s);
-                        }
-                    }
+        const int total_pairs = B * TOP_K;
+        if (tid < 64) {
+            uint32_t bit = 0u;
+            if (tid < total_pairs) {
+                const int e = topk_ids[tid];
+                const int s = tid & 7;
+                if (e >= 0 && e < NUM_EXPERTS) {
+                    if (live_counts) atomicAdd(&live_counts[e], 1u);
+                    if (!slot_map || slot_map[e] < 0) bit = (1u << s);
                 }
-                sh->mt_mask[t] = mask;
-                any |= mask;
             }
+            // Reduce 8 lanes per token t = tid >> 3
+            bit |= __shfl_xor_sync(0xffffffffu, bit, 4);
+            bit |= __shfl_xor_sync(0xffffffffu, bit, 2);
+            bit |= __shfl_xor_sync(0xffffffffu, bit, 1);
+            if ((tid & 7) == 0 && (tid >> 3) < B) {
+                const int t = tid >> 3;
+                s_mt_mask[t] = bit;
+                sh->mt_mask[t] = bit;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t any = 0u;
+            for (int t = 0; t < B; ++t) any |= s_mt_mask[t];
             s_any = any;
             if (any == 0) seq_ctr[1] = 0;
         }
         __syncthreads();
         if (s_any == 0) return;
 
+        // Write ids/wts in parallel across all B*TOP_K pairs (only for tokens with CPU misses)
+        if (tid < total_pairs) {
+            const int t = tid >> 3;
+            const int s = tid & 7;
+            if (s_mt_mask[t] != 0u) {
+                sh->mt_ids[t][s] = topk_ids[tid];
+                sh->mt_wts[t][s] = topk_wts[tid];
+            }
+        }
+        // Copy x_f16 ONLY for tokens that actually have uncached CPU experts!
         for (int t = 0; t < B; ++t) {
+            if (s_mt_mask[t] == 0u) continue;
             const uint4* xs = reinterpret_cast<const uint4*>(x_f16 + (size_t)t * HIDDEN);
             uint4* xd = reinterpret_cast<uint4*>(sh->mt_x[t]);
             for (int i = tid; i < HIDDEN / 8; i += 256) xd[i] = xs[i];
-            if (tid < TOP_K) {
-                sh->mt_ids[t][tid] = topk_ids[t * TOP_K + tid];
-                sh->mt_wts[t][tid] = topk_wts[t * TOP_K + tid];
-            }
         }
         __syncthreads();
         if (tid == 0) {
