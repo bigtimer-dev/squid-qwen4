@@ -106,8 +106,10 @@ moe_softmax_topk8_k(
     }
 }
 
-// Persistent device scratch for router logits [512 * 256] (512 KiB, allocated lazily once!)
+// Persistent device scratch for decode/verify router logits [8 * 256] (8 KiB, CUDA-Graph safe!).
+// Prefill (B > 8) aliases [4 MiB .. 6 MiB) of qwen4::g_prefill_gemm_scratch (disjoint from [0 .. 4 MiB) bf16 tile).
 static float* g_router_logits_dev = nullptr;
+static float* g_router_logits_prefill_fallback = nullptr;
 
 // ---- Shared Expert SwiGLU + Sigmoid Gate ----
 __global__ void shared_swiglu_k(
@@ -1806,6 +1808,7 @@ __global__ void route_trace_accum_k(const int32_t* __restrict__ topk_ids, uint32
 }
 
 } // namespace
+extern void* g_prefill_gemm_scratch;
 } // namespace qwen4
 
 extern "C" {
@@ -1818,13 +1821,28 @@ void q4_moe_router_topk8(
         fprintf(stderr, "[moe] q4_moe_router_topk8: B=%d out of range [1, 2048]\n", B);
         return;
     }
+    // Always eagerly allocate the 8 KiB decode/verify buffer on first call (even during B > 8 prefill)
+    // so it is guaranteed ready before any CUDA Graph capture (B <= 8)!
     if (!qwen4::g_router_logits_dev) {
-        Q4_CUDA_CHECK(cudaMalloc(&qwen4::g_router_logits_dev, 2048 * qwen4::NUM_EXPERTS * sizeof(float)));
+        Q4_CUDA_CHECK(cudaMalloc(&qwen4::g_router_logits_dev, 8 * qwen4::NUM_EXPERTS * sizeof(float)));
+    }
+    float* logits_buf = qwen4::g_router_logits_dev;
+    if (B > 8) {
+        if (qwen4::g_prefill_gemm_scratch != nullptr) {
+            logits_buf = reinterpret_cast<float*>(
+                reinterpret_cast<uint8_t*>(qwen4::g_prefill_gemm_scratch) + (4ULL * 1024 * 1024)
+            );
+        } else {
+            if (!qwen4::g_router_logits_prefill_fallback) {
+                Q4_CUDA_CHECK(cudaMalloc(&qwen4::g_router_logits_prefill_fallback, 2048 * qwen4::NUM_EXPERTS * sizeof(float)));
+            }
+            logits_buf = qwen4::g_router_logits_prefill_fallback;
+        }
     }
     // 64-CTA parallel GEMV across all 24 SMs (16x faster than 1-CTA router!)
-    q4_linear_bf16_raw(router_w_bf16, x_f16, qwen4::g_router_logits_dev, qwen4::NUM_EXPERTS, qwen4::HIDDEN, B, 0, stream);
+    q4_linear_bf16_raw(router_w_bf16, x_f16, logits_buf, qwen4::NUM_EXPERTS, qwen4::HIDDEN, B, 0, stream);
     qwen4::moe_softmax_topk8_k<<<B, qwen4::NUM_EXPERTS, 0, (cudaStream_t)stream>>>(
-        qwen4::g_router_logits_dev, topk_ids, topk_wts, B);
+        logits_buf, topk_ids, topk_wts, B);
 }
 
 void q4_moe_shared_expert(
