@@ -162,6 +162,19 @@ const decode_batch_max: u32 = 8;    // Permanent B<=8 decode/tail activations (~
 const prefill_gemm_scratch_bytes: u64 = 32 * 1024 * 1024; // 32 MiB FP16 weight tile for cuBLAS prefill
 const prefill_stage_min_bytes: u64 = 128 * 1024 * 1024; // >= 128 MiB prefill expert stage (aliased phase_pool gives ~384 MiB @ B=2048!)
 
+// Pinned host exchange struct for small hot-loop H2D/D2H transfers (eliminates pageable driver staging!)
+const PinnedIO = extern struct {
+    pos_pair: [2]i32 = .{ 0, 0 },
+    ver_res: [2]i32 = .{ 0, 0 },
+    next_tok: i32 = 0,
+    _pad0: i32 = 0,
+    tok_in: [decode_batch_max]i32 = @splat(0),
+    sampled: [decode_batch_max]i32 = @splat(0),
+    sample_cfg: cuda.CSampleConfig = .{},
+    verify_cfg: cuda.CSampleConfig = .{},
+    extra_cfgs: [decode_batch_max]cuda.CSampleConfig = @splat(.{}),
+};
+
 fn resolved_prefill_chunk(max_ctx: u32, loop_cfg: loop4hc_mod.Loop4HCConfig) u32 {
     var chunk: u32 = if (max_ctx <= 262_144) prefill_chunk_max else 1024;
     if (loop_cfg.is_active()) {
@@ -499,6 +512,11 @@ pub const Engine = struct {
     arena: vram_arena.VRAMArena = .{},
     stream: ?*anyopaque = null,
     copy_stream: ?*anyopaque = null,
+    df2_stream: ?*anyopaque = null,
+    ev_df2_tap_ready: ?*anyopaque = null,
+    ev_df2_kv_ready: ?*anyopaque = null,
+    ev_commit_done: ?*anyopaque = null,
+    commit_pending: bool = false,
 
     // BasinQSA host-backed cold KV (0 VRAM when basin_kv_host=true!)
     host_kv_pinned: ?*anyopaque = null,
@@ -584,6 +602,8 @@ pub const Engine = struct {
     mrope_pos_dev: [*]i32 = undefined,      // [prefill_chunk_max * 3] (t, h, w) for vision chunks
     mrope_pos_host: []i32 = &.{},           // [prefill_chunk_max * 3] host staging
     sample_cfg_dev: *cuda.CSampleConfig = undefined,
+    verify_sample_cfg_dev: *cuda.CSampleConfig = undefined,
+    pinned_io: ?*PinnedIO = null,
     seen_bits_dev: [*]u32 = undefined,      // [seen_bits_words] device bitset for presence_penalty
     seen_bits_host: ?[*]u32 = null,         // [seen_bits_words] pinned host mirror for presence_penalty
     cpu_seq_ctr: [*]u32 = undefined,        // [2]: seq + active flag
@@ -717,6 +737,7 @@ pub const Engine = struct {
         total += tiger.align_up_u64(8 * 4, A); // tok_out_dev
         total += tiger.align_up_u64(B * 3 * 4, A); // mrope_pos_dev [B, 3]
         total += tiger.align_up_u64(@sizeOf(cuda.CSampleConfig), A);
+        total += tiger.align_up_u64(@sizeOf(cuda.CSampleConfig), A); // verify_sample_cfg_dev
         total += tiger.align_up_u64(@as(u64, seen_bits_words) * 4, A); // seen_bits_dev
         total += tiger.align_up_u64(8, A); // cpu_seq_ctr [2]
         total += tiger.align_up_u64(4, A); // cpu_err_dev
@@ -789,6 +810,10 @@ pub const Engine = struct {
 
         tiger.assert_cuda(cuda.q4_cuda_stream_create(&self.stream));
         tiger.assert_cuda(cuda.q4_cuda_stream_create(&self.copy_stream));
+        tiger.assert_cuda(cuda.q4_cuda_stream_create(&self.df2_stream));
+        tiger.assert_cuda(cuda.q4_cuda_event_create(&self.ev_df2_tap_ready));
+        tiger.assert_cuda(cuda.q4_cuda_event_create(&self.ev_df2_kv_ready));
+        tiger.assert_cuda(cuda.q4_cuda_event_create(&self.ev_commit_done));
 
         if (loop_cfg.is_active()) {
             tiger.assert(self.loop_w.load(loop_cfg));
@@ -922,6 +947,7 @@ pub const Engine = struct {
         self.tok_out_dev = self.arena.alloc_many(i32, 8);
         self.mrope_pos_dev = self.arena.alloc_many(i32, B * 3);
         self.sample_cfg_dev = self.arena.alloc_one(cuda.CSampleConfig);
+        self.verify_sample_cfg_dev = self.arena.alloc_one(cuda.CSampleConfig);
         self.seen_bits_dev = self.arena.alloc_many(u32, seen_bits_words);
         self.cpu_seq_ctr = self.arena.alloc_many(u32, 2);
         self.cpu_err_dev = self.arena.alloc_one(i32);
@@ -946,6 +972,14 @@ pub const Engine = struct {
             const ptr: [*]u32 = @ptrCast(@alignCast(hp.?));
             @memset(ptr[0..seen_bits_words], 0);
             self.seen_bits_host = ptr;
+        }
+        // Pinned host exchange struct for hot-loop scalars/configs
+        {
+            var hp: ?*anyopaque = null;
+            tiger.assert_cuda(cuda.q4_cuda_malloc_host_pinned(&hp, @sizeOf(PinnedIO), 0));
+            const pio: *PinnedIO = @ptrCast(@alignCast(hp.?));
+            pio.* = .{};
+            self.pinned_io = pio;
         }
 
         // Start AVX-512 VNNI CPU MoE worker pool if any layer is on host RAM
@@ -1095,11 +1129,17 @@ pub const Engine = struct {
         self.vision.deinit();
         self.prefix_store.deinit();
         self.dcache.deinit();
+        if (self.df2_stream) |s| _ = cuda.q4_cuda_stream_sync(s);
         if (self.mrope_pos_host.len > 0) tiger.free_host_slice(i32, self.mrope_pos_host);
         if (self.cpu_moe_host) |p| _ = cuda.q4_cuda_free_host(p);
+        if (self.pinned_io) |p| _ = cuda.q4_cuda_free_host(@ptrCast(p));
         if (self.seen_bits_host) |p| _ = cuda.q4_cuda_free_host(@ptrCast(p));
         if (self.ple_host_f16) |p| _ = cuda.q4_cuda_free_host(@ptrCast(p));
         if (self.host_kv_pinned) |p| _ = cuda.q4_cuda_free_host(p);
+        if (self.ev_df2_tap_ready) |ev| _ = cuda.q4_cuda_event_destroy(ev);
+        if (self.ev_df2_kv_ready) |ev| _ = cuda.q4_cuda_event_destroy(ev);
+        if (self.ev_commit_done) |ev| _ = cuda.q4_cuda_event_destroy(ev);
+        if (self.df2_stream) |s| _ = cuda.q4_cuda_stream_destroy(s);
         if (self.stream) |s| _ = cuda.q4_cuda_stream_destroy(s);
         if (self.copy_stream) |s| _ = cuda.q4_cuda_stream_destroy(s);
         if (self.mtp_dump_fd >= 0) {
@@ -1179,7 +1219,14 @@ pub const Engine = struct {
         return self.ple_conv_bufs[1 - self.state_parity].?;
     }
 
+    fn wait_pending_commit(self: *Engine) void {
+        if (!self.commit_pending) return;
+        tiger.assert_cuda(cuda.q4_cuda_stream_wait_event(self.stream, self.ev_commit_done.?));
+        self.commit_pending = false;
+    }
+
     pub fn reset_state(self: *Engine) void {
+        self.wait_pending_commit();
         self.seq_pos = 0;
         self.rope_pos = 0;
         self.state_parity = 0;
@@ -2425,6 +2472,29 @@ pub const Engine = struct {
         if (pass == 0 and self.dflash2.enabled) {
             if (dflash2_mod.tap_idx_of_layer(l)) |tap_idx| {
                 cuda.q4_dflash2_capture_tap(ab.x_f16, self.dflash2.verify_tap_f16.?, Bi, 0, 0, @intCast(tap_idx), s);
+                if (tap_idx == dflash2_mod.tap_count - 1) {
+                    // All 5 taps [20, 24, 28, 32, 36] are ready: overlap DFlash 2 context K/V projections
+                    // on df2_stream during Layers 36..39 exposed CPU MoE idle wait!
+                    tiger.assert_cuda(cuda.q4_cuda_event_record(self.ev_df2_tap_ready.?, s));
+                    tiger.assert_cuda(cuda.q4_cuda_stream_wait_event(self.df2_stream, self.ev_df2_tap_ready.?));
+                    cuda.q4_linear_forward(&self.dflash2.w.fc, self.dflash2.verify_tap_f16.?, self.dflash2.ctx_f32.?, null, Bi, 0, self.df2_stream);
+                    cuda.q4_dflash2_rmsnorm_f32_to_f16(self.dflash2.ctx_f32.?, self.dflash2.w.hidden_norm.?, self.dflash2.ctx_f16.?, Bi, self.df2_stream);
+                    for (0..dflash2_mod.num_layers) |dl| {
+                        const dlw = &self.dflash2.w.layers[dl];
+                        const kv_off: usize = dl * @as(usize, B) * dflash2_mod.kv_dim;
+                        cuda.q4_linear_forward_pair(
+                            &dlw.k_proj,
+                            self.dflash2.kv_tmp_k.? + kv_off,
+                            &dlw.v_proj,
+                            self.dflash2.kv_tmp_v.? + kv_off,
+                            self.dflash2.ctx_f16.?,
+                            null,
+                            Bi,
+                            self.df2_stream,
+                        );
+                    }
+                    tiger.assert_cuda(cuda.q4_cuda_event_record(self.ev_df2_kv_ready.?, self.df2_stream));
+                }
             }
         }
 
@@ -2572,8 +2642,11 @@ pub const Engine = struct {
             ab.hc_up_f32, ab.x_f16, null, null, Bi, s,
         );
         cuda.q4_linear_forward(&w.lm_head, ab.x_f16, self.logits_f32, null, Bi, 0, s);
-        // Capture greedy argmax inside verify_graph_post (zero-cost when inv_temp == 0; stochastic path overwrites tok_out_dev)
-        cuda.q4_sample_logits(self.logits_f32, null, self.tok_out_dev, Bi, constants.vocab_size, s);
+        // Capture greedy argmax (with seen_bits when presence_penalty active!) inside verify_graph_post
+        cuda.q4_sample_logits(self.logits_f32, self.verify_sample_cfg_dev, self.tok_out_dev, Bi, constants.vocab_size, s);
+        if (self.dflash2.enabled) {
+            tiger.assert_cuda(cuda.q4_cuda_stream_wait_event(s, self.ev_df2_kv_ready.?));
+        }
         tiger.assert_cuda(cuda.q4_cuda_graph_end_capture(s, &self.verify_graph_post[B][parity]));
         tiger.assert_cuda(cuda.q4_cuda_graph_instantiate(&self.verify_graph_post_exec[B][parity], self.verify_graph_post[B][parity].?));
     }
@@ -2591,6 +2664,10 @@ pub const Engine = struct {
         const w = self.weights;
         const s = self.stream.?;
         const ab = &self.dec_bufs;
+        const pio = self.pinned_io.?;
+
+        self.wait_pending_commit();
+        @memcpy(pio.tok_in[0..tokens.len], tokens);
 
         // Only capture CUDA Graphs for the active steady-state verify widths (avoids OOM from capturing
         // 14+ rare tail widths on 8 GB GPUs! Rare 1-shot tail/EOS widths run eager cleanly).
@@ -2604,7 +2681,7 @@ pub const Engine = struct {
             if (w.ple_enabled) {
                 cuda.qwen4_ple_prefetch_start(tokens.ptr, Bi, &self.ple_prev_ctx, 0, self.ple_host_f16.?);
             }
-            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.tok_in_dev), @ptrCast(tokens.ptr), tokens.len * 4, s));
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.tok_in_dev), @ptrCast(&pio.tok_in), tokens.len * 4, s));
             tiger.assert_cuda(cuda.q4_cuda_graph_launch(self.verify_graph_pre_exec[B][self.state_parity].?, s));
             if (w.ple_enabled) {
                 cuda.qwen4_ple_prefetch_wait();
@@ -2617,7 +2694,7 @@ pub const Engine = struct {
         if (w.ple_enabled) {
             cuda.qwen4_ple_prefetch_start(tokens.ptr, Bi, &self.ple_prev_ctx, 0, self.ple_host_f16.?);
         }
-        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.tok_in_dev), @ptrCast(tokens.ptr), tokens.len * 4, s));
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.tok_in_dev), @ptrCast(&pio.tok_in), tokens.len * 4, s));
         cuda.q4_embed_init_hc(w.embed_dev.?, self.tok_in_dev, ab.hc_state, Bi, s);
         self.forward_verify_layer_body_pass(0, 0, B, pos_host, rope_pos_host);
         if (w.ple_enabled) {
@@ -2653,7 +2730,10 @@ pub const Engine = struct {
         );
         cuda.q4_linear_forward(&w.lm_head, ab.x_f16, self.logits_f32, null, Bi, 0, s);
         if (self.use_graphs) {
-            cuda.q4_sample_logits(self.logits_f32, null, self.tok_out_dev, Bi, constants.vocab_size, s);
+            cuda.q4_sample_logits(self.logits_f32, self.verify_sample_cfg_dev, self.tok_out_dev, Bi, constants.vocab_size, s);
+        }
+        if (self.dflash2.enabled) {
+            tiger.assert_cuda(cuda.q4_cuda_stream_wait_event(s, self.ev_df2_kv_ready.?));
         }
     }
 
@@ -2664,9 +2744,10 @@ pub const Engine = struct {
         pre_seq_pos: i32,
         pre_rope_pos: i32,
         committed_tokens: []const i32,
+        commit_stream: ?*anyopaque,
     ) void {
         const w = self.weights;
-        const s = self.stream;
+        const s = commit_stream;
 
         for (committed_tokens) |t| {
             self.ple_prev_ctx[0] = self.ple_prev_ctx[1];
@@ -2936,6 +3017,7 @@ pub const Engine = struct {
         if (!self.prefix_store.enabled or tokens.len < 256) return;
         if (self.prefix_store.has_exact_prefix(tokens, images)) return;
 
+        self.wait_pending_commit();
         tiger.assert_cuda(cuda.q4_cuda_stream_sync(self.stream.?));
         const seq_pos: u32 = @intCast(tokens.len);
         const mtp_pos: u32 = self.mtp_pos;
@@ -3323,7 +3405,21 @@ pub const Engine = struct {
             .seen_bits = if (use_presence) self.seen_bits_dev else null,
             .extra_seen = @splat(0),
         };
-        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.sample_cfg_dev), @ptrCast(&cfg), @sizeOf(cuda.CSampleConfig), self.stream));
+        const pio = self.pinned_io.?;
+        pio.sample_cfg = cfg;
+        pio.verify_cfg = .{
+            .inv_temp = 0.0,
+            .top_p = 1.0,
+            .top_k = 0,
+            .min_p = 0.0,
+            .seed = 0,
+            .presence_penalty = if (cfg.inv_temp <= 0.0 and use_presence) sample.presence_penalty else 0.0,
+            .n_extra_seen = 0,
+            .seen_bits = if (cfg.inv_temp <= 0.0 and use_presence) self.seen_bits_dev else null,
+            .extra_seen = @splat(0),
+        };
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.sample_cfg_dev), @ptrCast(&pio.sample_cfg), @sizeOf(cuda.CSampleConfig), self.stream));
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.verify_sample_cfg_dev), @ptrCast(&pio.verify_cfg), @sizeOf(cuda.CSampleConfig), self.stream));
 
         // Optional checkpoint split (e.g. exact system+tools prompt boundary) for instant branching reuse!
         const new_prompt = prompt_tokens[start_idx..];
@@ -3351,9 +3447,9 @@ pub const Engine = struct {
         const last_logit_idx: usize = if (last_step_b <= 8) (last_step_b - 1) else 0;
         const logit_ptr = self.logits_f32 + last_logit_idx * constants.vocab_size;
         cuda.q4_sample_logits(logit_ptr, self.sample_cfg_dev, self.tok_out_dev, 1, constants.vocab_size, self.stream);
-        var next_tok: i32 = 0;
-        tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(&next_tok), @ptrCast(self.tok_out_dev), 4, self.stream));
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(&pio.next_tok), @ptrCast(self.tok_out_dev), 4, self.stream));
         tiger.assert_cuda(cuda.q4_cuda_stream_sync(self.stream.?));
+        var next_tok: i32 = pio.next_tok;
 
         // Record prompt & images into prefix cache & PromptLookupIndex
         for (new_prompt) |t| {
@@ -3376,8 +3472,8 @@ pub const Engine = struct {
         stats.prefill_ms = @as(f64, @floatFromInt(t_prefill_1 - t_prefill_0)) / 1e6;
 
         // Sync device [kv_pos, rope_pos] before decode graph loop
-        const cur_pos_pair = [2]i32{ @intCast(self.seq_pos), @intCast(self.rope_pos) };
-        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.pos_dev), @ptrCast(&cur_pos_pair), 8, self.stream));
+        pio.pos_pair = .{ @intCast(self.seq_pos), @intCast(self.rope_pos) };
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.pos_dev), @ptrCast(&pio.pos_pair), 8, self.stream));
         if (self.use_graphs and self.weights.mtp.loaded == 0 and !self.dflash2.enabled) {
             self.ensure_decode_graphs(self.state_parity);
         }
@@ -3442,21 +3538,37 @@ pub const Engine = struct {
 
             if (max_k >= 1) {
                 if (self.use_lookup) {
-                    var k_try: u32 = max_k;
-                    while (k_try >= 1) : (k_try -= 1) {
-                        if (self.lookup.match(drafts[0..k_try])) {
-                            n_draft = k_try;
-                            used_lookup = true;
-                            break;
+                    if (self.dflash2.enabled and self.use_graphs) {
+                        // Keep --lookup + --dflash2 strictly on captured CUDA Graph widths (B=max_draft_k+1 or B=3)
+                        // instead of falling into eager non-graph launches on k in {1,3,4,5,6}!
+                        const k_big = self.dflash2_cfg.max_draft_k;
+                        const try_ks = [_]u32{ k_big, 2 };
+                        for (try_ks) |k_try| {
+                            if (k_try == 0 or k_try > max_k) continue;
+                            if (k_try == 2 and k_big == 2) continue;
+                            if (self.lookup.match(drafts[0..k_try])) {
+                                n_draft = k_try;
+                                used_lookup = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        var k_try: u32 = max_k;
+                        while (k_try >= 1) : (k_try -= 1) {
+                            if (self.lookup.match(drafts[0..k_try])) {
+                                n_draft = k_try;
+                                used_lookup = true;
+                                break;
+                            }
                         }
                     }
                 }
                 if (n_draft == 0 and self.dflash2.enabled) {
                     const tp0 = if (prof_df2) tiger.clock_monotonic_ns() else 0;
                     if (cfg.inv_temp > 0.0 or use_presence) {
-                        var sc = cfg;
-                        sc.seed +%= @as(u64, gen) *% 0x9E3779B97F4A7C15;
-                        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.sample_cfg_dev), @ptrCast(&sc), @sizeOf(cuda.CSampleConfig), self.stream));
+                        pio.sample_cfg = cfg;
+                        pio.sample_cfg.seed +%= @as(u64, gen) *% 0x9E3779B97F4A7C15;
+                        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.sample_cfg_dev), @ptrCast(&pio.sample_cfg), @sizeOf(cuda.CSampleConfig), self.stream));
                     }
                     var df2_drafts: [dflash2_mod.gamma]i32 = @splat(0);
                     var df2_conf: [dflash2_mod.gamma]f32 = @splat(1.0);
@@ -3538,17 +3650,73 @@ pub const Engine = struct {
                         self.dflash2.ver_result_dev.?,
                         self.stream,
                     );
-                    var ver_res: [2]i32 = .{ 0, 0 };
-                    tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(&ver_res), @ptrCast(self.dflash2.ver_result_dev.?), 8, self.stream));
+                    tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(&pio.ver_res), @ptrCast(self.dflash2.ver_result_dev.?), 8, self.stream));
                     tiger.assert_cuda(cuda.q4_cuda_stream_sync(self.stream.?));
-                    n_accept = @intCast(ver_res[0]);
-                    bonus_tok = ver_res[1];
+                    n_accept = @intCast(pio.ver_res[0]);
+                    bonus_tok = pio.ver_res[1];
                 } else {
                     // Exact distribution-preserving verification:
-                    // When use_graphs && inv_temp <= 0 && !use_presence, greedy argmax already ran INSIDE verify_graph_post!
+                    // When use_graphs && inv_temp <= 0, verify_graph_post ALREADY ran q4_sample_logits with
+                    // verify_sample_cfg_dev (which includes seen_bits when presence_penalty != 0!).
                     if (cfg.inv_temp <= 0.0 and !use_presence) {
                         if (!self.use_graphs) {
-                            cuda.q4_sample_logits(self.logits_f32, self.sample_cfg_dev, self.tok_out_dev, @intCast(B_ver), constants.vocab_size, self.stream);
+                            cuda.q4_sample_logits(self.logits_f32, self.verify_sample_cfg_dev, self.tok_out_dev, @intCast(B_ver), constants.vocab_size, self.stream);
+                        }
+                    } else if (cfg.inv_temp <= 0.0 and use_presence) {
+                        if (!self.use_graphs) {
+                            cuda.q4_sample_logits(self.logits_f32, self.verify_sample_cfg_dev, self.tok_out_dev, @intCast(B_ver), constants.vocab_size, self.stream);
+                        }
+                        // Only re-sample slots bi >= 1 where an earlier draft token drafts[0..bi-1] is genuinely unseen
+                        // in seen_bits_host (and < eos_token_id), batching consecutive slots sharing the same unseen set!
+                        const sbits = self.seen_bits_host.?;
+                        var unseen: [decode_batch_max]i32 = @splat(0);
+                        var n_unseen_at: [decode_batch_max]u32 = @splat(0);
+                        var n_unseen: u32 = 0;
+                        var bi: u32 = 1;
+                        while (bi < B_ver) : (bi += 1) {
+                            const d = drafts[bi - 1];
+                            if (d >= 0 and d < constants.eos_token_id) {
+                                const u: u32 = @intCast(d);
+                                const already_seen = (sbits[u >> 5] & (@as(u32, 1) << @intCast(u & 31))) != 0;
+                                if (!already_seen) {
+                                    var dup = false;
+                                    var ui: u32 = 0;
+                                    while (ui < n_unseen) : (ui += 1) {
+                                        if (unseen[ui] == d) { dup = true; break; }
+                                    }
+                                    if (!dup) {
+                                        unseen[n_unseen] = d;
+                                        n_unseen += 1;
+                                    }
+                                }
+                            }
+                            n_unseen_at[bi] = n_unseen;
+                        }
+                        if (n_unseen > 0) {
+                            var run_start: u32 = 1;
+                            while (run_start < B_ver and n_unseen_at[run_start] == 0) : (run_start += 1) {}
+                            var cfg_slot: usize = 0;
+                            while (run_start < B_ver) {
+                                const cur_u = n_unseen_at[run_start];
+                                var run_end: u32 = run_start + 1;
+                                while (run_end < B_ver and n_unseen_at[run_end] == cur_u) : (run_end += 1) {}
+                                var sc = pio.verify_cfg;
+                                sc.n_extra_seen = @intCast(cur_u);
+                                var ui: u32 = 0;
+                                while (ui < cur_u) : (ui += 1) sc.extra_seen[ui] = unseen[ui];
+                                pio.extra_cfgs[cfg_slot] = sc;
+                                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.sample_cfg_dev), @ptrCast(&pio.extra_cfgs[cfg_slot]), @sizeOf(cuda.CSampleConfig), self.stream));
+                                cuda.q4_sample_logits(
+                                    self.logits_f32 + @as(usize, run_start) * constants.vocab_size,
+                                    self.sample_cfg_dev,
+                                    self.tok_out_dev + run_start,
+                                    @intCast(run_end - run_start),
+                                    constants.vocab_size,
+                                    self.stream,
+                                );
+                                cfg_slot += 1;
+                                run_start = run_end;
+                            }
                         }
                     } else {
                         var bi: u32 = 0;
@@ -3560,7 +3728,8 @@ pub const Engine = struct {
                                 var ei: u32 = 0;
                                 while (ei < bi) : (ei += 1) sc.extra_seen[ei] = drafts[ei];
                             }
-                            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.sample_cfg_dev), @ptrCast(&sc), @sizeOf(cuda.CSampleConfig), self.stream));
+                            pio.extra_cfgs[bi] = sc;
+                            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.sample_cfg_dev), @ptrCast(&pio.extra_cfgs[bi]), @sizeOf(cuda.CSampleConfig), self.stream));
                             cuda.q4_sample_logits(
                                 self.logits_f32 + @as(usize, bi) * constants.vocab_size,
                                 self.sample_cfg_dev,
@@ -3571,8 +3740,7 @@ pub const Engine = struct {
                             );
                         }
                     }
-                    var sampled: [decode_batch_max]i32 = @splat(0);
-                    tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(&sampled), @ptrCast(self.tok_out_dev), @as(usize, B_ver) * 4, self.stream));
+                    tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(&pio.sampled), @ptrCast(self.tok_out_dev), @as(usize, B_ver) * 4, self.stream));
                     tiger.assert_cuda(cuda.q4_cuda_stream_sync(self.stream.?));
 
                     if (have_dump_inputs and self.mtp_dump_fd >= 0) {
@@ -3580,7 +3748,7 @@ pub const Engine = struct {
                     }
 
                     while (n_accept < n_draft) : (n_accept += 1) {
-                        if (sampled[n_accept] != drafts[n_accept]) break;
+                        if (pio.sampled[n_accept] != drafts[n_accept]) break;
                         // Never commit tokens past a stop token!
                         const d = drafts[n_accept];
                         if (d == stop_token_id or d == constants.eos_token_id or d == constants.im_end_token_id) {
@@ -3588,23 +3756,46 @@ pub const Engine = struct {
                             break;
                         }
                     }
-                    bonus_tok = if (n_accept < B_ver) sampled[n_accept] else drafts[n_accept - 1];
+                    bonus_tok = if (n_accept < B_ver) pio.sampled[n_accept] else drafts[n_accept - 1];
                 }
                 const n_commit: u32 = n_accept + 1;
                 if (prof_df2) prof_verify_ns += tiger.clock_monotonic_ns() - tv0;
-                const tc0 = if (prof_df2) tiger.clock_monotonic_ns() else 0;
-                self.commit_verify_state(n_commit, B_ver, pre_seq, pre_rope, verify_toks[0..n_commit]);
-                if (prof_df2) {
-                    tiger.assert_cuda(cuda.q4_cuda_stream_sync(self.stream.?));
-                    prof_commit_ns += tiger.clock_monotonic_ns() - tc0;
-                }
                 const ti0 = if (prof_df2) tiger.clock_monotonic_ns() else 0;
                 if (self.dflash2.enabled) {
-                    self.dflash2.ingest_context_kv(self.dflash2.verify_tap_f16.?, n_commit, @intCast(pre_seq), null, self.stream);
+                    // Context K/V projections already ran overlapped with Layers 36..39 inside verify;
+                    // only store the committed prefix [0..n_commit-1] into the 5-layer KV ring (<20 us).
+                    for (0..dflash2_mod.num_layers) |dl| {
+                        const dlw = &self.dflash2.w.layers[dl];
+                        const kv_off: usize = dl * @as(usize, B_ver) * dflash2_mod.kv_dim;
+                        cuda.q4_dflash2_kv_store(
+                            self.dflash2.kv_tmp_k.? + kv_off,
+                            self.dflash2.kv_tmp_v.? + kv_off,
+                            dlw.k_norm.?,
+                            self.dflash2.k_ring[dl].?,
+                            self.dflash2.v_ring[dl].?,
+                            null,
+                            pre_seq,
+                            @intCast(n_commit),
+                            self.stream,
+                        );
+                    }
                 }
                 if (prof_df2) {
                     tiger.assert_cuda(cuda.q4_cuda_stream_sync(self.stream.?));
                     prof_ingest_ns += tiger.clock_monotonic_ns() - ti0;
+                }
+                const tc0 = if (prof_df2) tiger.clock_monotonic_ns() else 0;
+                if (self.dflash2.enabled and n_commit < B_ver and self.weights.mtp.loaded == 0) {
+                    // Overlap partial-accept target state replay on df2_stream with next step's draft_block on stream!
+                    self.commit_verify_state(n_commit, B_ver, pre_seq, pre_rope, verify_toks[0..n_commit], self.df2_stream);
+                    tiger.assert_cuda(cuda.q4_cuda_event_record(self.ev_commit_done.?, self.df2_stream));
+                    self.commit_pending = true;
+                } else {
+                    self.commit_verify_state(n_commit, B_ver, pre_seq, pre_rope, verify_toks[0..n_commit], self.stream);
+                }
+                if (prof_df2) {
+                    if (!self.commit_pending) tiger.assert_cuda(cuda.q4_cuda_stream_sync(self.stream.?));
+                    prof_commit_ns += tiger.clock_monotonic_ns() - tc0;
                     prof_steps += 1;
                 }
                 if (self.weights.mtp.loaded != 0) {
@@ -3613,8 +3804,8 @@ pub const Engine = struct {
 
                 self.seq_pos += n_commit;
                 self.rope_pos += n_commit;
-                const next_pos_pair = [2]i32{ @intCast(self.seq_pos), @intCast(self.rope_pos) };
-                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.pos_dev), @ptrCast(&next_pos_pair), 8, self.stream));
+                pio.pos_pair = .{ @intCast(self.seq_pos), @intCast(self.rope_pos) };
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.pos_dev), @ptrCast(&pio.pos_pair), 8, self.stream));
 
                 // Record all committed draft tokens in cached_tokens BEFORE callbacks/stop checks
                 // so GPU KV/GDN/PLE state and cached_len stay strictly in sync even on early break.
@@ -3659,6 +3850,8 @@ pub const Engine = struct {
                 continue;
             }
 
+            // Wait for any overlapped partial-accept target state replay before single-token fallback!
+            self.wait_pending_commit();
             // Flush any deferred MTP refresh before single-token fallback step!
             if (self.mtp_pending_refresh) {
                 self.flush_mtp_pending_refresh();
@@ -3666,9 +3859,9 @@ pub const Engine = struct {
 
             // Bump RNG seed each step for stochastic sampling (and reset n_extra_seen=0 for presence_penalty)
             if (cfg.inv_temp > 0.0 or use_presence) {
-                var sc = cfg;
-                sc.seed +%= @as(u64, gen) *% 0x9E3779B97F4A7C15;
-                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.sample_cfg_dev), @ptrCast(&sc), @sizeOf(cuda.CSampleConfig), self.stream));
+                pio.sample_cfg = cfg;
+                pio.sample_cfg.seed +%= @as(u64, gen) *% 0x9E3779B97F4A7C15;
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.sample_cfg_dev), @ptrCast(&pio.sample_cfg), @sizeOf(cuda.CSampleConfig), self.stream));
             }
 
             // Single-token decode step: split CUDA Graphs (Embed+L0 | PLE wait | L1..39+Sample+pos++)
@@ -3679,7 +3872,8 @@ pub const Engine = struct {
                 if (self.weights.ple_enabled) {
                     cuda.qwen4_ple_prefetch_start(&tok_arr, 1, &self.ple_prev_ctx, 1, self.ple_host_f16.?);
                 }
-                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.tok_in_dev), @ptrCast(&tok_arr), 4, self.stream));
+                pio.tok_in[0] = next_tok;
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.tok_in_dev), @ptrCast(&pio.tok_in), 4, self.stream));
                 tiger.assert_cuda(cuda.q4_cuda_graph_launch(self.graph_pre_exec[self.state_parity].?, self.stream.?));
                 if (self.weights.ple_enabled) {
                     cuda.qwen4_ple_prefetch_wait();
@@ -3691,12 +3885,13 @@ pub const Engine = struct {
                 self.forward_pass_step(&tok_arr, @intCast(self.seq_pos), @intCast(self.rope_pos), null, &.{}, &.{}, true, false, false);
                 self.seq_pos += 1;
                 self.rope_pos += 1;
-                const fb_pos_pair = [2]i32{ @intCast(self.seq_pos), @intCast(self.rope_pos) };
-                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.pos_dev), @ptrCast(&fb_pos_pair), 8, self.stream));
+                pio.pos_pair = .{ @intCast(self.seq_pos), @intCast(self.rope_pos) };
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.pos_dev), @ptrCast(&pio.pos_pair), 8, self.stream));
                 cuda.q4_sample_logits(self.logits_f32, self.sample_cfg_dev, self.tok_out_dev, 1, constants.vocab_size, self.stream);
             }
-            tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(&next_tok), @ptrCast(self.tok_out_dev), 4, self.stream));
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(&pio.next_tok), @ptrCast(self.tok_out_dev), 4, self.stream));
             tiger.assert_cuda(cuda.q4_cuda_stream_sync(self.stream.?));
+            next_tok = pio.next_tok;
             if (force_close_think) {
                 next_tok = constants.think_close_id;
             }
@@ -3721,6 +3916,7 @@ pub const Engine = struct {
         stats.think_tokens = think_guard.think_tokens;
         stats.think_cut = think_guard.cut_reason;
 
+        self.wait_pending_commit();
         if (self.use_cpu_moe) {
             var cpu_err: i32 = 0;
             tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h(@ptrCast(&cpu_err), @ptrCast(self.cpu_err_dev), 4));
