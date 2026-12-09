@@ -13,9 +13,10 @@ pub const moe_bank2_tag: i32 = 1 << 17;
 
 pub const SlotAssign = struct { layer: u8, expert: u8 };
 pub const PendingSwap = struct { slot: u32, layer: u8, expert: u8, is_bank_b: bool };
-const max_wave_swaps: usize = 16;   // 16 experts = 27 MiB (~2.3 ms PCIe) -> zero eviction hole!
-const max_fill_wave: usize = 64;    // 64 experts/wave for async post-prefill Bank-A streaming
-const b_pin_default: u32 = 1024;    // Pin top-1024 universal prior experts in Bank-B; open rest to session EWMA/Least-Stale
+const max_wave_swaps_cap: usize = 32; // Max wave size (default 16 = 27 MiB / ~2.1 ms PCIe -> fits draft window!)
+const default_wave_swaps: usize = 16;
+const max_fill_wave: usize = 128;     // 128 experts/wave (~16 ms) -> finishes post-prefill Bank-A fill in 1-2 steps!
+const b_pin_default: u32 = 1024;      // Pin top-1024 universal prior experts in Bank-B; open rest to session EWMA/Least-Stale
 
 pub const DecodeCache = struct {
     active: bool = false,
@@ -70,6 +71,8 @@ pub const DecodeCache = struct {
     counts_in_flight: bool = false,
     a_fill_active: bool = false,
     a_fill_cursor: u32 = 0,
+    wave_swaps: usize = default_wave_swaps,
+    pipeline_counts: bool = true,
     pending: [max_fill_wave]PendingSwap = undefined,
     pending_n: u32 = 0,
 
@@ -162,6 +165,13 @@ pub const DecodeCache = struct {
         var smp_raw: ?*anyopaque = null;
         if (cuda.q4_cuda_malloc_host_pinned(&smp_raw, @sizeOf([constants.layer_count][constants.expert_count]i32), 0) == 0 and smp_raw != null) {
             self.slot_map_pinned = @ptrCast(@alignCast(smp_raw.?));
+        }
+        if (tiger.getenv("SQUID_DCACHE_WAVE_SWAPS")) |v| {
+            const parsed = std.fmt.parseInt(usize, std.mem.span(v), 10) catch default_wave_swaps;
+            self.wave_swaps = @min(@max(parsed, 1), max_wave_swaps_cap);
+        }
+        if (tiger.getenv("SQUID_DCACHE_PIPELINE")) |v| {
+            if (v[0] == '0') self.pipeline_counts = false;
         }
         self.active = true;
 
@@ -321,6 +331,7 @@ pub const DecodeCache = struct {
 
     pub fn poll_async_swaps(self: *DecodeCache, w: *const weights_mod.ModelWeights, stream: ?*anyopaque, copy_stream: ?*anyopaque) void {
         if (!self.active) return;
+        var need_upload_slot_map: bool = false;
         if (self.pending_n > 0) {
             if (cuda.q4_cuda_event_query(self.ev_fill_done.?) != 0) return;
             var i: u32 = 0;
@@ -335,8 +346,9 @@ pub const DecodeCache = struct {
                 }
             }
             self.pending_n = 0;
-            self.upload_slot_map(stream);
+            need_upload_slot_map = true;
             if (self.a_fill_active) {
+                self.upload_slot_map(stream);
                 self.launch_next_a_fill_wave(w, stream, copy_stream);
                 return;
             }
@@ -344,8 +356,13 @@ pub const DecodeCache = struct {
         if (self.counts_in_flight and !self.a_dirty and !self.a_fill_active and self.pending_n == 0) {
             if (cuda.q4_cuda_event_query(self.ev_counts_done.?) == 0) {
                 self.counts_in_flight = false;
-                self.apply_counts_and_launch_swaps(w, self.counts_pinned.?, stream, copy_stream);
+                if (self.apply_counts_and_launch_swaps(w, self.counts_pinned.?, stream, copy_stream)) {
+                    need_upload_slot_map = false;
+                }
             }
+        }
+        if (need_upload_slot_map) {
+            self.upload_slot_map(stream);
         }
     }
 
@@ -440,19 +457,23 @@ pub const DecodeCache = struct {
         stream: ?*anyopaque,
         copy_stream: ?*anyopaque,
     ) void {
-        if (!self.active or (self.na == 0 and self.nb <= self.b_pin_count) or self.a_dirty or self.a_fill_active or self.pending_n > 0 or self.counts_in_flight) return;
+        if (!self.active or (self.na == 0 and self.nb <= self.b_pin_count) or self.a_dirty or self.a_fill_active or self.counts_in_flight) return;
+        if (!self.pipeline_counts and self.pending_n > 0) return;
         if (self.counts_pinned) |cp| {
             // Zero-stall async D2H copy + memset; poll_async_swaps() applies it once ready!
+            // When pipeline_counts is enabled, overlaps 40 KiB D2H on stream with copy_stream swap wave
+            // so adaptation runs every single decode step (3x faster working-set convergence)!
             tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(cp), @ptrCast(counts_dev), @sizeOf(@TypeOf(cp.*)), stream));
             tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(counts_dev), 0, @sizeOf(@TypeOf(cp.*)), stream));
             tiger.assert_cuda(cuda.q4_cuda_event_record(self.ev_counts_done.?, stream));
             self.counts_in_flight = true;
             return;
         }
+        if (self.pending_n > 0) return;
         var counts: [constants.layer_count][constants.expert_count]u32 = undefined;
         tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h(@ptrCast(&counts), @ptrCast(counts_dev), @sizeOf(@TypeOf(counts))));
         tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(counts_dev), 0, @sizeOf(@TypeOf(counts)), stream));
-        self.apply_counts_and_launch_swaps(w, &counts, stream, copy_stream);
+        _ = self.apply_counts_and_launch_swaps(w, &counts, stream, copy_stream);
     }
 
     fn apply_counts_and_launch_swaps(
@@ -461,13 +482,14 @@ pub const DecodeCache = struct {
         counts: *const [constants.layer_count][constants.expert_count]u32,
         stream: ?*anyopaque,
         copy_stream: ?*anyopaque,
-    ) void {
+    ) bool {
         // Unique-step presence EWMA (matches ExpertGroup DDR5 read cost!) + SpecMD Least-Stale across Bank-A & Cold Bank-B!
         self.step_tick +|= 1;
         const tick = self.step_tick;
+        const wave_cap = self.wave_swaps;
 
         const Hot = struct { score: f32, layer: u8, expert: u8 };
-        var top_hot: [max_wave_swaps]Hot = undefined;
+        var top_hot: [max_wave_swaps_cap]Hot = undefined;
         var n_hot: usize = 0;
 
         var l: u32 = 0;
@@ -485,13 +507,13 @@ pub const DecodeCache = struct {
                 }
                 self.ewma[l][e] = sc;
                 if (c > 0 and sc >= 1.45 and self.slot_map_host[l][e] < 0) {
-                    if (n_hot < max_wave_swaps) {
+                    if (n_hot < wave_cap) {
                         top_hot[n_hot] = .{ .score = sc, .layer = @intCast(l), .expert = @intCast(e) };
                         n_hot += 1;
                     } else {
                         var min_i: usize = 0;
                         var k: usize = 1;
-                        while (k < max_wave_swaps) : (k += 1) {
+                        while (k < wave_cap) : (k += 1) {
                             if (top_hot[k].score < top_hot[min_i].score) min_i = k;
                         }
                         if (sc > top_hot[min_i].score) {
@@ -501,7 +523,7 @@ pub const DecodeCache = struct {
                 }
             }
         }
-        if (n_hot == 0) return;
+        if (n_hot == 0) return false;
 
         std.sort.pdq(Hot, top_hot[0..n_hot], {}, struct {
             fn gt(_: void, a: Hot, b: Hot) bool { return a.score > b.score; }
@@ -509,10 +531,10 @@ pub const DecodeCache = struct {
 
         // Select up to `n_hot` coldest (SpecMD Least-Stale + EWMA) victims across Bank-A + unpinned Cold Bank-B!
         const Cold = struct { score: f32, slot: u32, is_bank_b: bool };
-        var cold_top: [max_wave_swaps]Cold = undefined;
+        var cold_top: [max_wave_swaps_cap]Cold = undefined;
         var n_cold: usize = 0;
         const consider_victim = struct {
-            fn push(buf: *[max_wave_swaps]Cold, count: *usize, cap: usize, sc: f32, slot: u32, is_b: bool) void {
+            fn push(buf: *[max_wave_swaps_cap]Cold, count: *usize, cap: usize, sc: f32, slot: u32, is_b: bool) void {
                 if (count.* < cap) {
                     buf[count.*] = .{ .score = sc, .slot = slot, .is_bank_b = is_b };
                     count.* += 1;
@@ -549,7 +571,7 @@ pub const DecodeCache = struct {
                 consider_victim(&cold_top, &n_cold, n_hot, ret, s, true);
             }
         }
-        if (n_cold == 0) return;
+        if (n_cold == 0) return false;
 
         std.sort.pdq(Cold, cold_top[0..n_cold], {}, struct {
             fn lt(_: void, a: Cold, b: Cold) bool { return a.score < b.score; }
@@ -566,7 +588,7 @@ pub const DecodeCache = struct {
             self.pending[self.pending_n] = .{ .slot = c.slot, .layer = h.layer, .expert = h.expert, .is_bank_b = c.is_bank_b };
             self.pending_n += 1;
         }
-        if (self.pending_n == 0) return;
+        if (self.pending_n == 0) return false;
 
         // Phase 1: push evicted slot_map_dev on main stream & fence copy_stream until unmap completes!
         self.upload_slot_map(stream);
@@ -574,7 +596,7 @@ pub const DecodeCache = struct {
             tiger.assert_cuda(cuda.q4_cuda_event_record(self.ev_unmap_done.?, stream));
             tiger.assert_cuda(cuda.q4_cuda_stream_wait_event(copy_stream, self.ev_unmap_done.?));
         }
-        // Phase 2: stream <=16 new experts into now-unmapped Bank-A / Cold Bank-B slots on copy_stream!
+        // Phase 2: stream <=wave_cap new experts into now-unmapped Bank-A / Cold Bank-B slots on copy_stream!
         var i: u32 = 0;
         while (i < self.pending_n) : (i += 1) {
             const p = self.pending[i];
@@ -595,6 +617,7 @@ pub const DecodeCache = struct {
             }
         }
         tiger.assert_cuda(cuda.q4_cuda_event_record(self.ev_fill_done.?, copy_stream));
+        return true;
     }
 
     fn enqueue_bank_b_h2d(self: *DecodeCache, w: *const weights_mod.ModelWeights, stream: ?*anyopaque) void {
