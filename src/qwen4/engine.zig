@@ -1035,12 +1035,13 @@ pub const Engine = struct {
         if (tiger.getenv("SQUID_DECODE_CACHE_N2")) |v| {
             bank_b_slots = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
         } else if (w.host_layer_mask != 0) {
-            // Auto-size persistent Bank B: reclaim ~60 MiB of idle 128 MiB headroom (+35 Bank-B slots)
-            // while keeping >=68 MiB for steady-state CUDA Graphs (~40 MiB) + cuBLAS runtime headroom!
+            // Auto-size persistent Bank B while keeping >=45-50 MiB free VRAM AFTER steady-state
+            // CUDA Graphs are captured (4 verify graphs = 68 MiB reserve; 3-tier {2,4,7} 6 graphs = 94 MiB).
             var free_b: u64 = 0;
             var tot_b: u64 = 0;
             _ = cuda.q4_cuda_get_mem_info(&free_b, &tot_b);
-            var keep_mb: u64 = 68;
+            const df2_three_tier: bool = self.dflash2.enabled and self.dflash2_cfg.adaptive_k and self.dflash2_cfg.max_draft_k > 4 and self.use_graphs;
+            var keep_mb: u64 = if (df2_three_tier) 94 else 68;
             if (tiger.getenv("SQUID_DECODE_CACHE_KEEP_MB")) |kv| {
                 if (std.fmt.parseInt(u64, std.mem.span(kv), 10)) |parsed| keep_mb = @max(parsed, 48) else |_| {}
             }
@@ -2784,8 +2785,9 @@ pub const Engine = struct {
 
         // Only capture CUDA Graphs for the active steady-state verify widths (avoids OOM from capturing
         // 14+ rare tail widths on 8 GB GPUs! Rare 1-shot tail/EOS widths run eager cleanly).
+        const df2_mid_b: u32 = if (self.dflash2_cfg.adaptive_k and self.dflash2_cfg.max_draft_k > 4) 5 else 0;
         const graph_ok_b: bool = if (self.dflash2.enabled)
-            (B == 3 or B == self.dflash2_cfg.max_draft_k + 1)
+            (B == 3 or B == df2_mid_b or B == self.dflash2_cfg.max_draft_k + 1)
         else
             (B == 2 or B == self.mtp_draft_k + 1 or !self.use_lookup);
         if (self.use_graphs and graph_ok_b) {
@@ -3839,6 +3841,8 @@ pub const Engine = struct {
             var used_lookup = false;
             var used_mtp = false;
             var used_dflash2 = false;
+            var df2_conf: [dflash2_mod.gamma]f32 = @splat(1.0);
+            var t_df2_step0: u64 = 0;
 
             if (self.loop_w.enabled) self.loop_has_generated = true;
 
@@ -3849,10 +3853,11 @@ pub const Engine = struct {
             if (max_k >= 1) {
                 if (self.use_lookup) {
                     if (self.dflash2.enabled and self.use_graphs) {
-                        // Keep --lookup + --dflash2 strictly on captured CUDA Graph widths (B=max_draft_k+1 or B=3)
-                        // instead of falling into eager non-graph launches on k in {1,3,4,5,6}!
+                        // Keep --lookup + --dflash2 strictly on captured CUDA Graph widths ({max_draft_k, 4, 2})
+                        // instead of falling into eager non-graph launches on uncaptured widths!
                         const k_big = self.dflash2_cfg.max_draft_k;
-                        const try_ks = [_]u32{ k_big, 2 };
+                        const k_mid: u32 = if (self.dflash2_cfg.adaptive_k and k_big > 4) 4 else 0;
+                        const try_ks = [_]u32{ k_big, k_mid, 2 };
                         for (try_ks) |k_try| {
                             if (k_try == 0 or k_try > max_k) continue;
                             if (k_try == 2 and k_big == 2) continue;
@@ -3874,14 +3879,14 @@ pub const Engine = struct {
                     }
                 }
                 if (n_draft == 0 and self.dflash2.enabled) {
-                    const tp0 = if (prof_df2) tiger.clock_monotonic_ns() else 0;
+                    t_df2_step0 = tiger.clock_monotonic_ns();
+                    const tp0 = if (prof_df2) t_df2_step0 else 0;
                     if (cfg.inv_temp > 0.0 or use_presence) {
                         pio.sample_cfg = cfg;
                         pio.sample_cfg.seed +%= @as(u64, gen) *% 0x9E3779B97F4A7C15;
                         tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.sample_cfg_dev), @ptrCast(&pio.sample_cfg), @sizeOf(cuda.CSampleConfig), self.stream));
                     }
                     var df2_drafts: [dflash2_mod.gamma]i32 = @splat(0);
-                    var df2_conf: [dflash2_mod.gamma]f32 = @splat(1.0);
                     self.dflash2.draft_block(
                         next_tok,
                         self.seq_pos,
@@ -3897,7 +3902,7 @@ pub const Engine = struct {
                     if (prof_df2) prof_draft_ns += tiger.clock_monotonic_ns() - tp0;
                     const k_cap = @min(@min(dflash2_mod.gamma, self.dflash2_cfg.max_draft_k), max_k);
                     const k_df = if (self.dflash2_cfg.adaptive_k)
-                        dflash2_mod.DFlash2.choose_adaptive_k(&df2_conf, k_cap)
+                        self.dflash2.choose_adaptive_k(&df2_conf, k_cap, cfg.inv_temp > 0.0)
                     else
                         k_cap;
                     var valid: u32 = 0;
@@ -3939,6 +3944,7 @@ pub const Engine = struct {
 
                 const pre_seq: i32 = @intCast(self.seq_pos);
                 const pre_rope: i32 = @intCast(self.rope_pos);
+                const was_graph_capture: bool = self.use_graphs and (self.verify_graph_pre_exec[B_ver][self.state_parity] == null);
                 const tv0 = if (prof_df2) tiger.clock_monotonic_ns() else 0;
                 self.forward_pass_step_verify(verify_toks[0..B_ver], pre_seq, pre_rope);
 
@@ -4107,6 +4113,13 @@ pub const Engine = struct {
                     if (!self.commit_pending) tiger.assert_cuda(cuda.q4_cuda_stream_sync(self.stream.?));
                     prof_commit_ns += tiger.clock_monotonic_ns() - tc0;
                     prof_steps += 1;
+                }
+                if (used_dflash2) {
+                    const step_ms: f32 = if (was_graph_capture)
+                        0.0
+                    else
+                        @floatCast(@as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t_df2_step0)) / 1e6);
+                    self.dflash2.record_adaptive_obs(B_ver, n_draft, n_accept, &df2_conf, cfg.inv_temp > 0.0, step_ms);
                 }
                 if (self.weights.mtp.loaded != 0) {
                     self.sync_mtp_after_verify(used_mtp, verify_toks[0..n_commit], n_accept);

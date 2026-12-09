@@ -262,6 +262,24 @@ pub const DFlash2 = struct {
     draft_graph_exec: [2]?*anyopaque = @splat(null),
     draft_graph_cfg_ptr: ?*const cuda.CSampleConfig = null,
 
+    // Online empirical adaptive verify controller (M4):
+    // t_hat_ms[B]: EWMA full step ms (draft + verify + ingest + commit) per verify width B = 1 + K.
+    // slot_acc_ema / slot_conf_ema[mode][e]: per-slot conditional acceptance & confidence (0=greedy, 1=stochastic).
+    t_hat_ms: [block_size + 1]f32 = default_t_hat_ms,
+    t_obs_cnt: [block_size + 1]u32 = @splat(0),
+    slot_acc_ema: [2][gamma]f32 = default_slot_acc_ema,
+    slot_conf_ema: [2][gamma]f32 = default_slot_conf_ema,
+
+    pub const default_t_hat_ms = [block_size + 1]f32{ 0.0, 17.0, 20.0, 23.0, 26.5, 29.5, 32.5, 35.0, 37.5 };
+    pub const default_slot_acc_ema = [2][gamma]f32{
+        .{ 0.86, 0.84, 0.82, 0.80, 0.78, 0.76, 0.74 },
+        .{ 0.78, 0.75, 0.72, 0.70, 0.68, 0.66, 0.64 },
+    };
+    pub const default_slot_conf_ema = [2][gamma]f32{
+        .{ 0.88, 0.86, 0.84, 0.82, 0.80, 0.78, 0.76 },
+        .{ 0.62, 0.58, 0.55, 0.52, 0.50, 0.48, 0.46 },
+    };
+
     pub fn deinit(self: *DFlash2) void {
         for (0..2) |i| {
             if (self.draft_graph_exec[i]) |e| _ = cuda.q4_cuda_graph_exec_destroy(e);
@@ -286,6 +304,13 @@ pub const DFlash2 = struct {
         for (0..num_layers) |l| {
             tiger.assert_cuda(cuda.q4_cuda_memset_async(self.k_ring[l].?, 0, layer_b, stream));
             tiger.assert_cuda(cuda.q4_cuda_memset_async(self.v_ring[l].?, 0, layer_b, stream));
+        }
+        // Soft-blend per-slot acceptance priors on new conversation while preserving measured hardware T_hat[B].
+        for (0..2) |m| {
+            for (0..gamma) |e| {
+                self.slot_acc_ema[m][e] = 0.5 * self.slot_acc_ema[m][e] + 0.5 * default_slot_acc_ema[m][e];
+                self.slot_conf_ema[m][e] = 0.5 * self.slot_conf_ema[m][e] + 0.5 * default_slot_conf_ema[m][e];
+            }
         }
     }
 
@@ -696,27 +721,39 @@ pub const DFlash2 = struct {
         tiger.assert_cuda(cuda.q4_cuda_stream_sync(stream.?));
     }
 
-    /// Pick optimal verify draft width K from discrete graph-friendly set {2, 7} (or {max_k} if smaller)
-    /// maximizing expected tok/s = E[commit(K)] / T(K). Restricting to 2 widths keeps CUDA Graph driver
-    /// memory under ~40 MiB (leaving >80 MiB free VRAM on 8 GB GPUs!).
-    pub fn choose_adaptive_k(conf: *const [gamma]f32, max_k: u32) u32 {
+    /// Pick optimal verify draft width K from discrete 3-tier graph-friendly set {2, 4, max_k}
+    /// (B in {3, 5, 8} x 2 parities = 6 verify graphs) maximizing E[commit(K)] / T_hat[1 + K]
+    /// using online EWMA step latencies T_hat[B] and per-slot conditional acceptance calibration p_hat[e].
+    pub fn choose_adaptive_k(self: *const DFlash2, conf: *const [gamma]f32, max_k: u32, stochastic: bool) u32 {
         if (max_k <= 2) return max_k;
-        const t_base: f32 = 5.5;
-        const t_per_tok: f32 = 3.9;
-        const calib: f32 = 0.96;
-        const candidates = [_]u32{ 2, max_k };
-        var best_k: u32 = candidates[0];
+        var cand_buf: [3]u32 = .{ 2, 0, 0 };
+        var n_cand: usize = 1;
+        if (max_k > 4) {
+            cand_buf[n_cand] = 4;
+            n_cand += 1;
+        }
+        cand_buf[n_cand] = max_k;
+        n_cand += 1;
+
+        const m: usize = if (stochastic) 1 else 0;
+        const beta: f32 = if (stochastic) 0.35 else 0.75;
+        var best_k: u32 = cand_buf[0];
         var best_rate: f32 = 0.0;
-        for (candidates) |k| {
+        for (cand_buf[0..n_cand]) |k| {
             var prod: f32 = 1.0;
             var exp_commit: f32 = 1.0;
             var i: u32 = 0;
             while (i < k) : (i += 1) {
-                const p = @min(@max(conf[i] * calib, 0.0), 0.99);
+                const p_emp = self.slot_acc_ema[m][i];
+                const c_ref = @max(self.slot_conf_ema[m][i], 0.10);
+                const c_cur = @min(@max(conf[i], 0.0), 1.0);
+                const ratio_p = @min(@max(c_cur * (p_emp / c_ref), 0.02), 0.99);
+                const p = @min(@max((1.0 - beta) * p_emp + beta * ratio_p, 0.02), 0.99);
                 prod *= p;
                 exp_commit += prod;
             }
-            const cost = t_base + t_per_tok * @as(f32, @floatFromInt(1 + k));
+            const b: usize = @intCast(1 + k);
+            const cost = @max(self.t_hat_ms[b], 0.5);
             const rate = exp_commit / cost;
             if (rate > best_rate) {
                 best_rate = rate;
@@ -724,6 +761,53 @@ pub const DFlash2 = struct {
             }
         }
         return best_k;
+    }
+
+    /// Update online per-slot conditional acceptance p_hat[e] and EWMA step latency T_hat[B].
+    /// Pass `step_ms <= 0.0` on graph-capture steps to update p_hat[e] without polluting T_hat[B].
+    pub fn record_adaptive_obs(
+        self: *DFlash2,
+        b_ver: u32,
+        n_draft: u32,
+        n_accept: u32,
+        conf: *const [gamma]f32,
+        stochastic: bool,
+        step_ms: f32,
+    ) void {
+        const m: usize = if (stochastic) 1 else 0;
+        const reached: u32 = @min(@min(n_accept + 1, n_draft), gamma);
+        const alpha_p: f32 = 0.08;
+        var e: u32 = 0;
+        while (e < reached) : (e += 1) {
+            const y: f32 = if (e < n_accept) 1.0 else 0.0;
+            const c_obs: f32 = @min(@max(conf[e], 0.0), 1.0);
+            self.slot_acc_ema[m][e] = (1.0 - alpha_p) * self.slot_acc_ema[m][e] + alpha_p * y;
+            self.slot_conf_ema[m][e] = (1.0 - alpha_p) * self.slot_conf_ema[m][e] + alpha_p * c_obs;
+        }
+
+        if (step_ms > 0.5 and step_ms < 250.0 and b_ver >= 2 and b_ver <= block_size) {
+            const b: usize = @intCast(b_ver);
+            if (self.t_obs_cnt[b] == 0) {
+                self.t_hat_ms[b] = step_ms;
+                // Anchor unvisited widths proportionally to the observed GPU/context speed.
+                const base_ratio = default_t_hat_ms[b];
+                var ub: usize = 2;
+                while (ub <= block_size) : (ub += 1) {
+                    if (ub != b and self.t_obs_cnt[ub] == 0) {
+                        self.t_hat_ms[ub] = step_ms * (default_t_hat_ms[ub] / base_ratio);
+                    }
+                }
+            } else {
+                const cur = self.t_hat_ms[b];
+                const clamped = @min(@max(step_ms, cur * 0.5), cur * 1.8);
+                const alpha_t: f32 = if (self.t_obs_cnt[b] < 4) 0.30 else 0.12;
+                self.t_hat_ms[b] = (1.0 - alpha_t) * cur + alpha_t * clamped;
+            }
+            self.t_obs_cnt[b] +|= 1;
+            // Keep canonical 3-tier widths monotone against transient jitter.
+            if (self.t_hat_ms[5] < self.t_hat_ms[3]) self.t_hat_ms[5] = self.t_hat_ms[3];
+            if (self.t_hat_ms[8] < self.t_hat_ms[5]) self.t_hat_ms[8] = self.t_hat_ms[5];
+        }
     }
 
     pub fn save_kv_ring(self: *const DFlash2, dst: []u8) void {
