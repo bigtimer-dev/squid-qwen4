@@ -1271,19 +1271,372 @@ linear_nvfp4_tc_multi_k(
     }
 }
 
+// Intra-CTA K-split 2-stage cp.async TC NVFP4 GEMM (K_WARPS = 2 -> 32 rows/CTA, K_WARPS = 4 -> 16 rows/CTA).
+// Eliminates cudaMemsetAsync + global atomicAdd + redundant cross-CTA X reads for N in [512..4096]!
+template <int B_CONST, bool ADD_RES, int K_WARPS>
+__global__ void __launch_bounds__(128)
+linear_nvfp4_tc_ksplit_k(
+    const uint8_t* __restrict__ w_data,
+    const uint8_t* __restrict__ w_scales,
+    float global_scale,
+    const __half* __restrict__ x_h,
+    float* __restrict__ y,
+    int N, int K
+) {
+    static_assert(K_WARPS == 2 || K_WARPS == 4, "K_WARPS must be 2 or 4");
+    constexpr int R_TILES = 4 / K_WARPS; // 2 (32 rows/CTA) or 1 (16 rows/CTA)
+
+    __shared__ __align__(16) uint32_t smem_x[2][K_WARPS][8][68];
+    __shared__ __align__(16) uint32_t smem_w[2][4][16][20];
+    __shared__ __align__(16) uint32_t smem_s[2][4][16][2];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int r_tile = warp / K_WARPS;
+    const int kw = warp % K_WARPS;
+    const int row_base = (blockIdx.x * R_TILES + r_tile) * 16;
+    const int group = lane >> 2;
+    const int t4 = lane & 3;
+    const size_t w_stride = (size_t)(K >> 1);
+    const size_t s_stride = (size_t)(K >> 4);
+    const int shift = t4 * 8;
+
+    const int gr0 = row_base + group;
+    const int gr1 = row_base + group + 8;
+    const int grs = row_base + lane;
+    const bool p_w0_base = (row_base < N) && (gr0 < N);
+    const bool p_w1_base = (row_base < N) && (gr1 < N);
+    const bool p_s_base = (row_base < N) && (lane < 16) && (grs < N);
+
+    // Threads sharing `kw` cooperatively load smem_x[st][kw][0..B_CONST-1][0..63]
+    constexpr int THR_PER_KW = 128 / K_WARPS; // 64 for K_WARPS=2, 32 for K_WARPS=4
+    const int local_t = r_tile * 32 + lane;
+
+    auto issue_tile = [&](int st, int k_base) __attribute__((always_inline)) {
+        const int k0 = k_base + kw * 128;
+        const bool k_ok = (k0 < K);
+        #pragma unroll
+        for (int idx = local_t; idx < 128; idx += THR_PER_KW) {
+            const int xb = idx >> 4;
+            const int xc4 = idx & 15;
+            const bool px = k_ok && (xb < B_CONST);
+            cp_async_16(
+                &smem_x[st][kw][xb][xc4 * 4],
+                px ? (x_h + (size_t)xb * K + k0 + xc4 * 8) : x_h,
+                px
+            );
+        }
+        if (row_base < N) {
+            const bool p0 = k_ok && p_w0_base;
+            const bool p1 = k_ok && p_w1_base;
+            const bool ps = k_ok && p_s_base;
+            cp_async_16(
+                &smem_w[st][warp][group][t4 * 4],
+                p0 ? (w_data + (size_t)gr0 * w_stride + (k0 >> 1) + t4 * 16) : w_data,
+                p0
+            );
+            cp_async_16(
+                &smem_w[st][warp][group + 8][t4 * 4],
+                p1 ? (w_data + (size_t)gr1 * w_stride + (k0 >> 1) + t4 * 16) : w_data,
+                p1
+            );
+            if (lane < 16) {
+                cp_async_8(
+                    &smem_s[st][warp][lane][0],
+                    ps ? (w_scales + (size_t)grs * s_stride + (k0 >> 4)) : w_scales,
+                    ps
+                );
+            }
+        }
+        cp_async_commit();
+    };
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    constexpr int K_STEP = K_WARPS * 128;
+
+    if (0 < K) {
+        issue_tile(0, 0);
+    }
+
+    int st = 0;
+    for (int k_base = 0; k_base < K; k_base += K_STEP) {
+        const int next_k = k_base + K_STEP;
+        if (next_k < K) {
+            issue_tile(st ^ 1, next_k);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        if (row_base < N && (k_base + kw * 128) < K) {
+            uint2 s0 = *reinterpret_cast<const uint2*>(&smem_s[st][warp][group][0]);
+            uint2 s1 = *reinterpret_cast<const uint2*>(&smem_s[st][warp][group + 8][0]);
+            float2 sc0_p = make_float2(0.0f, 0.0f);
+            float2 sc1_p = make_float2(0.0f, 0.0f);
+
+            #pragma unroll
+            for (int sb = 0; sb < 8; ++sb) {
+                if ((sb & 1) == 0) {
+                    uint16_t p0 = (uint16_t)(((sb < 4 ? s0.x : s0.y) >> ((sb & 2) * 8)) & 0xFFFFu);
+                    uint16_t p1 = (uint16_t)(((sb < 4 ? s1.x : s1.y) >> ((sb & 2) * 8)) & 0xFFFFu);
+                    sc0_p = __half22float2(cvt_e4m3x2_to_half2(p0));
+                    sc1_p = __half22float2(cvt_e4m3x2_to_half2(p1));
+                }
+                uint2 w0 = *reinterpret_cast<const uint2*>(&smem_w[st][warp][group][sb * 2]);
+                uint2 w1 = *reinterpret_cast<const uint2*>(&smem_w[st][warp][group + 8][sb * 2]);
+
+                uint32_t a0 = cvt_e2m1x2_to_half2_u32((w0.x >> shift) & 0xFFu);
+                uint32_t a1 = cvt_e2m1x2_to_half2_u32((w1.x >> shift) & 0xFFu);
+                uint32_t a2 = cvt_e2m1x2_to_half2_u32((w0.y >> shift) & 0xFFu);
+                uint32_t a3 = cvt_e2m1x2_to_half2_u32((w1.y >> shift) & 0xFFu);
+
+                uint32_t b0 = smem_x[st][kw][group][sb * 8 + t4];
+                uint32_t b1 = smem_x[st][kw][group][sb * 8 + 4 + t4];
+
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+                );
+                float sc0 = (sb & 1) ? sc0_p.y : sc0_p.x;
+                float sc1 = (sb & 1) ? sc1_p.y : sc1_p.x;
+                acc0 = fmaf(d0, sc0, acc0);
+                acc1 = fmaf(d1, sc0, acc1);
+                acc2 = fmaf(d2, sc1, acc2);
+                acc3 = fmaf(d3, sc1, acc3);
+            }
+        }
+        __syncthreads();
+        st ^= 1;
+    }
+
+    // Intra-CTA deterministic reduction across K_WARPS reusing smem_w (0 extra SMEM, 0 atomics!)
+    float (*smem_red)[K_WARPS][16][8] = reinterpret_cast<float (*)[K_WARPS][16][8]>(&smem_w[0][0][0][0]);
+    const int b0 = 2 * t4;
+    const int b1 = 2 * t4 + 1;
+    smem_red[r_tile][kw][group][b0] = acc0;
+    smem_red[r_tile][kw][group][b1] = acc1;
+    smem_red[r_tile][kw][group + 8][b0] = acc2;
+    smem_red[r_tile][kw][group + 8][b1] = acc3;
+    __syncthreads();
+
+    if (kw != 0 || row_base >= N) return;
+    #pragma unroll
+    for (int w = 1; w < K_WARPS; ++w) {
+        acc0 += smem_red[r_tile][w][group][b0];
+        acc1 += smem_red[r_tile][w][group][b1];
+        acc2 += smem_red[r_tile][w][group + 8][b0];
+        acc3 += smem_red[r_tile][w][group + 8][b1];
+    }
+    const int r0 = row_base + group;
+    const int r1 = row_base + group + 8;
+    if (r0 < N) {
+        if (b0 < B_CONST) { if constexpr (ADD_RES) y[(size_t)b0 * N + r0] += acc0 * global_scale; else y[(size_t)b0 * N + r0] = acc0 * global_scale; }
+        if (b1 < B_CONST) { if constexpr (ADD_RES) y[(size_t)b1 * N + r0] += acc1 * global_scale; else y[(size_t)b1 * N + r0] = acc1 * global_scale; }
+    }
+    if (r1 < N) {
+        if (b0 < B_CONST) { if constexpr (ADD_RES) y[(size_t)b0 * N + r1] += acc2 * global_scale; else y[(size_t)b0 * N + r1] = acc2 * global_scale; }
+        if (b1 < B_CONST) { if constexpr (ADD_RES) y[(size_t)b1 * N + r1] += acc3 * global_scale; else y[(size_t)b1 * N + r1] = acc3 * global_scale; }
+    }
+}
+
+// Intra-CTA K_WARPS=2 fused multi-matrix TC NVFP4 GEMM (32 rows/CTA, 0 cudaMemsetAsync, 0 atomicAdd!).
+template <int B_CONST, int NUM_MATS>
+__global__ void __launch_bounds__(128)
+linear_nvfp4_tc_multi_ksplit2_k(
+    MultiMatDesc desc,
+    const __half* __restrict__ x_h,
+    int K
+) {
+    __shared__ __align__(16) uint32_t smem_x[2][2][8][68];
+    __shared__ __align__(16) uint32_t smem_w[2][4][16][20];
+    __shared__ __align__(16) uint32_t smem_s[2][4][16][2];
+
+    const int bx = blockIdx.x;
+    int m = 0;
+    int bx_local = bx;
+    if constexpr (NUM_MATS >= 2) {
+        if (bx >= desc.gx_end[0]) {
+            m = 1;
+            bx_local = bx - desc.gx_end[0];
+        }
+    }
+    if constexpr (NUM_MATS >= 3) {
+        if (bx >= desc.gx_end[1]) {
+            m = 2;
+            bx_local = bx - desc.gx_end[1];
+        }
+    }
+
+    const uint8_t* __restrict__ w_data = desc.w_data[m];
+    const uint8_t* __restrict__ w_scales = desc.w_scales[m];
+    const float global_scale = desc.global_scale[m];
+    float* __restrict__ y = desc.y[m];
+    const int N = desc.N[m];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int r_tile = warp >> 1; // 0 or 1
+    const int kw = warp & 1;      // 0 or 1
+    const int row_base = (bx_local * 2 + r_tile) * 16;
+    const int group = lane >> 2;
+    const int t4 = lane & 3;
+    const size_t w_stride = (size_t)(K >> 1);
+    const size_t s_stride = (size_t)(K >> 4);
+    const int shift = t4 * 8;
+
+    const int gr0 = row_base + group;
+    const int gr1 = row_base + group + 8;
+    const int grs = row_base + lane;
+    const bool p_w0_base = (row_base < N) && (gr0 < N);
+    const bool p_w1_base = (row_base < N) && (gr1 < N);
+    const bool p_s_base = (row_base < N) && (lane < 16) && (grs < N);
+    const int local_t = r_tile * 32 + lane;
+
+    auto issue_tile = [&](int st, int k_base) __attribute__((always_inline)) {
+        const int k0 = k_base + kw * 128;
+        const bool k_ok = (k0 < K);
+        #pragma unroll
+        for (int idx = local_t; idx < 128; idx += 64) {
+            const int xb = idx >> 4;
+            const int xc4 = idx & 15;
+            const bool px = k_ok && (xb < B_CONST);
+            cp_async_16(
+                &smem_x[st][kw][xb][xc4 * 4],
+                px ? (x_h + (size_t)xb * K + k0 + xc4 * 8) : x_h,
+                px
+            );
+        }
+        if (row_base < N) {
+            const bool p0 = k_ok && p_w0_base;
+            const bool p1 = k_ok && p_w1_base;
+            const bool ps = k_ok && p_s_base;
+            cp_async_16(
+                &smem_w[st][warp][group][t4 * 4],
+                p0 ? (w_data + (size_t)gr0 * w_stride + (k0 >> 1) + t4 * 16) : w_data,
+                p0
+            );
+            cp_async_16(
+                &smem_w[st][warp][group + 8][t4 * 4],
+                p1 ? (w_data + (size_t)gr1 * w_stride + (k0 >> 1) + t4 * 16) : w_data,
+                p1
+            );
+            if (lane < 16) {
+                cp_async_8(
+                    &smem_s[st][warp][lane][0],
+                    ps ? (w_scales + (size_t)grs * s_stride + (k0 >> 4)) : w_scales,
+                    ps
+                );
+            }
+        }
+        cp_async_commit();
+    };
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    if (0 < K) issue_tile(0, 0);
+
+    int st = 0;
+    for (int k_base = 0; k_base < K; k_base += 256) {
+        const int next_k = k_base + 256;
+        if (next_k < K) {
+            issue_tile(st ^ 1, next_k);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        if (row_base < N && (k_base + kw * 128) < K) {
+            uint2 s0 = *reinterpret_cast<const uint2*>(&smem_s[st][warp][group][0]);
+            uint2 s1 = *reinterpret_cast<const uint2*>(&smem_s[st][warp][group + 8][0]);
+            float2 sc0_p = make_float2(0.0f, 0.0f);
+            float2 sc1_p = make_float2(0.0f, 0.0f);
+
+            #pragma unroll
+            for (int sb = 0; sb < 8; ++sb) {
+                if ((sb & 1) == 0) {
+                    uint16_t p0 = (uint16_t)(((sb < 4 ? s0.x : s0.y) >> ((sb & 2) * 8)) & 0xFFFFu);
+                    uint16_t p1 = (uint16_t)(((sb < 4 ? s1.x : s1.y) >> ((sb & 2) * 8)) & 0xFFFFu);
+                    sc0_p = __half22float2(cvt_e4m3x2_to_half2(p0));
+                    sc1_p = __half22float2(cvt_e4m3x2_to_half2(p1));
+                }
+                uint2 w0 = *reinterpret_cast<const uint2*>(&smem_w[st][warp][group][sb * 2]);
+                uint2 w1 = *reinterpret_cast<const uint2*>(&smem_w[st][warp][group + 8][sb * 2]);
+
+                uint32_t a0 = cvt_e2m1x2_to_half2_u32((w0.x >> shift) & 0xFFu);
+                uint32_t a1 = cvt_e2m1x2_to_half2_u32((w1.x >> shift) & 0xFFu);
+                uint32_t a2 = cvt_e2m1x2_to_half2_u32((w0.y >> shift) & 0xFFu);
+                uint32_t a3 = cvt_e2m1x2_to_half2_u32((w1.y >> shift) & 0xFFu);
+
+                uint32_t b0 = smem_x[st][kw][group][sb * 8 + t4];
+                uint32_t b1 = smem_x[st][kw][group][sb * 8 + 4 + t4];
+
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+                );
+                float sc0 = (sb & 1) ? sc0_p.y : sc0_p.x;
+                float sc1 = (sb & 1) ? sc1_p.y : sc1_p.x;
+                acc0 = fmaf(d0, sc0, acc0);
+                acc1 = fmaf(d1, sc0, acc1);
+                acc2 = fmaf(d2, sc1, acc2);
+                acc3 = fmaf(d3, sc1, acc3);
+            }
+        }
+        __syncthreads();
+        st ^= 1;
+    }
+
+    float (*smem_red)[2][16][8] = reinterpret_cast<float (*)[2][16][8]>(&smem_w[0][0][0][0]);
+    const int b0 = 2 * t4;
+    const int b1 = 2 * t4 + 1;
+    smem_red[r_tile][kw][group][b0] = acc0;
+    smem_red[r_tile][kw][group][b1] = acc1;
+    smem_red[r_tile][kw][group + 8][b0] = acc2;
+    smem_red[r_tile][kw][group + 8][b1] = acc3;
+    __syncthreads();
+
+    if (kw != 0 || row_base >= N) return;
+    acc0 += smem_red[r_tile][1][group][b0];
+    acc1 += smem_red[r_tile][1][group][b1];
+    acc2 += smem_red[r_tile][1][group + 8][b0];
+    acc3 += smem_red[r_tile][1][group + 8][b1];
+    const int r0 = row_base + group;
+    const int r1 = row_base + group + 8;
+    if (r0 < N) {
+        if (b0 < B_CONST) y[(size_t)b0 * N + r0] = acc0 * global_scale;
+        if (b1 < B_CONST) y[(size_t)b1 * N + r0] = acc1 * global_scale;
+    }
+    if (r1 < N) {
+        if (b0 < B_CONST) y[(size_t)b0 * N + r1] = acc2 * global_scale;
+        if (b1 < B_CONST) y[(size_t)b1 * N + r1] = acc3 * global_scale;
+    }
+}
+
 template <int NUM_MATS>
 void launch_gemv_multi_b(const MultiMatDesc& desc, const __half* x_h, int B, int K, cudaStream_t stream) {
     const int gx_total = desc.gx_end[NUM_MATS - 1];
-    const bool use_split2 = (gx_total < 96); // e.g. DFlash2 q+k+v (40 CTAs -> 80 CTAs w/ SPLIT_K=2)
-    if (use_split2) {
+    const bool use_ksplit2 = (gx_total < 96); // e.g. DFlash2 q+k+v (40 -> 80 CTAs w/ 0 memsets & 0 atomics!)
+    MultiMatDesc d2 = desc;
+    int gx2 = 0;
+    if (use_ksplit2) {
         for (int m = 0; m < NUM_MATS; ++m) {
-            Q4_CUDA_CHECK(cudaMemsetAsync(desc.y[m], 0, (size_t)B * desc.N[m] * sizeof(float), stream));
+            gx2 += (desc.N[m] + 31) / 32;
+            d2.gx_end[m] = gx2;
         }
     }
 #define CASE_BM(BC) \
     case BC: \
-        if (use_split2) linear_nvfp4_tc_multi_k<BC, NUM_MATS, 2><<<dim3(gx_total, 2), 128, 0, stream>>>(desc, x_h, K); \
-        else            linear_nvfp4_tc_multi_k<BC, NUM_MATS, 1><<<gx_total, 128, 0, stream>>>(desc, x_h, K); \
+        if (use_ksplit2) linear_nvfp4_tc_multi_ksplit2_k<BC, NUM_MATS><<<gx2, 128, 0, stream>>>(d2, x_h, K); \
+        else             linear_nvfp4_tc_multi_k<BC, NUM_MATS, 1><<<gx_total, 128, 0, stream>>>(desc, x_h, K); \
         break;
     switch (B) {
         CASE_BM(3) CASE_BM(4) CASE_BM(5) CASE_BM(6) CASE_BM(7) CASE_BM(8)
@@ -1300,17 +1653,20 @@ void launch_gemv_dispatch(
     const int K = w->cols;
     if (w->kind == (uint8_t)WeightKind::NVFP4) {
         if constexpr (B_CONST >= 3) {
-            if (K >= 1024 && (K & 127) == 0 && N >= 512) {
-                int gx = (N + 63) / 64;
-                if (N >= 16384) {
+            if (K >= 512 && (K & 127) == 0 && N >= 512) {
+                if (N >= 6144) {
+                    int gx = (N + 63) / 64;
                     linear_nvfp4_tc_k<B_CONST, ADD_RES, 1><<<gx, 128, 0, stream>>>(
                         reinterpret_cast<const uint8_t*>(w->data), w->scales, w->global_scale, x_h, y_f32, N, K);
+                } else if (N >= 1536) {
+                    // 32 rows/CTA, intra-CTA K_WARPS=2 (64 CTAs for N=2048, 0 memsets, 0 atomics!)
+                    int gx = (N + 31) / 32;
+                    linear_nvfp4_tc_ksplit_k<B_CONST, ADD_RES, 2><<<gx, 128, 0, stream>>>(
+                        reinterpret_cast<const uint8_t*>(w->data), w->scales, w->global_scale, x_h, y_f32, N, K);
                 } else {
-                    if constexpr (!ADD_RES) {
-                        Q4_CUDA_CHECK(cudaMemsetAsync(y_f32, 0, (size_t)B_CONST * N * sizeof(float), stream));
-                    }
-                    dim3 grid(gx, 4);
-                    linear_nvfp4_tc_k<B_CONST, true, 4><<<grid, 128, 0, stream>>>(
+                    // 16 rows/CTA, intra-CTA K_WARPS=4 (32 CTAs for N=512, 0 memsets, 0 atomics!)
+                    int gx = (N + 15) / 16;
+                    linear_nvfp4_tc_ksplit_k<B_CONST, ADD_RES, 4><<<gx, 128, 0, stream>>>(
                         reinterpret_cast<const uint8_t*>(w->data), w->scales, w->global_scale, x_h, y_f32, N, K);
                 }
                 return;
