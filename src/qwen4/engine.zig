@@ -430,81 +430,272 @@ const ActBufs = struct {
     }
 };
 
-/// Zero-malloc O(1) n-gram Prompt Lookup Drafter (0 VRAM, ~5 ns CPU lookup).
-const PromptLookupIndex = struct {
-    const hist_cap: usize = 8192;
-    const hist_mask: usize = hist_cap - 1;
-    const table_cap: usize = 16384;
-    const table_mask: usize = table_cap - 1;
-    const min_match: u32 = 12;
+/// Full-128K O(1)-amortized Suffix Automaton (SAM-Decoding / SuffixDecoding, ~14.5 MiB host RAM, 0 VRAM).
+/// Supports O(1) instant reset(), exact longest-suffix match with recency preference, periodic continuation,
+/// and exact rollback() for multi-turn PrefixStore restores or cancelled generations.
+pub const PromptLookupIndex = struct {
+    pub const hist_cap: usize = 131_072; // Full 128K context!
+    const state_cap: usize = hist_cap * 2;
+    const edge_cap: usize = hist_cap * 3;
+    const ht_cap: usize = 524_288; // 512K open-addressed slots (<=32% load on real 128K text, <=75% worst case)
+    const ht_mask: usize = ht_cap - 1;
 
-    hist: [hist_cap]i32 = @splat(0),
+    pub const min_match_standalone: u32 = 4;
+    pub const min_match_df2_hybrid: u32 = 4;
+    pub const min_match_df2_skip_greedy: u32 = 10;
+    pub const min_match_df2_skip_stoch: u32 = 14;
+
+    const SamState = struct {
+        link: i32,
+        len: u32,
+        pos_last: u32,
+        pos_prev: u32,
+        edge_head: u32,
+    };
+
+    const SamEdge = struct {
+        src: u32,
+        tok: i32,
+        dst: u32,
+        next_edge: u32,
+    };
+
+    pub const MatchResult = struct {
+        match_len: u32 = 0,
+        cand_pos: u32 = 0,
+    };
+
+    allocated: bool = false,
+    hist: []i32 = &.{},
+    states: []SamState = &.{},
+    edges: []SamEdge = &.{},
+    ht_edge: []u32 = &.{},
+    ht_gen: []u16 = &.{},
     count: u32 = 0,
-    gen: u16 = 0,
-    table_hash: [table_cap]u64 = @splat(0),
-    table_pos0: [table_cap]u32 = @splat(0),
-    table_pos1: [table_cap]u32 = @splat(0),
-    table_gen: [table_cap]u16 = @splat(0),
+    n_states: u32 = 1,
+    n_edges: u32 = 0,
+    last: u32 = 0,
+    gen: u16 = 1,
 
-    fn reset(self: *PromptLookupIndex) void {
+    pub fn init(self: *PromptLookupIndex) void {
+        if (self.allocated) return;
+        self.hist = prefix_store_mod.alloc_host_uninit(i32, hist_cap);
+        self.states = prefix_store_mod.alloc_host_uninit(SamState, state_cap);
+        self.edges = prefix_store_mod.alloc_host_uninit(SamEdge, edge_cap + 1);
+        self.ht_edge = prefix_store_mod.alloc_host_uninit(u32, ht_cap);
+        self.ht_gen = tiger.alloc_host_zeroed(u16, ht_cap);
+        self.allocated = true;
+        self.gen = 0;
+        self.reset();
+    }
+
+    pub fn deinit(self: *PromptLookupIndex) void {
+        if (!self.allocated) return;
+        tiger.free_host_slice(i32, self.hist);
+        tiger.free_host_slice(SamState, self.states);
+        tiger.free_host_slice(SamEdge, self.edges);
+        tiger.free_host_slice(u32, self.ht_edge);
+        tiger.free_host_slice(u16, self.ht_gen);
+        self.* = .{};
+    }
+
+    pub fn reset(self: *PromptLookupIndex) void {
         self.count = 0;
+        self.n_states = 1;
+        self.n_edges = 0;
+        self.last = 0;
+        if (!self.allocated) return;
         self.gen +%= 1;
         if (self.gen == 0) {
-            @memset(&self.table_gen, 0);
+            @memset(self.ht_gen, 0);
             self.gen = 1;
         }
+        self.states[0] = .{ .link = -1, .len = 0, .pos_last = 0, .pos_prev = 0, .edge_head = 0 };
     }
 
-    inline fn hash4(a: i32, b: i32, c: i32, d: i32) u64 {
-        var h: u64 = @as(u64, @bitCast(@as(i64, a))) *% 0x9E3779B97F4A7C15;
-        h = (h ^ @as(u64, @bitCast(@as(i64, b)))) *% 0xBF58476D1CE4E5B9;
-        h = (h ^ @as(u64, @bitCast(@as(i64, c)))) *% 0x94D049BB133111EB;
-        h = (h ^ @as(u64, @bitCast(@as(i64, d)))) *% 0x9E3779B97F4A7C15;
-        return h ^ (h >> 31);
+    /// Roll back SAM history cleanly to `new_len` tokens (rebuilds automaton from `hist[0..new_len]`).
+    pub fn rollback(self: *PromptLookupIndex, new_len: u32) void {
+        if (!self.allocated or new_len >= self.count) return;
+        if (new_len == 0) {
+            self.reset();
+            return;
+        }
+        self.n_states = 1;
+        self.n_edges = 0;
+        self.last = 0;
+        self.gen +%= 1;
+        if (self.gen == 0) {
+            @memset(self.ht_gen, 0);
+            self.gen = 1;
+        }
+        self.states[0] = .{ .link = -1, .len = 0, .pos_last = 0, .pos_prev = 0, .edge_head = 0 };
+        self.count = new_len;
+        var i: u32 = 0;
+        while (i < new_len) : (i += 1) {
+            self.sam_extend(self.hist[i], i + 1);
+        }
     }
 
-    inline fn at(self: *const PromptLookupIndex, idx: u32) i32 {
-        return self.hist[idx & hist_mask];
+    inline fn ht_hash(state: u32, tok: i32) usize {
+        const k: u64 = (@as(u64, state) << 32) | @as(u64, @as(u32, @bitCast(tok)));
+        var h: u64 = k *% 0x9E3779B97F4A7C15;
+        h = (h ^ (h >> 30)) *% 0xBF58476D1CE4E5B9;
+        h = (h ^ (h >> 27)) *% 0x94D049BB133111EB;
+        return @intCast((h ^ (h >> 31)) & ht_mask);
     }
 
-    fn push(self: *PromptLookupIndex, tok: i32) void {
-        const idx = self.count;
-        self.hist[idx & hist_mask] = tok;
-        self.count = idx + 1;
-        if (self.count >= 4) {
-            const h = hash4(self.at(self.count - 4), self.at(self.count - 3), self.at(self.count - 2), self.at(self.count - 1));
-            const slot: usize = @intCast(h & table_mask);
-            if (self.table_gen[slot] == self.gen and self.table_hash[slot] == h) {
-                self.table_pos1[slot] = self.table_pos0[slot];
-                self.table_pos0[slot] = self.count;
+    fn trans_find_edge(self: *const PromptLookupIndex, state: u32, tok: i32) u32 {
+        var slot = ht_hash(state, tok);
+        while (self.ht_gen[slot] == self.gen) {
+            const ei = self.ht_edge[slot];
+            const e = self.edges[ei];
+            if (e.src == state and e.tok == tok) return ei;
+            slot = (slot + 1) & ht_mask;
+        }
+        return 0;
+    }
+
+    fn trans_set(self: *PromptLookupIndex, state: u32, tok: i32, dst: u32) void {
+        var slot = ht_hash(state, tok);
+        while (self.ht_gen[slot] == self.gen) {
+            const ei = self.ht_edge[slot];
+            if (self.edges[ei].src == state and self.edges[ei].tok == tok) {
+                self.edges[ei].dst = dst;
+                return;
+            }
+            slot = (slot + 1) & ht_mask;
+        }
+        tiger.assert(self.n_edges < edge_cap);
+        self.n_edges += 1;
+        const ei = self.n_edges;
+        self.edges[ei] = .{
+            .src = state,
+            .tok = tok,
+            .dst = dst,
+            .next_edge = self.states[state].edge_head,
+        };
+        self.states[state].edge_head = ei;
+        self.ht_edge[slot] = ei;
+        self.ht_gen[slot] = self.gen;
+    }
+
+    fn sam_extend(self: *PromptLookupIndex, tok: i32, endpos: u32) void {
+        tiger.assert(self.n_states + 2 <= state_cap);
+        const cur: u32 = self.n_states;
+        self.n_states += 1;
+        self.states[cur] = .{
+            .link = 0,
+            .len = self.states[self.last].len + 1,
+            .pos_last = endpos,
+            .pos_prev = 0,
+            .edge_head = 0,
+        };
+        var p: i32 = @intCast(self.last);
+        while (p != -1) {
+            const pu: u32 = @intCast(p);
+            if (self.trans_find_edge(pu, tok) != 0) break;
+            self.trans_set(pu, tok, cur);
+            p = self.states[pu].link;
+        }
+        if (p == -1) {
+            self.states[cur].link = 0;
+        } else {
+            const pu: u32 = @intCast(p);
+            const qe = self.trans_find_edge(pu, tok);
+            const q: u32 = self.edges[qe].dst;
+            if (self.states[pu].len + 1 == self.states[q].len) {
+                self.states[cur].link = @intCast(q);
             } else {
-                self.table_hash[slot] = h;
-                self.table_pos0[slot] = self.count;
-                self.table_pos1[slot] = 0;
-                self.table_gen[slot] = self.gen;
+                const clone: u32 = self.n_states;
+                self.n_states += 1;
+                self.states[clone] = .{
+                    .link = self.states[q].link,
+                    .len = self.states[pu].len + 1,
+                    .pos_last = self.states[q].pos_last,
+                    .pos_prev = self.states[q].pos_prev,
+                    .edge_head = 0,
+                };
+                var ei = self.states[q].edge_head;
+                while (ei != 0) {
+                    const e = self.edges[ei];
+                    self.trans_set(clone, e.tok, e.dst);
+                    ei = e.next_edge;
+                }
+                while (p != -1) {
+                    const p2: u32 = @intCast(p);
+                    const pe = self.trans_find_edge(p2, tok);
+                    if (pe == 0 or self.edges[pe].dst != q) break;
+                    self.edges[pe].dst = clone;
+                    p = self.states[p2].link;
+                }
+                self.states[q].link = @intCast(clone);
+                self.states[cur].link = @intCast(clone);
             }
         }
+        const lnk = self.states[cur].link;
+        if (lnk > 0) {
+            const lu: u32 = @intCast(lnk);
+            if (self.states[lu].pos_last != endpos) {
+                self.states[lu].pos_prev = self.states[lu].pos_last;
+                self.states[lu].pos_last = endpos;
+            }
+        }
+        self.last = cur;
     }
 
-    fn match(self: *const PromptLookupIndex, out_drafts: []i32) bool {
-        const k_draft: u32 = @intCast(out_drafts.len);
+    pub fn push(self: *PromptLookupIndex, tok: i32) void {
+        if (!self.allocated) return;
+        if (self.count >= hist_cap) {
+            // Sliding-half compaction if a stream ever exceeds 128K tokens.
+            const keep: usize = hist_cap / 2;
+            const drop: usize = hist_cap - keep;
+            var i: usize = 0;
+            while (i < keep) : (i += 1) {
+                self.hist[i] = self.hist[drop + i];
+            }
+            self.rollback(@intCast(keep));
+        }
+        const idx = self.count;
+        self.hist[idx] = tok;
+        self.count = idx + 1;
+        self.sam_extend(tok, self.count);
+    }
+
+    /// O(1) exact longest proper suffix match in the entire 128K token history.
+    pub fn query_longest(self: *const PromptLookupIndex, min_len: u32) MatchResult {
+        if (!self.allocated or self.count < min_len + 1) return .{};
+        const lnk = self.states[self.last].link;
+        if (lnk <= 0) return .{};
+        const u: u32 = @intCast(lnk);
+        const mlen = self.states[u].len;
+        if (mlen < min_len) return .{};
+        const cand = if (self.states[u].pos_last < self.count)
+            self.states[u].pos_last
+        else
+            self.states[u].pos_prev;
+        if (cand < mlen or cand >= self.count) return .{};
+        return .{ .match_len = mlen, .cand_pos = cand };
+    }
+
+    /// Fill `out_drafts` from the continuation starting at `cand_pos` (supports periodic overlap cleanly).
+    pub fn fill_drafts(self: *const PromptLookupIndex, cand_pos: u32, out_drafts: []i32) void {
         const n = self.count;
-        if (n < min_match + k_draft + 1) return false;
-        const h = hash4(self.at(n - 4), self.at(n - 3), self.at(n - 2), self.at(n - 1));
-        const slot: usize = @intCast(h & table_mask);
-        if (self.table_gen[slot] != self.gen or self.table_hash[slot] != h) return false;
-        const cand = if (self.table_pos0[slot] == n) self.table_pos1[slot] else self.table_pos0[slot];
-        if (cand < min_match or cand + k_draft >= n) return false;
-        const win_lo: u32 = if (n > hist_cap) (n - @as(u32, @intCast(hist_cap))) else 0;
-        if (cand - min_match < win_lo) return false;
-        var k: u32 = 1;
-        while (k <= min_match) : (k += 1) {
-            if (self.at(cand - k) != self.at(n - k)) return false;
+        tiger.assert(cand_pos < n);
+        const period = n - cand_pos;
+        var j: usize = 0;
+        while (j < out_drafts.len) : (j += 1) {
+            const src_idx: usize = if (cand_pos + j < n)
+                (@as(usize, cand_pos) + j)
+            else
+                (@as(usize, cand_pos) + (j % period));
+            out_drafts[j] = self.hist[src_idx];
         }
-        var j: u32 = 0;
-        while (j < k_draft) : (j += 1) {
-            out_drafts[j] = self.at(cand + j);
-        }
+    }
+
+    pub fn match(self: *const PromptLookupIndex, out_drafts: []i32) bool {
+        const res = self.query_longest(min_match_standalone);
+        if (res.match_len == 0) return false;
+        self.fill_drafts(res.cand_pos, out_drafts);
         return true;
     }
 };
@@ -1062,6 +1253,7 @@ pub const Engine = struct {
         }
 
         self.cached_tokens = tiger.alloc_host_zeroed(i32, max_ctx);
+        if (self.use_lookup) self.lookup.init();
         self.mrope_pos_host = tiger.alloc_host_zeroed(i32, @as(usize, self.prefill_chunk) * 3);
         self.vision.init(model_dir, self.prefill_ws_bytes);
 
@@ -1185,6 +1377,7 @@ pub const Engine = struct {
         }
         if (self.mtp_dump_logits_host.len > 0) tiger.free_host_slice(f32, self.mtp_dump_logits_host);
         if (self.cached_tokens.len > 0) tiger.free_host_slice(i32, self.cached_tokens);
+        self.lookup.deinit();
         self.lora.deinit();
         self.dflash2.deinit();
         self.loop_mtp.deinit();
@@ -3659,6 +3852,16 @@ pub const Engine = struct {
                 start_idx = self.cached_len;
                 stats.cached_tokens = self.cached_len;
                 matched_live = true;
+                if (self.use_lookup) {
+                    if (self.lookup.count > self.cached_len) {
+                        self.lookup.rollback(self.cached_len);
+                    } else {
+                        var li = self.lookup.count;
+                        while (li < self.cached_len) : (li += 1) {
+                            self.lookup.push(self.cached_tokens[li]);
+                        }
+                    }
+                }
             }
         }
         // 2. On linear miss, query multi-slot RAM/disk PrefixStore (handles system prompts & branching threads!)
@@ -3842,6 +4045,7 @@ pub const Engine = struct {
             var used_mtp = false;
             var used_dflash2 = false;
             var df2_conf: [dflash2_mod.gamma]f32 = @splat(1.0);
+            var raw_df2_conf: [dflash2_mod.gamma]f32 = @splat(1.0);
             var t_df2_step0: u64 = 0;
 
             if (self.loop_w.enabled) self.loop_has_generated = true;
@@ -3851,31 +4055,39 @@ pub const Engine = struct {
             var have_dump_inputs = false;
 
             if (max_k >= 1) {
-                if (self.use_lookup) {
-                    if (self.dflash2.enabled and self.use_graphs) {
-                        // Keep --lookup + --dflash2 strictly on captured CUDA Graph widths ({max_draft_k, 4, 2})
-                        // instead of falling into eager non-graph launches on uncaptured widths!
-                        const k_big = self.dflash2_cfg.max_draft_k;
-                        const k_mid: u32 = if (self.dflash2_cfg.adaptive_k and k_big > 4) 4 else 0;
-                        const try_ks = [_]u32{ k_big, k_mid, 2 };
-                        for (try_ks) |k_try| {
-                            if (k_try == 0 or k_try > max_k) continue;
-                            if (k_try == 2 and k_big == 2) continue;
-                            if (self.lookup.match(drafts[0..k_try])) {
-                                n_draft = k_try;
+                const sam_res: PromptLookupIndex.MatchResult = if (self.use_lookup)
+                    self.lookup.query_longest(PromptLookupIndex.min_match_df2_hybrid)
+                else
+                    .{};
+
+                if (self.use_lookup and sam_res.match_len > 0) {
+                    if (self.dflash2.enabled) {
+                        // High-confidence exact 128K SAM match skips DFlash2 draft_block (0 ms draft!)
+                        // and clamps strictly onto captured CUDA Graph widths ({max_draft_k, 4, 2}).
+                        const skip_thresh: u32 = if (cfg.inv_temp > 0.0)
+                            PromptLookupIndex.min_match_df2_skip_stoch
+                        else
+                            PromptLookupIndex.min_match_df2_skip_greedy;
+                        if (sam_res.match_len >= skip_thresh) {
+                            const k_big = self.dflash2_cfg.max_draft_k;
+                            const k_mid: u32 = if (self.dflash2_cfg.adaptive_k and k_big > 4) 4 else 0;
+                            const k_use: u32 = if (self.use_graphs) blk: {
+                                if (k_big <= max_k) break :blk k_big;
+                                if (k_mid > 0 and k_mid <= max_k) break :blk k_mid;
+                                if (2 <= max_k) break :blk 2;
+                                break :blk 0;
+                            } else max_k;
+                            if (k_use > 0) {
+                                self.lookup.fill_drafts(sam_res.cand_pos, drafts[0..k_use]);
+                                n_draft = k_use;
                                 used_lookup = true;
-                                break;
                             }
                         }
-                    } else {
-                        var k_try: u32 = max_k;
-                        while (k_try >= 1) : (k_try -= 1) {
-                            if (self.lookup.match(drafts[0..k_try])) {
-                                n_draft = k_try;
-                                used_lookup = true;
-                                break;
-                            }
-                        }
+                    } else if (sam_res.match_len >= PromptLookupIndex.min_match_standalone) {
+                        const k_use: u32 = if (sam_res.match_len >= 6) max_k else @min(max_k, 4);
+                        self.lookup.fill_drafts(sam_res.cand_pos, drafts[0..k_use]);
+                        n_draft = k_use;
+                        used_lookup = true;
                     }
                 }
                 if (n_draft == 0 and self.dflash2.enabled) {
@@ -3897,9 +4109,37 @@ pub const Engine = struct {
                         self.use_graphs,
                         self.stream,
                         &df2_drafts,
-                        &df2_conf,
+                        &raw_df2_conf,
                     );
                     if (prof_df2) prof_draft_ns += tiger.clock_monotonic_ns() - tp0;
+                    df2_conf = raw_df2_conf;
+
+                    // Lossless SAM + DFlash 2 Hybrid Agreement (zero OOD mask-seeding!):
+                    // When SAM has a 4..9 token suffix match and agrees with DFlash2's predictions,
+                    // boost adaptive-width confidence on agreeing slots (100% TVD=0 in stochastic mode;
+                    // in greedy mode, confirmed >=2-tok agreement on >=6-tok suffix also strengthens low-conf tail).
+                    if (self.use_lookup and sam_res.match_len >= PromptLookupIndex.min_match_df2_hybrid) {
+                        var sam_drafts: [dflash2_mod.gamma]i32 = @splat(0);
+                        self.lookup.fill_drafts(sam_res.cand_pos, &sam_drafts);
+                        var si: usize = 0;
+                        while (si < dflash2_mod.gamma) : (si += 1) {
+                            if (sam_drafts[si] == df2_drafts[si]) {
+                                df2_conf[si] = @max(df2_conf[si], 0.96);
+                            } else {
+                                break;
+                            }
+                        }
+                        if (cfg.inv_temp <= 0.0 and sam_res.match_len >= 6 and si >= 2) {
+                            var ti: usize = si;
+                            while (ti < dflash2_mod.gamma) : (ti += 1) {
+                                if (df2_conf[ti] < 0.72) {
+                                    df2_drafts[ti] = sam_drafts[ti];
+                                    df2_conf[ti] = 0.88;
+                                }
+                            }
+                        }
+                    }
+
                     const k_cap = @min(@min(dflash2_mod.gamma, self.dflash2_cfg.max_draft_k), max_k);
                     const k_df = if (self.dflash2_cfg.adaptive_k)
                         self.dflash2.choose_adaptive_k(&df2_conf, k_cap, cfg.inv_temp > 0.0)
@@ -4119,7 +4359,7 @@ pub const Engine = struct {
                         0.0
                     else
                         @floatCast(@as(f64, @floatFromInt(tiger.clock_monotonic_ns() - t_df2_step0)) / 1e6);
-                    self.dflash2.record_adaptive_obs(B_ver, n_draft, n_accept, &df2_conf, cfg.inv_temp > 0.0, step_ms);
+                    self.dflash2.record_adaptive_obs(B_ver, n_draft, n_accept, &raw_df2_conf, cfg.inv_temp > 0.0, step_ms);
                 }
                 if (self.weights.mtp.loaded != 0) {
                     self.sync_mtp_after_verify(used_mtp, verify_toks[0..n_commit], n_accept);

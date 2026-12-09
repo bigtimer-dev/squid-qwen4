@@ -2,6 +2,7 @@
 // VRAM byte sizing, and Qwen4 chat encoder anti-injection).
 const std = @import("std");
 const constants = @import("constants.zig");
+const dflash2_mod = @import("dflash2.zig");
 const engine_mod = @import("engine.zig");
 const lora_mod = @import("lora.zig");
 const prefix_store_mod = @import("prefix_store.zig");
@@ -632,4 +633,81 @@ test "prefix_store rejects corrupt .q4kv headers safely" {
     ps.init(fp, 0, dir_s[0 .. dir_s.len - 1]);
     defer ps.deinit();
     try std.testing.expect(!ps.slots[0].used);
+}
+
+test "M6 suffix automaton exact longest-suffix match, recency, periodic overlap, and rollback" {
+    var sam: engine_mod.PromptLookupIndex = .{};
+    sam.init();
+    defer sam.deinit();
+
+    // 1. No match on distinct tokens
+    const prefix1 = [_]i32{ 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 };
+    for (prefix1) |t| sam.push(t);
+    try std.testing.expectEqual(@as(u32, 0), sam.query_longest(4).match_len);
+
+    // 2. Exact longest suffix match + continuation
+    // Push [20, 30, 40, 50] -> longest prior suffix is length 4 ending at pos 5 (continuation: 60, 70, 80, 90)
+    const q1 = [_]i32{ 20, 30, 40, 50 };
+    for (q1) |t| sam.push(t);
+    const r1 = sam.query_longest(4);
+    try std.testing.expectEqual(@as(u32, 4), r1.match_len);
+    var d1: [4]i32 = @splat(0);
+    sam.fill_drafts(r1.cand_pos, &d1);
+    try std.testing.expectEqualSlices(i32, &[_]i32{ 60, 70, 80, 90 }, &d1);
+
+    // 3. Recency preference: push different continuation [999, 888, 777], then re-query [20, 30, 40, 50]
+    for ([_]i32{ 999, 888, 777, 111, 20, 30, 40, 50 }) |t| sam.push(t);
+    const r2 = sam.query_longest(4);
+    try std.testing.expectEqual(@as(u32, 4), r2.match_len);
+    var d2: [3]i32 = @splat(0);
+    sam.fill_drafts(r2.cand_pos, &d2);
+    try std.testing.expectEqualSlices(i32, &[_]i32{ 999, 888, 777 }, &d2);
+
+    // 4. Long-range >8K distance match (verifies full-128K range beyond old 8K window!)
+    var tok: i32 = 10000;
+    while (tok < 20000) : (tok += 1) sam.push(tok);
+    // Re-trigger the very first 6 tokens [10, 20, 30, 40, 50, 60] from >10K tokens ago!
+    for ([_]i32{ 10, 20, 30, 40, 50, 60 }) |t| sam.push(t);
+    const r_far = sam.query_longest(4);
+    try std.testing.expectEqual(@as(u32, 6), r_far.match_len);
+    var d_far: [4]i32 = @splat(0);
+    sam.fill_drafts(r_far.cand_pos, &d_far);
+    try std.testing.expectEqualSlices(i32, &[_]i32{ 70, 80, 90, 100 }, &d_far);
+
+    // 5. Rollback safety: roll back to right after q1 (len 14) -> must restore exact pre-999 match!
+    sam.rollback(14);
+    try std.testing.expectEqual(@as(u32, 14), sam.count);
+    const r_rb = sam.query_longest(4);
+    try std.testing.expectEqual(@as(u32, 4), r_rb.match_len);
+    var d_rb: [4]i32 = @splat(0);
+    sam.fill_drafts(r_rb.cand_pos, &d_rb);
+    try std.testing.expectEqualSlices(i32, &[_]i32{ 60, 70, 80, 90 }, &d_rb);
+
+    // 6. Periodic self-overlap continuation: [5, 6, 7, 5, 6, 7, 5, 6] -> predicts [7, 5, 6, 7, 5, 6, 7]
+    sam.reset();
+    for ([_]i32{ 5, 6, 7, 5, 6, 7, 5, 6 }) |t| sam.push(t);
+    const r_per = sam.query_longest(4);
+    try std.testing.expectEqual(@as(u32, 5), r_per.match_len);
+    var d_per: [7]i32 = @splat(0);
+    sam.fill_drafts(r_per.cand_pos, &d_per);
+    try std.testing.expectEqualSlices(i32, &[_]i32{ 7, 5, 6, 7, 5, 6, 7 }, &d_per);
+}
+
+test "M4 online adaptive verify width {2,4,7} and T_hat/p_hat calibration" {
+    var df2: dflash2_mod.DFlash2 = .{};
+    // High greedy confidence -> K=7
+    const hi_conf = [dflash2_mod.gamma]f32{ 0.96, 0.95, 0.94, 0.93, 0.92, 0.91, 0.90 };
+    try std.testing.expectEqual(@as(u32, 7), df2.choose_adaptive_k(&hi_conf, 7, false));
+    // Low greedy confidence -> K=2
+    const lo_conf = [dflash2_mod.gamma]f32{ 0.35, 0.30, 0.25, 0.20, 0.20, 0.20, 0.20 };
+    try std.testing.expectEqual(@as(u32, 2), df2.choose_adaptive_k(&lo_conf, 7, false));
+    // Medium greedy confidence (strong first 4, weak tail 5..7) -> K=4 intermediate tier!
+    const mid_conf = [dflash2_mod.gamma]f32{ 0.95, 0.95, 0.92, 0.90, 0.20, 0.15, 0.15 };
+    try std.testing.expectEqual(@as(u32, 4), df2.choose_adaptive_k(&mid_conf, 7, false));
+
+    // Online latency observation anchors unvisited widths proportionally
+    df2.record_adaptive_obs(8, 7, 6, &hi_conf, false, 18.75); // 2x faster GPU than default 37.5 ms
+    try std.testing.expectApproxEqAbs(@as(f32, 18.75), df2.t_hat_ms[8], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 11.5), df2.t_hat_ms[3], 0.05);
+    try std.testing.expectApproxEqAbs(@as(f32, 14.75), df2.t_hat_ms[5], 0.05);
 }
