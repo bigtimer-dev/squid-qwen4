@@ -1040,20 +1040,37 @@ fn load_dense_arena_from_cache(path_z: [*:0]const u8, arena_dev: [*]u8, arena_by
     tiger.assert(fd >= 0);
     defer _ = tiger.close(fd);
 
-    const chunk_cap: usize = 32 * 1024 * 1024;
+    // Double-buffered 2 x 16 MiB ping-pong inside SafetensorsFile's 64 MiB pinned bounce buffer:
+    // overlaps pread(chunk i+1) with cudaMemcpyAsync H2D(chunk i) on independent CUDA streams.
+    const chunk_cap: usize = 16 * 1024 * 1024;
     var owned_buf: ?*anyopaque = null;
-    const buf: [*]u8 = if (pinned_bounce) |b| b else blk: {
-        tiger.assert(tiger.posix_memalign(&owned_buf, 4096, chunk_cap) == 0 and owned_buf != null);
+    const base_buf: [*]u8 = if (pinned_bounce) |b| b else blk: {
+        tiger.assert(tiger.posix_memalign(&owned_buf, 4096, 2 * chunk_cap) == 0 and owned_buf != null);
         break :blk @ptrCast(owned_buf.?);
     };
     defer if (owned_buf) |p| tiger.free(p);
+    const bufs = [2][*]u8{ base_buf, base_buf + chunk_cap };
+
+    var streams = [2]?*anyopaque{ null, null };
+    tiger.assert_cuda(cuda.q4_cuda_stream_create(&streams[0]));
+    tiger.assert_cuda(cuda.q4_cuda_stream_create(&streams[1]));
+    defer {
+        _ = cuda.q4_cuda_stream_destroy(streams[0].?);
+        _ = cuda.q4_cuda_stream_destroy(streams[1].?);
+    }
 
     var done: u64 = 0;
-    while (done < arena_bytes) {
+    var chunk_idx: usize = 0;
+    while (done < arena_bytes) : (chunk_idx += 1) {
+        const slot = chunk_idx & 1;
+        if (chunk_idx >= 2) {
+            tiger.assert_cuda(cuda.q4_cuda_stream_sync(streams[slot].?));
+        }
         const rem = arena_bytes - done;
         const n: u64 = @min(rem, @as(u64, chunk_cap));
         const read_n: usize = if (use_dio) @intCast(tiger.align_up_u64(n, 4096)) else @intCast(n);
         const foff: i64 = @intCast(@as(u64, dense_cache_header_page) + done);
+        const buf = bufs[slot];
         var got: usize = 0;
         while (got < @as(usize, @intCast(n))) {
             const r = tiger.pread(fd, buf + got, read_n - got, foff + @as(i64, @intCast(got)));
@@ -1065,9 +1082,11 @@ fn load_dense_arena_from_cache(path_z: [*:0]const u8, arena_dev: [*]u8, arena_by
             got += @intCast(r);
         }
         tiger.assert(got >= @as(usize, @intCast(n)));
-        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(@ptrCast(arena_dev + @as(usize, @intCast(done))), @ptrCast(buf), @intCast(n)));
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(arena_dev + @as(usize, @intCast(done))), @ptrCast(buf), @intCast(n), streams[slot]));
         done += n;
     }
+    tiger.assert_cuda(cuda.q4_cuda_stream_sync(streams[0].?));
+    tiger.assert_cuda(cuda.q4_cuda_stream_sync(streams[1].?));
 }
 
 fn save_dense_arena_to_cache(

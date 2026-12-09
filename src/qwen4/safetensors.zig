@@ -180,6 +180,25 @@ pub const SafetensorsFile = struct {
                 @memcpy(c.dst[0..@intCast(c.len)], src);
                 continue;
             }
+            // Zero-copy O_DIRECT fast path when file offset, destination pointer, and length are 4K-aligned.
+            const direct_dst: bool = ((c.file_off & (dio_align - 1)) == 0) and
+                ((@intFromPtr(c.dst) & (dio_align - 1)) == 0) and
+                ((c.len & (dio_align - 1)) == 0);
+            if (direct_dst) {
+                const span: usize = @intCast(c.len);
+                var got: usize = 0;
+                while (got < span) {
+                    const r: isize = tiger.pread(ctx.fd, c.dst + got, span - got, @intCast(c.file_off + got));
+                    if (r < 0) {
+                        if (tiger.get_errno() == tiger.EINTR) continue;
+                        break;
+                    }
+                    if (r == 0) break;
+                    got += @intCast(r);
+                }
+                tiger.assert(got == span);
+                continue;
+            }
             const a0: u64 = c.file_off & ~(dio_align - 1);
             const end: u64 = c.file_off + c.len;
             const a1: u64 = tiger.align_up_u64(end, dio_align);

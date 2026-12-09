@@ -847,26 +847,56 @@ pub const DFlash2 = struct {
 };
 
 fn load_arena_cache(path_z: [*:0]const u8, dev_base: *anyopaque, total_bytes: u64, pinned_bounce: ?[*]u8) void {
+    // Keep buffered O_RDONLY so warm page-cache hits stay fast (~0.3s on 150 MiB cache),
+    // while double-buffering 2 x 16 MiB H2D chunks on independent CUDA streams.
     const fd = tiger.open(path_z, tiger.O_RDONLY, @as(u32, 0));
     tiger.assert(fd >= 0);
     defer _ = tiger.close(fd);
-    tiger.assert(tiger.lseek(fd, @intCast(df2_cache_header_page), tiger.SEEK_SET) == @as(i64, @intCast(df2_cache_header_page)));
+
     const chunk_cap: usize = 16 * 1024 * 1024;
     var owned: []u8 = &.{};
-    const buf: [*]u8 = if (pinned_bounce) |b| b else blk: {
-        owned = tiger.alloc_host_zeroed(u8, chunk_cap);
+    const base_buf: [*]u8 = if (pinned_bounce) |b| b else blk: {
+        owned = tiger.alloc_host_zeroed(u8, 2 * chunk_cap);
         break :blk owned.ptr;
     };
     defer if (owned.len > 0) tiger.free_host_slice(u8, owned);
+    const bufs = [2][*]u8{ base_buf, base_buf + chunk_cap };
+
+    var streams = [2]?*anyopaque{ null, null };
+    tiger.assert_cuda(cuda.q4_cuda_stream_create(&streams[0]));
+    tiger.assert_cuda(cuda.q4_cuda_stream_create(&streams[1]));
+    defer {
+        _ = cuda.q4_cuda_stream_destroy(streams[0].?);
+        _ = cuda.q4_cuda_stream_destroy(streams[1].?);
+    }
 
     const dev_u8: [*]u8 = @ptrCast(dev_base);
     var off: u64 = 0;
-    while (off < total_bytes) {
+    var chunk_idx: usize = 0;
+    while (off < total_bytes) : (chunk_idx += 1) {
+        const slot = chunk_idx & 1;
+        if (chunk_idx >= 2) {
+            tiger.assert_cuda(cuda.q4_cuda_stream_sync(streams[slot].?));
+        }
         const take: usize = @intCast(@min(total_bytes - off, @as(u64, chunk_cap)));
-        tiger.assert(tiger.read_fd_exact(fd, buf[0..take]));
-        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(@ptrCast(dev_u8 + @as(usize, @intCast(off))), @ptrCast(buf), take));
+        const foff: i64 = @intCast(@as(u64, df2_cache_header_page) + off);
+        const buf = bufs[slot];
+        var got: usize = 0;
+        while (got < take) {
+            const r = tiger.pread(fd, buf + got, take - got, foff + @as(i64, @intCast(got)));
+            if (r < 0) {
+                if (tiger.get_errno() == tiger.EINTR) continue;
+                @panic("Failed reading dflash2 weight cache");
+            }
+            if (r == 0) break;
+            got += @intCast(r);
+        }
+        tiger.assert(got == take);
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(dev_u8 + @as(usize, @intCast(off))), @ptrCast(buf), take, streams[slot]));
         off += take;
     }
+    tiger.assert_cuda(cuda.q4_cuda_stream_sync(streams[0].?));
+    tiger.assert_cuda(cuda.q4_cuda_stream_sync(streams[1].?));
 }
 
 fn save_arena_cache(

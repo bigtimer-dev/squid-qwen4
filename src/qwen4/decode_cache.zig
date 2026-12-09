@@ -46,6 +46,9 @@ pub const DecodeCache = struct {
     // Which (layer, expert) currently occupies each Bank A / Bank B slot
     a_dirty: bool = true,
     b_loaded: bool = false,
+    b_uploading: bool = false,
+    ev_bank_b_done: ?*anyopaque = null,
+    b_scales_pinned: ?[*]f32 = null,
 
     // Prior weights [40][256] (from routing prior file or uniform fallback)
     prior: [constants.layer_count][constants.expert_count]f32 = @splat(@splat(1.0)),
@@ -145,6 +148,13 @@ pub const DecodeCache = struct {
         tiger.assert_cuda(cuda.q4_cuda_event_create(&self.ev_fill_done));
         tiger.assert_cuda(cuda.q4_cuda_event_create(&self.ev_unmap_done));
         tiger.assert_cuda(cuda.q4_cuda_event_create(&self.ev_counts_done));
+        tiger.assert_cuda(cuda.q4_cuda_event_create(&self.ev_bank_b_done));
+        if (self.nb > 0 and self.nb <= 4096) {
+            var bs_raw: ?*anyopaque = null;
+            if (cuda.q4_cuda_malloc_host_pinned(&bs_raw, @as(usize, self.nb) * 3 * @sizeOf(f32), 0) == 0 and bs_raw != null) {
+                self.b_scales_pinned = @ptrCast(@alignCast(bs_raw.?));
+            }
+        }
         var cp_raw: ?*anyopaque = null;
         if (cuda.q4_cuda_malloc_host_pinned(&cp_raw, @sizeOf([constants.layer_count][constants.expert_count]u32), 0) == 0 and cp_raw != null) {
             self.counts_pinned = @ptrCast(@alignCast(cp_raw.?));
@@ -173,6 +183,14 @@ pub const DecodeCache = struct {
         if (self.ev_counts_done) |ev| {
             _ = cuda.q4_cuda_event_destroy(ev);
             self.ev_counts_done = null;
+        }
+        if (self.ev_bank_b_done) |ev| {
+            _ = cuda.q4_cuda_event_destroy(ev);
+            self.ev_bank_b_done = null;
+        }
+        if (self.b_scales_pinned) |bsp| {
+            _ = cuda.q4_cuda_free_host(@ptrCast(bsp));
+            self.b_scales_pinned = null;
         }
         if (self.counts_pinned) |cp| {
             _ = cuda.q4_cuda_free_host(@ptrCast(cp));
@@ -343,6 +361,7 @@ pub const DecodeCache = struct {
         async_fill: bool,
     ) void {
         if (!self.active or self.na == 0 or !self.a_dirty) return;
+        if (self.b_uploading) self.ensure_bank_b(w, stream);
         var counts_stack: [constants.layer_count][constants.expert_count]u32 = undefined;
         const counts = if (self.counts_pinned) |cp| cp else &counts_stack;
         tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(counts), @ptrCast(counts_dev), @sizeOf(@TypeOf(counts.*)), stream));
@@ -578,12 +597,10 @@ pub const DecodeCache = struct {
         tiger.assert_cuda(cuda.q4_cuda_event_record(self.ev_fill_done.?, copy_stream));
     }
 
-    pub fn ensure_bank_b(self: *DecodeCache, w: *const weights_mod.ModelWeights, stream: ?*anyopaque) void {
-        if (!self.active or self.nb == 0 or self.b_loaded) return;
-        // Batch all Bank-B expert scales (es13, es2) into 2 contiguous H2D transfers (saves 2*nb tiny DMAs!)
-        var h_es13: [4096 * 2]f32 = undefined;
-        var h_es2: [4096]f32 = undefined;
-        const can_batch_scales = (self.nb <= 4096);
+    fn enqueue_bank_b_h2d(self: *DecodeCache, w: *const weights_mod.ModelWeights, stream: ?*anyopaque) void {
+        const can_batch_pinned = (self.b_scales_pinned != null and self.nb <= 4096);
+        const p_es13: ?[*]f32 = if (can_batch_pinned) self.b_scales_pinned.? else null;
+        const p_es2: ?[*]f32 = if (can_batch_pinned) (self.b_scales_pinned.? + @as(usize, self.nb) * 2) else null;
         for (self.assign_b, 0..) |as, idx| {
             copy_expert_weights_only(
                 w, as.layer, as.expert, @intCast(idx),
@@ -591,21 +608,45 @@ pub const DecodeCache = struct {
                 self.b_w2_c.?, self.b_w2_s.?,
                 stream,
             );
-            if (can_batch_scales) {
-                const e: usize = as.expert;
-                h_es13[idx * 2 + 0] = w.host_es13[as.layer].?[e * 2 + 0];
-                h_es13[idx * 2 + 1] = w.host_es13[as.layer].?[e * 2 + 1];
-                h_es2[idx] = w.host_es2[as.layer].?[e];
+            const e: usize = as.expert;
+            if (can_batch_pinned) {
+                p_es13.?[idx * 2 + 0] = w.host_es13[as.layer].?[e * 2 + 0];
+                p_es13.?[idx * 2 + 1] = w.host_es13[as.layer].?[e * 2 + 1];
+                p_es2.?[idx] = w.host_es2[as.layer].?[e];
             } else {
-                const e: usize = as.expert;
                 tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.b_es13.? + idx * 2), @ptrCast(w.host_es13[as.layer].? + e * 2), 8, stream));
                 tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.b_es2.? + idx), @ptrCast(w.host_es2[as.layer].? + e), 4, stream));
             }
         }
-        if (can_batch_scales) {
-            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(@ptrCast(self.b_es13.?), @ptrCast(&h_es13), @as(usize, self.nb) * 8));
-            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(@ptrCast(self.b_es2.?), @ptrCast(&h_es2), @as(usize, self.nb) * 4));
+        if (can_batch_pinned) {
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.b_es13.?), @ptrCast(p_es13.?), @as(usize, self.nb) * 8, stream));
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.b_es2.?), @ptrCast(p_es2.?), @as(usize, self.nb) * 4, stream));
         }
+    }
+
+    /// Kick off Bank-B H2D upload asynchronously on `copy_stream` right after engine init
+    /// so first-request TTFT overlaps with startup/server readiness instead of eating ~410 ms.
+    pub fn start_bank_b_async(self: *DecodeCache, w: *const weights_mod.ModelWeights, copy_stream: ?*anyopaque) void {
+        if (!self.active or self.nb == 0 or self.b_loaded or self.b_uploading or copy_stream == null) return;
+        self.enqueue_bank_b_h2d(w, copy_stream);
+        tiger.assert_cuda(cuda.q4_cuda_event_record(self.ev_bank_b_done.?, copy_stream));
+        self.b_uploading = true;
+    }
+
+    pub fn ensure_bank_b(self: *DecodeCache, w: *const weights_mod.ModelWeights, stream: ?*anyopaque) void {
+        if (!self.active or self.nb == 0 or self.b_loaded) return;
+        if (self.b_uploading) {
+            if (stream != null) {
+                tiger.assert_cuda(cuda.q4_cuda_stream_wait_event(stream, self.ev_bank_b_done.?));
+            } else {
+                tiger.assert_cuda(cuda.q4_cuda_device_sync());
+            }
+            self.b_uploading = false;
+            self.b_loaded = true;
+            self.upload_slot_map(stream);
+            return;
+        }
+        self.enqueue_bank_b_h2d(w, stream);
         self.b_loaded = true;
         self.upload_slot_map(stream);
     }
