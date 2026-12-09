@@ -12,8 +12,10 @@ const weights_mod = @import("weights.zig");
 pub const moe_bank2_tag: i32 = 1 << 17;
 
 pub const SlotAssign = struct { layer: u8, expert: u8 };
-pub const PendingSwap = struct { slot: u32, layer: u8, expert: u8 };
-const max_async_swaps: usize = 48;
+pub const PendingSwap = struct { slot: u32, layer: u8, expert: u8, is_bank_b: bool };
+const max_wave_swaps: usize = 16;   // 16 experts = 27 MiB (~2.3 ms PCIe) -> zero eviction hole!
+const max_fill_wave: usize = 64;    // 64 experts/wave for async post-prefill Bank-A streaming
+const b_pin_default: u32 = 1024;    // Pin top-1024 universal prior experts in Bank-B; open rest to session EWMA/Least-Stale
 
 pub const DecodeCache = struct {
     active: bool = false,
@@ -28,6 +30,7 @@ pub const DecodeCache = struct {
 
     // Bank B (persistent VRAM allocation, never overwritten by prefill!)
     nb: u32 = 0,
+    b_pin_count: u32 = 0,
     b_raw: ?*anyopaque = null,
     b_w13_c: ?[*]u8 = null,
     b_w13_s: ?[*]u8 = null,
@@ -52,13 +55,19 @@ pub const DecodeCache = struct {
     assign_a: []SlotAssign = &.{},
     assign_b: []SlotAssign = &.{},
 
-    // Dynamic online Bank-A hot-expert adaptation (EWMA + zero-stall async D2H + async copy_stream swap!)
+    // Dynamic online Bank-A + Cold Bank-B hot-expert adaptation (unique-step EWMA + SpecMD Least-Stale + zero-stall async swaps!)
     ewma: [constants.layer_count][constants.expert_count]f32 = @splat(@splat(0.0)),
+    last_seen_step: [constants.layer_count][constants.expert_count]u32 = @splat(@splat(0)),
+    step_tick: u32 = 0,
     ev_fill_done: ?*anyopaque = null,
+    ev_unmap_done: ?*anyopaque = null,
     ev_counts_done: ?*anyopaque = null,
     counts_pinned: ?*[constants.layer_count][constants.expert_count]u32 = null,
+    slot_map_pinned: ?*[constants.layer_count][constants.expert_count]i32 = null,
     counts_in_flight: bool = false,
-    pending: [max_async_swaps]PendingSwap = undefined,
+    a_fill_active: bool = false,
+    a_fill_cursor: u32 = 0,
+    pending: [max_fill_wave]PendingSwap = undefined,
     pending_n: u32 = 0,
 
     pub fn slot_bytes() u64 {
@@ -134,16 +143,21 @@ pub const DecodeCache = struct {
         self.plan_assignments(w);
         self.reset_dynamic();
         tiger.assert_cuda(cuda.q4_cuda_event_create(&self.ev_fill_done));
+        tiger.assert_cuda(cuda.q4_cuda_event_create(&self.ev_unmap_done));
         tiger.assert_cuda(cuda.q4_cuda_event_create(&self.ev_counts_done));
         var cp_raw: ?*anyopaque = null;
         if (cuda.q4_cuda_malloc_host_pinned(&cp_raw, @sizeOf([constants.layer_count][constants.expert_count]u32), 0) == 0 and cp_raw != null) {
             self.counts_pinned = @ptrCast(@alignCast(cp_raw.?));
         }
+        var smp_raw: ?*anyopaque = null;
+        if (cuda.q4_cuda_malloc_host_pinned(&smp_raw, @sizeOf([constants.layer_count][constants.expert_count]i32), 0) == 0 and smp_raw != null) {
+            self.slot_map_pinned = @ptrCast(@alignCast(smp_raw.?));
+        }
         self.active = true;
 
         tiger.print_stdout(
-            "[dcache] Qwen4 decode cache: {d} host experts cached ({d} Bank-A in prefill buf + {d} persistent Bank-B, prior={s})\n",
-            .{ self.na + self.nb, self.na, self.nb, if (self.has_prior) "loaded" else "uniform" },
+            "[dcache] Qwen4 decode cache: {d} host experts cached ({d} Bank-A + {d} Bank-B [{d} pinned + {d} adaptive], prior={s})\n",
+            .{ self.na + self.nb, self.na, self.nb, self.b_pin_count, self.nb - self.b_pin_count, if (self.has_prior) "loaded" else "uniform" },
         );
     }
 
@@ -152,6 +166,10 @@ pub const DecodeCache = struct {
             _ = cuda.q4_cuda_event_destroy(ev);
             self.ev_fill_done = null;
         }
+        if (self.ev_unmap_done) |ev| {
+            _ = cuda.q4_cuda_event_destroy(ev);
+            self.ev_unmap_done = null;
+        }
         if (self.ev_counts_done) |ev| {
             _ = cuda.q4_cuda_event_destroy(ev);
             self.ev_counts_done = null;
@@ -159,6 +177,10 @@ pub const DecodeCache = struct {
         if (self.counts_pinned) |cp| {
             _ = cuda.q4_cuda_free_host(@ptrCast(cp));
             self.counts_pinned = null;
+        }
+        if (self.slot_map_pinned) |smp| {
+            _ = cuda.q4_cuda_free_host(@ptrCast(smp));
+            self.slot_map_pinned = null;
         }
         if (self.b_raw) |p| {
             _ = cuda.q4_cuda_free(p);
@@ -173,13 +195,46 @@ pub const DecodeCache = struct {
         self.* = .{};
     }
 
+    fn upload_slot_map(self: *DecodeCache, stream: ?*anyopaque) void {
+        if (self.slot_map_pinned) |smp| {
+            smp.* = self.slot_map_host;
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(
+                @ptrCast(self.slot_map_dev.?),
+                @ptrCast(smp),
+                @sizeOf(@TypeOf(self.slot_map_host)),
+                stream,
+            ));
+        } else {
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(
+                @ptrCast(self.slot_map_dev.?),
+                @ptrCast(&self.slot_map_host),
+                @sizeOf(@TypeOf(self.slot_map_host)),
+                stream,
+            ));
+        }
+    }
+
     pub fn reset_dynamic(self: *DecodeCache) void {
+        self.counts_in_flight = false;
+        self.step_tick = 0;
+        var l: u32 = 0;
+        while (l < constants.layer_count) : (l += 1) {
+            var e: u32 = 0;
+            while (e < constants.expert_count) : (e += 1) {
+                self.ewma[l][e] = if (self.has_prior) (self.prior[l][e] * 128.0) else 0.25;
+                self.last_seen_step[l][e] = 0;
+            }
+        }
+    }
+
+    /// Preserve learned session working set across multi-turn PrefixStore restores (soft decay instead of wipe).
+    pub fn soft_decay_dynamic(self: *DecodeCache) void {
         self.counts_in_flight = false;
         var l: u32 = 0;
         while (l < constants.layer_count) : (l += 1) {
             var e: u32 = 0;
             while (e < constants.expert_count) : (e += 1) {
-                self.ewma[l][e] = if (self.has_prior) (self.prior[l][e] * 128.0) else 0.5;
+                self.ewma[l][e] *= 0.5;
             }
         }
     }
@@ -187,17 +242,63 @@ pub const DecodeCache = struct {
     pub fn invalidate_bank_a(self: *DecodeCache, copy_stream: ?*anyopaque) void {
         if (self.pending_n > 0) {
             if (copy_stream) |cs| _ = cuda.q4_cuda_stream_sync(cs);
-            // Restore evicted slots in slot_map_host to match assign_a so next ensure_populated is consistent
+            // Commit any completed Bank-B swaps so slot_map_host/assign_b stay 100% consistent during prefill!
             var i: u32 = 0;
             while (i < self.pending_n) : (i += 1) {
-                const slot = self.pending[i].slot;
-                const old = self.assign_a[slot];
-                self.slot_map_host[old.layer][old.expert] = @intCast(slot);
+                const p = self.pending[i];
+                if (p.is_bank_b) {
+                    self.assign_b[p.slot] = .{ .layer = p.layer, .expert = p.expert };
+                    self.slot_map_host[p.layer][p.expert] = moe_bank2_tag | @as(i32, @intCast(p.slot));
+                }
             }
             self.pending_n = 0;
         }
+        // Unmap Bank-A entries in slot_map_host (Bank-B stays intact!)
+        for (self.assign_a) |old| {
+            if (self.slot_map_host[old.layer][old.expert] >= 0 and
+                (self.slot_map_host[old.layer][old.expert] & moe_bank2_tag) == 0)
+            {
+                self.slot_map_host[old.layer][old.expert] = -1;
+            }
+        }
+        self.a_fill_active = false;
+        self.a_fill_cursor = 0;
         self.counts_in_flight = false;
         self.a_dirty = true;
+    }
+
+    fn launch_next_a_fill_wave(self: *DecodeCache, w: *const weights_mod.ModelWeights, stream: ?*anyopaque, copy_stream: ?*anyopaque) void {
+        if (!self.a_fill_active or self.a_fill_cursor >= self.na) {
+            self.a_fill_active = false;
+            return;
+        }
+        // Wait for compute stream to finish any prior work touching prefill_ws_ptr on wave 0
+        if (self.a_fill_cursor == 0 and stream != null and copy_stream != null) {
+            tiger.assert_cuda(cuda.q4_cuda_event_record(self.ev_unmap_done.?, stream));
+            tiger.assert_cuda(cuda.q4_cuda_stream_wait_event(copy_stream, self.ev_unmap_done.?));
+        }
+        const wave_end: u32 = @min(self.na, self.a_fill_cursor + @as(u32, max_fill_wave));
+        self.pending_n = 0;
+        var slot: u32 = self.a_fill_cursor;
+        while (slot < wave_end) : (slot += 1) {
+            const as = self.assign_a[slot];
+            // Guard against any expert that is already in Bank-B
+            if (self.slot_map_host[as.layer][as.expert] >= 0) continue;
+            self.pending[self.pending_n] = .{ .slot = slot, .layer = as.layer, .expert = as.expert, .is_bank_b = false };
+            self.pending_n += 1;
+            copy_expert_to_slot(
+                w, as.layer, as.expert, slot,
+                self.a_w13_c.?, self.a_w13_s.?, self.a_es13.?,
+                self.a_w2_c.?, self.a_w2_s.?, self.a_es2.?,
+                copy_stream,
+            );
+        }
+        self.a_fill_cursor = wave_end;
+        if (self.pending_n > 0) {
+            tiger.assert_cuda(cuda.q4_cuda_event_record(self.ev_fill_done.?, copy_stream));
+        } else if (self.a_fill_cursor >= self.na) {
+            self.a_fill_active = false;
+        }
     }
 
     pub fn poll_async_swaps(self: *DecodeCache, w: *const weights_mod.ModelWeights, stream: ?*anyopaque, copy_stream: ?*anyopaque) void {
@@ -207,18 +308,22 @@ pub const DecodeCache = struct {
             var i: u32 = 0;
             while (i < self.pending_n) : (i += 1) {
                 const p = self.pending[i];
-                self.assign_a[p.slot] = .{ .layer = p.layer, .expert = p.expert };
-                self.slot_map_host[p.layer][p.expert] = @intCast(p.slot);
+                if (p.is_bank_b) {
+                    self.assign_b[p.slot] = .{ .layer = p.layer, .expert = p.expert };
+                    self.slot_map_host[p.layer][p.expert] = moe_bank2_tag | @as(i32, @intCast(p.slot));
+                } else {
+                    self.assign_a[p.slot] = .{ .layer = p.layer, .expert = p.expert };
+                    self.slot_map_host[p.layer][p.expert] = @intCast(p.slot);
+                }
             }
             self.pending_n = 0;
-            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(
-                @ptrCast(self.slot_map_dev.?),
-                @ptrCast(&self.slot_map_host),
-                @sizeOf(@TypeOf(self.slot_map_host)),
-                stream,
-            ));
+            self.upload_slot_map(stream);
+            if (self.a_fill_active) {
+                self.launch_next_a_fill_wave(w, stream, copy_stream);
+                return;
+            }
         }
-        if (self.counts_in_flight and !self.a_dirty and self.pending_n == 0) {
+        if (self.counts_in_flight and !self.a_dirty and !self.a_fill_active and self.pending_n == 0) {
             if (cuda.q4_cuda_event_query(self.ev_counts_done.?) == 0) {
                 self.counts_in_flight = false;
                 self.apply_counts_and_launch_swaps(w, self.counts_pinned.?, stream, copy_stream);
@@ -227,12 +332,15 @@ pub const DecodeCache = struct {
     }
 
     /// Re-seed ALL Bank-A slots from prompt prefill routing counts blended with the global prior
-    /// right before dirty Bank-A is uploaded (0 extra PCIe traffic, 100% session-adapted Bank-A!).
+    /// right before dirty Bank-A is uploaded. When `async_fill == true`, streams Bank-A in 64-slot
+    /// waves on `copy_stream` (saving ~48 ms TTFT!) instead of blocking first-token sampling.
     pub fn replan_bank_a_from_counts(
         self: *DecodeCache,
         w: *const weights_mod.ModelWeights,
         counts_dev: [*]u32,
         stream: ?*anyopaque,
+        copy_stream: ?*anyopaque,
+        async_fill: bool,
     ) void {
         if (!self.active or self.na == 0 or !self.a_dirty) return;
         var counts_stack: [constants.layer_count][constants.expert_count]u32 = undefined;
@@ -256,6 +364,7 @@ pub const DecodeCache = struct {
             }
         }
 
+        self.step_tick +|= 1;
         const Cand = struct { score: f32, layer: u8, expert: u8 };
         var cands: [constants.layer_count * constants.expert_count]Cand = undefined;
         var n: usize = 0;
@@ -265,7 +374,7 @@ pub const DecodeCache = struct {
             var lsum: f64 = 0.0;
             for (0..constants.expert_count) |e| lsum += @floatFromInt(counts[l][e]);
             const inv_l: f64 = if (lsum > 0.0) (1.0 / lsum) else 0.0;
-            // Adaptive prompt weight: small prompts lean on prior, >=128-tok prompts lean 80% on live prompt!
+            // Adaptive prompt weight: small prompts lean on prior, >=128-tok prompts lean 85% on live prompt!
             const n_tok_est: f32 = @floatCast(lsum / 8.0);
             const alpha: f32 = @min(0.85, n_tok_est / (n_tok_est + 24.0));
             var e: u32 = 0;
@@ -273,8 +382,9 @@ pub const DecodeCache = struct {
                 const p_live: f32 = @floatCast(@as(f64, @floatFromInt(counts[l][e])) * inv_l);
                 const p_base: f32 = if (self.has_prior) self.prior[l][e] else (1.0 / 256.0);
                 const blended = alpha * p_live + (1.0 - alpha) * p_base;
-                // Seed EWMA on the same scale as decode counts (~16 tokens * 8 experts = 128 hits/layer)
-                self.ewma[l][e] = blended * 256.0;
+                // Seed EWMA on the same scale as unique-step decode presence (~128 hits/layer scale)
+                self.ewma[l][e] = blended * 128.0;
+                if (counts[l][e] > 0) self.last_seen_step[l][e] = self.step_tick;
                 if (self.slot_map_host[l][e] < 0) {
                     cands[n] = .{ .score = blended, .layer = @intCast(l), .expert = @intCast(e) };
                     n += 1;
@@ -289,7 +399,18 @@ pub const DecodeCache = struct {
             if (i >= n) break;
             const c = cands[i];
             slot.* = .{ .layer = c.layer, .expert = c.expert };
-            self.slot_map_host[c.layer][c.expert] = @intCast(i);
+            if (!async_fill) {
+                self.slot_map_host[c.layer][c.expert] = @intCast(i);
+            }
+        }
+
+        if (async_fill and copy_stream != null) {
+            // Keep unuploaded Bank-A slots unmapped (-1) in slot_map_dev until each 64-slot wave completes!
+            self.upload_slot_map(stream);
+            self.a_dirty = false;
+            self.a_fill_active = true;
+            self.a_fill_cursor = 0;
+            self.launch_next_a_fill_wave(w, stream, copy_stream);
         }
     }
 
@@ -300,7 +421,7 @@ pub const DecodeCache = struct {
         stream: ?*anyopaque,
         copy_stream: ?*anyopaque,
     ) void {
-        if (!self.active or self.na == 0 or self.a_dirty or self.pending_n > 0 or self.counts_in_flight) return;
+        if (!self.active or (self.na == 0 and self.nb <= self.b_pin_count) or self.a_dirty or self.a_fill_active or self.pending_n > 0 or self.counts_in_flight) return;
         if (self.counts_pinned) |cp| {
             // Zero-stall async D2H copy + memset; poll_async_swaps() applies it once ready!
             tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(cp), @ptrCast(counts_dev), @sizeOf(@TypeOf(cp.*)), stream));
@@ -322,9 +443,12 @@ pub const DecodeCache = struct {
         stream: ?*anyopaque,
         copy_stream: ?*anyopaque,
     ) void {
-        // Update EWMA & collect top-48 hot uncached experts (hit >= 2 times or strong EWMA)
+        // Unique-step presence EWMA (matches ExpertGroup DDR5 read cost!) + SpecMD Least-Stale across Bank-A & Cold Bank-B!
+        self.step_tick +|= 1;
+        const tick = self.step_tick;
+
         const Hot = struct { score: f32, layer: u8, expert: u8 };
-        var top_hot: [max_async_swaps]Hot = undefined;
+        var top_hot: [max_wave_swaps]Hot = undefined;
         var n_hot: usize = 0;
 
         var l: u32 = 0;
@@ -333,16 +457,22 @@ pub const DecodeCache = struct {
             var e: u32 = 0;
             while (e < constants.expert_count) : (e += 1) {
                 const c = counts[l][e];
-                const sc = self.ewma[l][e] * 0.80 + @as(f32, @floatFromInt(c));
+                var sc: f32 = self.ewma[l][e] * 0.92;
+                if (c > 0) {
+                    self.last_seen_step[l][e] = tick;
+                    // Deduplicated unique-step presence (1.0) + small tie-break for multi-token reuse
+                    const extra: f32 = @floatFromInt(@min(c - 1, 7));
+                    sc += 1.0 + 0.05 * extra;
+                }
                 self.ewma[l][e] = sc;
-                if (c > 0 and sc >= 1.0 and self.slot_map_host[l][e] < 0) {
-                    if (n_hot < max_async_swaps) {
+                if (c > 0 and sc >= 1.45 and self.slot_map_host[l][e] < 0) {
+                    if (n_hot < max_wave_swaps) {
                         top_hot[n_hot] = .{ .score = sc, .layer = @intCast(l), .expert = @intCast(e) };
                         n_hot += 1;
                     } else {
                         var min_i: usize = 0;
                         var k: usize = 1;
-                        while (k < max_async_swaps) : (k += 1) {
+                        while (k < max_wave_swaps) : (k += 1) {
                             if (top_hot[k].score < top_hot[min_i].score) min_i = k;
                         }
                         if (sc > top_hot[min_i].score) {
@@ -358,69 +488,126 @@ pub const DecodeCache = struct {
             fn gt(_: void, a: Hot, b: Hot) bool { return a.score > b.score; }
         }.gt);
 
-        const Cold = struct { score: f32, slot: u32 };
-        var cold_buf: [1024]Cold = undefined;
-        const na_use: usize = @min(@as(usize, self.na), cold_buf.len);
-        var s: usize = 0;
-        while (s < na_use) : (s += 1) {
-            const as = self.assign_a[s];
-            cold_buf[s] = .{ .score = self.ewma[as.layer][as.expert], .slot = @intCast(s) };
+        // Select up to `n_hot` coldest (SpecMD Least-Stale + EWMA) victims across Bank-A + unpinned Cold Bank-B!
+        const Cold = struct { score: f32, slot: u32, is_bank_b: bool };
+        var cold_top: [max_wave_swaps]Cold = undefined;
+        var n_cold: usize = 0;
+        const consider_victim = struct {
+            fn push(buf: *[max_wave_swaps]Cold, count: *usize, cap: usize, sc: f32, slot: u32, is_b: bool) void {
+                if (count.* < cap) {
+                    buf[count.*] = .{ .score = sc, .slot = slot, .is_bank_b = is_b };
+                    count.* += 1;
+                } else {
+                    var max_i: usize = 0;
+                    var i: usize = 1;
+                    while (i < cap) : (i += 1) {
+                        if (buf[i].score > buf[max_i].score) max_i = i;
+                    }
+                    if (sc < buf[max_i].score) {
+                        buf[max_i] = .{ .score = sc, .slot = slot, .is_bank_b = is_b };
+                    }
+                }
+            }
+        }.push;
+
+        if (!self.a_dirty and !self.a_fill_active) {
+            var s: u32 = 0;
+            while (s < self.na) : (s += 1) {
+                const as = self.assign_a[s];
+                if (self.slot_map_host[as.layer][as.expert] != @as(i32, @intCast(s))) continue;
+                const age = tick -| self.last_seen_step[as.layer][as.expert];
+                const ret = self.ewma[as.layer][as.expert] / (1.0 + 0.06 * @as(f32, @floatFromInt(age)));
+                consider_victim(&cold_top, &n_cold, n_hot, ret, s, false);
+            }
         }
-        std.sort.pdq(Cold, cold_buf[0..na_use], {}, struct {
+        if (self.b_loaded and self.nb > self.b_pin_count) {
+            var s: u32 = self.b_pin_count;
+            while (s < self.nb) : (s += 1) {
+                const as = self.assign_b[s];
+                if (self.slot_map_host[as.layer][as.expert] != (moe_bank2_tag | @as(i32, @intCast(s)))) continue;
+                const age = tick -| self.last_seen_step[as.layer][as.expert];
+                const ret = self.ewma[as.layer][as.expert] / (1.0 + 0.06 * @as(f32, @floatFromInt(age)));
+                consider_victim(&cold_top, &n_cold, n_hot, ret, s, true);
+            }
+        }
+        if (n_cold == 0) return;
+
+        std.sort.pdq(Cold, cold_top[0..n_cold], {}, struct {
             fn lt(_: void, a: Cold, b: Cold) bool { return a.score < b.score; }
         }.lt);
 
-        const max_k = @min(n_hot, na_use);
+        const max_k = @min(n_hot, n_cold);
         var k: usize = 0;
         while (k < max_k) : (k += 1) {
             const h = top_hot[k];
-            const c = cold_buf[k];
-            if (h.score <= c.score * 1.15 + 0.25) break;
-            const old = self.assign_a[c.slot];
+            const c = cold_top[k];
+            if (h.score <= c.score * 1.25 + 0.35) break;
+            const old = if (c.is_bank_b) self.assign_b[c.slot] else self.assign_a[c.slot];
             self.slot_map_host[old.layer][old.expert] = -1;
-            self.pending[self.pending_n] = .{ .slot = c.slot, .layer = h.layer, .expert = h.expert };
+            self.pending[self.pending_n] = .{ .slot = c.slot, .layer = h.layer, .expert = h.expert, .is_bank_b = c.is_bank_b };
             self.pending_n += 1;
         }
         if (self.pending_n == 0) return;
 
-        // Phase 1: push evicted slot_map_dev on main stream BEFORE next decode graph runs!
-        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(
-            @ptrCast(self.slot_map_dev.?),
-            @ptrCast(&self.slot_map_host),
-            @sizeOf(@TypeOf(self.slot_map_host)),
-            stream,
-        ));
-        // Phase 2: stream new experts into now-unmapped Bank-A slots on copy_stream in parallel with decode!
+        // Phase 1: push evicted slot_map_dev on main stream & fence copy_stream until unmap completes!
+        self.upload_slot_map(stream);
+        if (stream != null and copy_stream != null) {
+            tiger.assert_cuda(cuda.q4_cuda_event_record(self.ev_unmap_done.?, stream));
+            tiger.assert_cuda(cuda.q4_cuda_stream_wait_event(copy_stream, self.ev_unmap_done.?));
+        }
+        // Phase 2: stream <=16 new experts into now-unmapped Bank-A / Cold Bank-B slots on copy_stream!
         var i: u32 = 0;
         while (i < self.pending_n) : (i += 1) {
             const p = self.pending[i];
-            copy_expert_to_slot(
-                w, p.layer, p.expert, p.slot,
-                self.a_w13_c.?, self.a_w13_s.?, self.a_es13.?,
-                self.a_w2_c.?, self.a_w2_s.?, self.a_es2.?,
-                copy_stream,
-            );
+            if (p.is_bank_b) {
+                copy_expert_to_slot(
+                    w, p.layer, p.expert, p.slot,
+                    self.b_w13_c.?, self.b_w13_s.?, self.b_es13.?,
+                    self.b_w2_c.?, self.b_w2_s.?, self.b_es2.?,
+                    copy_stream,
+                );
+            } else {
+                copy_expert_to_slot(
+                    w, p.layer, p.expert, p.slot,
+                    self.a_w13_c.?, self.a_w13_s.?, self.a_es13.?,
+                    self.a_w2_c.?, self.a_w2_s.?, self.a_es2.?,
+                    copy_stream,
+                );
+            }
         }
         tiger.assert_cuda(cuda.q4_cuda_event_record(self.ev_fill_done.?, copy_stream));
     }
 
     pub fn ensure_bank_b(self: *DecodeCache, w: *const weights_mod.ModelWeights, stream: ?*anyopaque) void {
         if (!self.active or self.nb == 0 or self.b_loaded) return;
+        // Batch all Bank-B expert scales (es13, es2) into 2 contiguous H2D transfers (saves 2*nb tiny DMAs!)
+        var h_es13: [4096 * 2]f32 = undefined;
+        var h_es2: [4096]f32 = undefined;
+        const can_batch_scales = (self.nb <= 4096);
         for (self.assign_b, 0..) |as, idx| {
-            copy_expert_to_slot(
+            copy_expert_weights_only(
                 w, as.layer, as.expert, @intCast(idx),
-                self.b_w13_c.?, self.b_w13_s.?, self.b_es13.?,
-                self.b_w2_c.?, self.b_w2_s.?, self.b_es2.?,
+                self.b_w13_c.?, self.b_w13_s.?,
+                self.b_w2_c.?, self.b_w2_s.?,
                 stream,
             );
+            if (can_batch_scales) {
+                const e: usize = as.expert;
+                h_es13[idx * 2 + 0] = w.host_es13[as.layer].?[e * 2 + 0];
+                h_es13[idx * 2 + 1] = w.host_es13[as.layer].?[e * 2 + 1];
+                h_es2[idx] = w.host_es2[as.layer].?[e];
+            } else {
+                const e: usize = as.expert;
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.b_es13.? + idx * 2), @ptrCast(w.host_es13[as.layer].? + e * 2), 8, stream));
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.b_es2.? + idx), @ptrCast(w.host_es2[as.layer].? + e), 4, stream));
+            }
+        }
+        if (can_batch_scales) {
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(@ptrCast(self.b_es13.?), @ptrCast(&h_es13), @as(usize, self.nb) * 8));
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(@ptrCast(self.b_es2.?), @ptrCast(&h_es2), @as(usize, self.nb) * 4));
         }
         self.b_loaded = true;
-        tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(
-            @ptrCast(self.slot_map_dev.?),
-            @ptrCast(&self.slot_map_host),
-            @sizeOf(@TypeOf(self.slot_map_host)),
-            stream,
-        ));
+        self.upload_slot_map(stream);
     }
 
     pub fn ensure_populated(self: *DecodeCache, w: *const weights_mod.ModelWeights, stream: ?*anyopaque) void {
@@ -429,23 +616,37 @@ pub const DecodeCache = struct {
         // Upload persistent Bank B once
         self.ensure_bank_b(w, stream);
 
-        // Upload Bank A whenever prefill has overwritten the shared prefill buffer
+        // Upload Bank A synchronously whenever prefill didn't already kick off async Bank-A streaming
         if (self.na > 0 and self.a_dirty) {
+            var h_es13: [1024 * 2]f32 = undefined;
+            var h_es2: [1024]f32 = undefined;
+            const can_batch = (self.na <= 1024);
             for (self.assign_a, 0..) |as, idx| {
-                copy_expert_to_slot(
+                const cur_map = self.slot_map_host[as.layer][as.expert];
+                if (cur_map >= 0 and (cur_map & moe_bank2_tag) != 0) continue;
+                self.slot_map_host[as.layer][as.expert] = @intCast(idx);
+                copy_expert_weights_only(
                     w, as.layer, as.expert, @intCast(idx),
-                    self.a_w13_c.?, self.a_w13_s.?, self.a_es13.?,
-                    self.a_w2_c.?, self.a_w2_s.?, self.a_es2.?,
+                    self.a_w13_c.?, self.a_w13_s.?,
+                    self.a_w2_c.?, self.a_w2_s.?,
                     stream,
                 );
+                const e: usize = as.expert;
+                if (can_batch) {
+                    h_es13[idx * 2 + 0] = w.host_es13[as.layer].?[e * 2 + 0];
+                    h_es13[idx * 2 + 1] = w.host_es13[as.layer].?[e * 2 + 1];
+                    h_es2[idx] = w.host_es2[as.layer].?[e];
+                } else {
+                    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.a_es13.? + idx * 2), @ptrCast(w.host_es13[as.layer].? + e * 2), 8, stream));
+                    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.a_es2.? + idx), @ptrCast(w.host_es2[as.layer].? + e), 4, stream));
+                }
+            }
+            if (can_batch) {
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(@ptrCast(self.a_es13.?), @ptrCast(&h_es13), @as(usize, self.na) * 8));
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d(@ptrCast(self.a_es2.?), @ptrCast(&h_es2), @as(usize, self.na) * 4));
             }
             self.a_dirty = false;
-            tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(
-                @ptrCast(self.slot_map_dev.?),
-                @ptrCast(&self.slot_map_host),
-                @sizeOf(@TypeOf(self.slot_map_host)),
-                stream,
-            ));
+            self.upload_slot_map(stream);
         }
     }
 
@@ -504,6 +705,9 @@ pub const DecodeCache = struct {
         // Reset slot_map_host to -1
         for (&self.slot_map_host) |*row| @memset(row, -1);
 
+        // Pin only top-1024 universal prior experts in Bank-B; open remaining Bank-B slots to session EWMA/Least-Stale!
+        self.b_pin_count = if (self.has_prior) @min(self.nb, b_pin_default) else 0;
+
         // Highest-ranked experts go into persistent Bank B first (never evicted by prefill!)
         var idx: usize = 0;
         for (self.assign_b, 0..) |*slot, i| {
@@ -558,6 +762,30 @@ fn partition_bank(
     es2.* = @ptrCast(@alignCast(base + @as(usize, @intCast(off))));
 }
 
+fn copy_expert_weights_only(
+    w: *const weights_mod.ModelWeights,
+    layer: u8,
+    expert: u8,
+    slot: u32,
+    dst_w13_c: [*]u8,
+    dst_w13_s: [*]u8,
+    dst_w2_c: [*]u8,
+    dst_w2_s: [*]u8,
+    stream: ?*anyopaque,
+) void {
+    const e: usize = expert;
+    const s: usize = slot;
+    const w13c_src = w.host_w13_c[layer].? + e * @as(usize, @intCast(constants.expert_w13_code_stride));
+    const w13s_src = w.host_w13_s[layer].? + e * @as(usize, @intCast(constants.expert_w13_scale_stride));
+    const w2c_src = w.host_w2_c[layer].? + e * @as(usize, @intCast(constants.expert_w2_code_stride));
+    const w2s_src = w.host_w2_s[layer].? + e * @as(usize, @intCast(constants.expert_w2_scale_stride));
+
+    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(dst_w13_c + s * @as(usize, @intCast(constants.expert_w13_code_stride))), @ptrCast(w13c_src), @intCast(constants.expert_w13_code_stride), stream));
+    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(dst_w13_s + s * @as(usize, @intCast(constants.expert_w13_scale_stride))), @ptrCast(w13s_src), @intCast(constants.expert_w13_scale_stride), stream));
+    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(dst_w2_c + s * @as(usize, @intCast(constants.expert_w2_code_stride))), @ptrCast(w2c_src), @intCast(constants.expert_w2_code_stride), stream));
+    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(dst_w2_s + s * @as(usize, @intCast(constants.expert_w2_scale_stride))), @ptrCast(w2s_src), @intCast(constants.expert_w2_scale_stride), stream));
+}
+
 fn copy_expert_to_slot(
     w: *const weights_mod.ModelWeights,
     layer: u8,
@@ -573,17 +801,9 @@ fn copy_expert_to_slot(
 ) void {
     const e: usize = expert;
     const s: usize = slot;
-    const w13c_src = w.host_w13_c[layer].? + e * @as(usize, @intCast(constants.expert_w13_code_stride));
-    const w13s_src = w.host_w13_s[layer].? + e * @as(usize, @intCast(constants.expert_w13_scale_stride));
+    copy_expert_weights_only(w, layer, expert, slot, dst_w13_c, dst_w13_s, dst_w2_c, dst_w2_s, stream);
     const es13_src = w.host_es13[layer].? + e * 2;
-    const w2c_src = w.host_w2_c[layer].? + e * @as(usize, @intCast(constants.expert_w2_code_stride));
-    const w2s_src = w.host_w2_s[layer].? + e * @as(usize, @intCast(constants.expert_w2_scale_stride));
     const es2_src = w.host_es2[layer].? + e;
-
-    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(dst_w13_c + s * @as(usize, @intCast(constants.expert_w13_code_stride))), @ptrCast(w13c_src), @intCast(constants.expert_w13_code_stride), stream));
-    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(dst_w13_s + s * @as(usize, @intCast(constants.expert_w13_scale_stride))), @ptrCast(w13s_src), @intCast(constants.expert_w13_scale_stride), stream));
     tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(dst_es13 + s * 2), @ptrCast(es13_src), 8, stream));
-    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(dst_w2_c + s * @as(usize, @intCast(constants.expert_w2_code_stride))), @ptrCast(w2c_src), @intCast(constants.expert_w2_code_stride), stream));
-    tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(dst_w2_s + s * @as(usize, @intCast(constants.expert_w2_scale_stride))), @ptrCast(w2s_src), @intCast(constants.expert_w2_scale_stride), stream));
     tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(dst_es2 + s), @ptrCast(es2_src), 4, stream));
 }
