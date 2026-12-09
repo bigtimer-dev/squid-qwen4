@@ -14,6 +14,7 @@ const cuda = @import("cuda.zig");
 const dcache_mod = @import("decode_cache.zig");
 const dflash2_mod = @import("dflash2.zig");
 const loop4hc_mod = @import("loop4hc.zig");
+const lora_mod = @import("lora.zig");
 const prefix_store_mod = @import("prefix_store.zig");
 const tiger = @import("../tiger.zig");
 const vision_mod = @import("vision.zig");
@@ -604,6 +605,10 @@ pub const Engine = struct {
     dflash2: dflash2_mod.DFlash2 = .{},
     dflash2_tap_min_pos: u32 = 0,
 
+    // Optional runtime PEFT LoRA adapter (e.g. AtomicChat/Qwen4-35B-A3B-Pi-LoRA)
+    lora_cfg: lora_mod.LoraConfig = .{},
+    lora: lora_mod.LoraAdapter = .{},
+
     // Decode Cache & Split CUDA Graphs (B=1 parity [2], verify B=2..8 parity [2], MTP draft/refresh!)
     dcache: dcache_mod.DecodeCache = .{},
     graph_pre: [2]?*anyopaque = @splat(null),
@@ -728,6 +733,7 @@ pub const Engine = struct {
         use_spec: bool,
         loop_cfg: loop4hc_mod.Loop4HCConfig,
         dflash2_cfg: dflash2_mod.DFlash2Config,
+        lora_cfg: lora_mod.LoraConfig,
     ) u64 {
         var total = predict_runtime_vram_bytes(max_ctx, kv_fmt, basin_kv_host, has_mtp, use_spec, loop_cfg);
         if (loop_cfg.is_active()) {
@@ -736,6 +742,9 @@ pub const Engine = struct {
         }
         if (dflash2_cfg.is_active()) {
             total += dflash2_mod.predict_vram_bytes(dflash2_cfg);
+        }
+        if (lora_cfg.is_active()) {
+            total += lora_mod.LoraAdapter.predict_vram_bytes(lora_cfg);
         }
         return total;
     }
@@ -754,11 +763,14 @@ pub const Engine = struct {
         use_lookup: bool,
         loop_cfg: loop4hc_mod.Loop4HCConfig,
         dflash2_cfg: dflash2_mod.DFlash2Config,
+        lora_cfg: lora_mod.LoraConfig,
+        prefix_cache_dir_override: ?[]const u8,
     ) void {
         self.* = .{};
         self.weights = w;
         self.loop_cfg = loop_cfg;
         self.dflash2_cfg = dflash2_cfg;
+        self.lora_cfg = lora_cfg;
         self.n_gdn_slots = loop_cfg.total_gdn_slots();
         self.n_qsa_slots = loop_cfg.total_qsa_slots();
         self.max_ctx = max_ctx;
@@ -786,6 +798,12 @@ pub const Engine = struct {
         }
         if (dflash2_cfg.is_active()) {
             tiger.assert(self.dflash2.load(dflash2_cfg));
+        }
+        if (lora_cfg.is_active()) {
+            if (!self.lora.load(lora_cfg, self.prefill_chunk)) {
+                tiger.print_stderr("[engine] failed to load LoRA adapter from {s}\n", .{lora_cfg.path});
+                tiger.exit(1);
+            }
         }
 
         const total_vram = predict_runtime_vram_bytes(max_ctx, kv_fmt, basin_kv_host, has_mtp, self.use_spec, loop_cfg);
@@ -991,7 +1009,9 @@ pub const Engine = struct {
             ram_mb = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 2048;
         }
         var cache_dir: []const u8 = "";
-        if (tiger.getenv("SQUID_PREFIX_DIR")) |v| {
+        if (prefix_cache_dir_override) |ov| {
+            cache_dir = ov;
+        } else if (tiger.getenv("SQUID_PREFIX_DIR")) |v| {
             cache_dir = std.mem.span(v);
         }
         var fp = tiger.hash_bytes_u64(model_dir);
@@ -1009,6 +1029,11 @@ pub const Engine = struct {
             fp = tiger.hash_update_u64(fp, 0xDF200001);
             fp = tiger.hash_update_u64(fp, @intFromEnum(self.dflash2.mode));
             fp = tiger.hash_update_u64(fp, self.dflash2.ckpt_hash);
+        }
+        if (self.lora.loaded) {
+            fp = tiger.hash_update_u64(fp, 0x4C4F5241);
+            fp = tiger.hash_update_u64(fp, self.lora.ckpt_hash);
+            fp = tiger.hash_update_u64(fp, @as(u32, @bitCast(self.lora.scale)));
         }
         self.prefix_store.init(fp, ram_mb, cache_dir);
 
@@ -1084,6 +1109,7 @@ pub const Engine = struct {
         }
         if (self.mtp_dump_logits_host.len > 0) tiger.free_host_slice(f32, self.mtp_dump_logits_host);
         if (self.cached_tokens.len > 0) tiger.free_host_slice(i32, self.cached_tokens);
+        self.lora.deinit();
         self.dflash2.deinit();
         self.loop_mtp.deinit();
         self.loop_w.deinit();
@@ -1293,6 +1319,7 @@ pub const Engine = struct {
         } else {
             const qi = loop4hc_mod.qsa_slot_for(l, pass);
             cuda.q4_linear_forward_triple(&lw.qsa.q_proj, ab.qkv_buf, &lw.qsa.k_proj, ab.kv_tmp_k, &lw.qsa.v_proj, ab.kv_tmp_v, ab.x_f16, ab.gemm_scratch, Bi, s);
+            if (self.lora.loaded) self.lora.apply_qkv(l, ab.x_f16, ab.qkv_buf, ab.kv_tmp_k, ab.kv_tmp_v, Bi, s);
             cuda.q4_linear_bf16_raw(lw.qsa.idx_qk_proj.?, ab.x_f16, ab.idx_qk_buf, constants.idx_qk_dim, constants.hidden_dim, Bi, 0, s);
 
             cuda.q4_qsa_prep_store_kv(
@@ -1350,6 +1377,7 @@ pub const Engine = struct {
                 s,
             );
             cuda.q4_linear_forward(&lw.qsa.o_proj, ab.attn_out_f16, ab.block_out, ab.gemm_scratch, Bi, 0, s);
+            if (self.lora.loaded) self.lora.apply_o(l, ab.attn_out_f16, ab.block_out, Bi, s);
         }
 
         // 3. Attention Hyper-Connection Post-Combine
@@ -1546,6 +1574,7 @@ pub const Engine = struct {
         } else {
             const qi = loop4hc_mod.qsa_slot_for(l, pass);
             cuda.q4_linear_forward_triple(&lw.qsa.q_proj, ab.qkv_buf, &lw.qsa.k_proj, ab.kv_tmp_k, &lw.qsa.v_proj, ab.kv_tmp_v, ab.x_f16, ab.gemm_scratch, Bi, s);
+            if (self.lora.loaded) self.lora.apply_qkv(l, ab.x_f16, ab.qkv_buf, ab.kv_tmp_k, ab.kv_tmp_v, Bi, s);
             cuda.q4_linear_bf16_raw(lw.qsa.idx_qk_proj.?, ab.x_f16, ab.idx_qk_buf, constants.idx_qk_dim, constants.hidden_dim, Bi, 0, s);
             cuda.q4_qsa_prep_store_kv(
                 ab.qkv_buf, ab.kv_tmp_k, ab.kv_tmp_v, lw.qsa.q_norm.?, lw.qsa.k_norm.?,
@@ -1564,6 +1593,7 @@ pub const Engine = struct {
                 @intFromEnum(self.kv_format), ab.attn_out_f16, ab.qkv_conv, s,
             );
             cuda.q4_linear_forward(&lw.qsa.o_proj, ab.attn_out_f16, ab.block_out, ab.gemm_scratch, Bi, 0, s);
+            if (self.lora.loaded) self.lora.apply_o(l, ab.attn_out_f16, ab.block_out, Bi, s);
         }
 
         cuda.q4_hc_post_combine(ab.hc_state, ab.block_out, ab.inj_f32, Bi, s);
@@ -2427,6 +2457,7 @@ pub const Engine = struct {
             tiger.assert_cuda(cuda.q4_cuda_memcpy_d2d_async(@ptrCast(self.idx_tail_pos_bak[qi].?), @ptrCast(self.idx_tail_pos[qi]), 4 * 3 * @sizeOf(i32), s));
 
             cuda.q4_linear_forward_triple(&lw.qsa.q_proj, ab.qkv_buf, &lw.qsa.k_proj, ab.kv_tmp_k, &lw.qsa.v_proj, ab.kv_tmp_v, ab.x_f16, null, Bi, s);
+            if (self.lora.loaded) self.lora.apply_qkv(l, ab.x_f16, ab.qkv_buf, ab.kv_tmp_k, ab.kv_tmp_v, Bi, s);
             cuda.q4_linear_bf16_raw(lw.qsa.idx_qk_proj.?, ab.x_f16, idx_qk_dst, constants.idx_qk_dim, constants.hidden_dim, Bi, 0, s);
 
             cuda.q4_qsa_prep_store_kv(
@@ -2446,6 +2477,7 @@ pub const Engine = struct {
                 ab.attn_out_f16, ab.qkv_conv, s,
             );
             cuda.q4_linear_forward(&lw.qsa.o_proj, ab.attn_out_f16, ab.block_out, null, Bi, 0, s);
+            if (self.lora.loaded) self.lora.apply_o(l, ab.attn_out_f16, ab.block_out, Bi, s);
         }
 
         cuda.q4_hc_post_combine(ab.hc_state, ab.block_out, ab.inj_f32, Bi, s);
@@ -2851,6 +2883,11 @@ pub const Engine = struct {
             fp = tiger.hash_update_u64(fp, @intFromEnum(self.dflash2.mode));
             fp = tiger.hash_update_u64(fp, self.dflash2.ckpt_hash);
         }
+        if (self.lora.loaded) {
+            fp = tiger.hash_update_u64(fp, 0x4C4F5241);
+            fp = tiger.hash_update_u64(fp, self.lora.ckpt_hash);
+            fp = tiger.hash_update_u64(fp, @as(u32, @bitCast(self.lora.scale)));
+        }
         self.prefix_store.init(fp, ram_mb, cache_dir);
     }
 
@@ -3232,9 +3269,15 @@ pub const Engine = struct {
             if (self.prefix_store.find_best_prefix(prompt_tokens, images)) |loaded_val| {
                 var loaded = loaded_val;
                 defer prefix_store_mod.PrefixStore.release_loaded(&loaded);
-                self.restore_prefix_snapshot(&loaded, prompt_tokens);
-                start_idx = loaded.seq_pos;
-                stats.cached_tokens = loaded.seq_pos;
+                const exp_bytes = self.snapshot_payload_bytes(loaded.seq_pos, loaded.mtp_pos);
+                if (loaded.seq_pos <= self.max_ctx and loaded.payload.len == exp_bytes) {
+                    self.restore_prefix_snapshot(&loaded, prompt_tokens);
+                    start_idx = loaded.seq_pos;
+                    stats.cached_tokens = loaded.seq_pos;
+                } else {
+                    tiger.print_stderr("[prefix-store] warning: ignoring snapshot with mismatched size/seq_pos\n", .{});
+                    self.reset_state();
+                }
             } else {
                 self.reset_state();
             }
@@ -3573,6 +3616,13 @@ pub const Engine = struct {
                 const next_pos_pair = [2]i32{ @intCast(self.seq_pos), @intCast(self.rope_pos) };
                 tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.pos_dev), @ptrCast(&next_pos_pair), 8, self.stream));
 
+                // Record all committed draft tokens in cached_tokens BEFORE callbacks/stop checks
+                // so GPU KV/GDN/PLE state and cached_len stay strictly in sync even on early break.
+                for (drafts[0..n_accept]) |cdt| {
+                    self.cached_tokens[self.cached_len] = cdt;
+                    self.cached_len += 1;
+                }
+
                 stats.spec_steps += 1;
                 stats.total_drafts += n_draft;
                 stats.total_accepted += n_accept;
@@ -3592,8 +3642,6 @@ pub const Engine = struct {
                             break;
                         }
                     }
-                    self.cached_tokens[self.cached_len] = dt;
-                    self.cached_len += 1;
                     self.lookup.push(dt);
                     self.mark_seen_token(dt, use_presence);
                     think_guard.observe(dt);
@@ -3643,6 +3691,8 @@ pub const Engine = struct {
                 self.forward_pass_step(&tok_arr, @intCast(self.seq_pos), @intCast(self.rope_pos), null, &.{}, &.{}, true, false, false);
                 self.seq_pos += 1;
                 self.rope_pos += 1;
+                const fb_pos_pair = [2]i32{ @intCast(self.seq_pos), @intCast(self.rope_pos) };
+                tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.pos_dev), @ptrCast(&fb_pos_pair), 8, self.stream));
                 cuda.q4_sample_logits(self.logits_f32, self.sample_cfg_dev, self.tok_out_dev, 1, constants.vocab_size, self.stream);
             }
             tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(&next_tok), @ptrCast(self.tok_out_dev), 4, self.stream));
@@ -3670,6 +3720,18 @@ pub const Engine = struct {
         }
         stats.think_tokens = think_guard.think_tokens;
         stats.think_cut = think_guard.cut_reason;
+
+        if (self.use_cpu_moe) {
+            var cpu_err: i32 = 0;
+            tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h(@ptrCast(&cpu_err), @ptrCast(self.cpu_err_dev), 4));
+            if (cpu_err != 0) {
+                tiger.print_stderr("[cpu_moe] ERROR: GPU timed out waiting for CPU MoE worker! Invalidating live cache.\n", .{});
+                tiger.assert_cuda(cuda.q4_cuda_memset_async(@ptrCast(self.cpu_err_dev), 0, 4, self.stream));
+                tiger.assert_cuda(cuda.q4_cuda_stream_sync(self.stream.?));
+                self.reset_state();
+                return stats;
+            }
+        }
 
         // Snapshot finished multi-turn prefix into RAM/disk PrefixStore (zero overhead for short prompts < 256!)
         if (self.mtp_pending_refresh) {

@@ -43,6 +43,7 @@ int q4_cuda_graph_exec_destroy(void* exec);
 // ---- Load-time Weight Packers ----
 void q4_pack_bf16_to_fp8(const void* src_bf16, void* dst_fp8, float* dst_row_scales, int rows, int cols);
 float q4_pack_bf16_to_nvfp4(const void* src_bf16, void* dst_u8, uint8_t* dst_scales, float* d_amax, int rows, int cols);
+void q4_pack_bf16_to_nvfp4_with_scale(const void* src_bf16, void* dst_u8, uint8_t* dst_scales, int rows, int cols, float global_scale);
 void q4_convert_bf16_to_f32(const void* src_bf16, float* dst_f32, int n, void* stream);
 
 // ---- Embedding, Linear, Sampling ----
@@ -95,6 +96,17 @@ void q4_linear_bf16_raw(
     void* stream
 );
 
+void q4_lora_add(
+    const float* a_f32,  // [R, K] FP32
+    const float* b_f32,  // [N, R] FP32
+    const void* x_f16,   // [B, K] FP16
+    float* tmp_f32,      // [B, R] FP32 scratch
+    float* y_f32,        // [B, N] FP32 (in-place +=)
+    int N, int K, int R, int B,
+    float scale,
+    void* stream
+);
+
 void q4_sample_logits(
     const float* logits,       // [B, VOCAB_SIZE]
     const qwen4::SampleConfig* cfg_dev,
@@ -132,7 +144,7 @@ void q4_ple_layer_forward(
     const void* ple_emb_f16,    // [B, 2048] FP16 (from ple_reader)
     float* H_inout,             // [B, 8192] FP32
     float* conv_state_f32,      // [9, 8192] FP32 ring/history state
-    float* scratch_f32,         // >= B * (8192*3 + 2048) floats
+    float* scratch_f32,         // >= B * 47,104 floats
     int B,
     void* stream
 );
@@ -144,7 +156,7 @@ void q4_ple_layer_forward_oop(
     const float* conv_state_in, // [9, 8192] FP32
     float* conv_state_out,      // [9, 8192] FP32 (may alias conv_state_in)
     float* saved_norm_gated,    // optional [B, 8192] FP32 for speculative rollback
-    float* scratch_f32,         // [B, 4*8192 + 2048] FP32
+    float* scratch_f32,         // >= B * 47,104 floats FP32
     int B,
     void* stream
 );

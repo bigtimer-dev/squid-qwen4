@@ -185,6 +185,7 @@ pub extern "c" fn unlink(pathname: [*:0]const u8) i32;
 pub extern "c" fn fsync(fd: i32) i32;
 pub extern "c" fn flock(fd: i32, operation: i32) i32;
 pub extern "c" fn getpid() i32;
+pub extern "c" fn exit(status: i32) noreturn;
 pub extern "c" fn mmap(addr: ?*anyopaque, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) *anyopaque;
 pub extern "c" fn munmap(addr: *anyopaque, length: usize) i32;
 pub extern "c" fn malloc(size: usize) ?*anyopaque;

@@ -20,7 +20,7 @@ PATTERNS = [
 ]
 
 
-def extract_answer(text: str, n_opts: int) -> str | None:
+def extract_answer(text: str, n_opts: int, finish_reason: str = "") -> str | None:
     s = (text or "").strip()
     if not s:
         return None
@@ -31,6 +31,9 @@ def extract_answer(text: str, n_opts: int) -> str | None:
             cand = matches[-1].upper()
             if cand in valid:
                 return cand
+    # Do not run heuristic trailing-letter fallback when generation was length-clipped mid-derivation.
+    if finish_reason == "length":
+        return None
     # Last resort: standalone capital letter in final 120 chars
     tail = s[-120:]
     m = re.findall(r"\b([A-J])\b", tail)
@@ -39,7 +42,7 @@ def extract_answer(text: str, n_opts: int) -> str | None:
     return None
 
 
-def query_model(url: str, model: str, row: dict, temperature: float, top_p: float, min_p: float, top_k: int, max_tokens: int, effort: str) -> dict:
+def query_model(url: str, model: str, row: dict, temperature: float, top_p: float, min_p: float, top_k: int, max_tokens: int, effort: str, seed: int | None = None) -> dict:
     opts = "\n".join(f"({LETTERS[i]}) {opt}" for i, opt in enumerate(row["options"]))
     prompt = (
         f"Answer the following multiple-choice question ({row['category']}). "
@@ -57,6 +60,8 @@ def query_model(url: str, model: str, row: dict, temperature: float, top_p: floa
         "max_tokens": max_tokens,
         "reasoning_effort": effort,
     }
+    if seed is not None:
+        payload["seed"] = seed
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -89,6 +94,8 @@ def main():
     ap.add_argument("--top-k", type=int, default=0)
     ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--effort", default="high")
+    ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--resume", action="store_true")
     args = ap.parse_args()
 
     with open(args.data, "r", encoding="utf-8") as f:
@@ -96,21 +103,40 @@ def main():
 
     print(f"[mmlu-pro-68] Loaded {len(rows)} questions across {len(set(r['category'] for r in rows))} categories", flush=True)
 
-    correct = 0
-    reached = 0
-    total_toks = 0
-    total_s = 0.0
+    row_ids = {r["question_id"] for r in rows}
+    done: dict = {}
+    if args.resume and args.out.exists():
+        with open(args.out, "r", encoding="utf-8") as f:
+            for l in f:
+                if l.strip():
+                    rec = json.loads(l)
+                    if rec.get("question_id") in row_ids:
+                        done[rec["question_id"]] = rec
+        print(f"[resume] Loaded {len(done)}/{len(rows)} completed questions from {args.out}", flush=True)
+
+    correct = sum(1 for r in done.values() if r.get("correct"))
+    reached = sum(1 for r in done.values() if r.get("reached"))
+    total_toks = sum(r.get("completion_tokens", 0) for r in done.values())
+    total_s = sum(r.get("elapsed_s", 0.0) for r in done.values())
     cat_ok: dict[str, int] = defaultdict(int)
     cat_tot: dict[str, int] = defaultdict(int)
+    for r in done.values():
+        cat_tot[r["category"]] += 1
+        if r.get("correct"):
+            cat_ok[r["category"]] += 1
 
-    with open(args.out, "w", encoding="utf-8") as out_f:
+    completed = len(done)
+    mode = "a" if args.resume else "w"
+    with open(args.out, mode, encoding="utf-8") as out_f:
         for idx, row in enumerate(rows, 1):
+            if row["question_id"] in done:
+                continue
             resp = query_model(
                 args.url, args.model, row,
                 args.temperature, args.top_p, args.min_p, args.top_k,
-                args.max_tokens, args.effort,
+                args.max_tokens, args.effort, seed=args.seed,
             )
-            pred = extract_answer(resp["content"], len(row["options"]))
+            pred = extract_answer(resp["content"], len(row["options"]), resp["finish_reason"])
             gold = row["answer"].strip().upper()
             ok = (pred == gold)
             is_reached = pred is not None
@@ -129,6 +155,7 @@ def main():
             out_f.write(json.dumps(rec) + "\n")
             out_f.flush()
 
+            completed += 1
             cat_tot[row["category"]] += 1
             if ok:
                 correct += 1
@@ -139,7 +166,7 @@ def main():
             total_s += resp["elapsed_s"]
 
             tps = resp["completion_tokens"] / max(resp["elapsed_s"], 1e-6)
-            eta_m = ((len(rows) - idx) * (total_s / idx)) / 60.0
+            eta_m = ((len(rows) - idx) * (total_s / max(completed, 1))) / 60.0
             status = "PASS" if ok else (f"CLIP({resp['completion_tokens']})" if not is_reached else f"WRONG({pred}!={gold})")
             if not ok or idx % 10 == 0 or idx == len(rows):
                 prec = (100.0 * correct / reached) if reached else 0.0

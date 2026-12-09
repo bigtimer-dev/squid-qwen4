@@ -318,10 +318,10 @@ pub const DFlash2 = struct {
         // Check packed disk cache for instant startup
         const use_cache = !tiger.env_flag_enabled("SQUID_NO_WEIGHT_CACHE");
         var cache_path_buf: [1024]u8 = undefined;
-        var cache_tmp_buf: [1040]u8 = undefined;
+        var cache_tmp_buf: [1064]u8 = undefined;
         const cp_slice = std.fmt.bufPrint(&cache_path_buf, "{s}/qwen4-dflash2-{s}.cache\x00", .{ cfg.dir, cfg.mode.name() }) catch unreachable;
         const cache_path_z: [*:0]const u8 = @ptrCast(cp_slice.ptr);
-        const ct_slice = std.fmt.bufPrint(&cache_tmp_buf, "{s}/qwen4-dflash2-{s}.cache.tmp\x00", .{ cfg.dir, cfg.mode.name() }) catch unreachable;
+        const ct_slice = std.fmt.bufPrint(&cache_tmp_buf, "{s}/qwen4-dflash2-{s}.cache.tmp.{d}\x00", .{ cfg.dir, cfg.mode.name(), tiger.getpid() }) catch unreachable;
         const cache_tmp_z: [*:0]const u8 = @ptrCast(ct_slice.ptr);
 
         const expected_hdr: DF2CacheHeader = .{
@@ -337,7 +337,7 @@ pub const DFlash2 = struct {
             const fd = tiger.open(cache_path_z, tiger.O_RDONLY, @as(u32, 0));
             if (fd >= 0) {
                 defer _ = tiger.close(fd);
-                var page: [df2_cache_header_page]u8 = undefined;
+                var page: [df2_cache_header_page]u8 align(8) = undefined;
                 if (tiger.read_fd_exact(fd, &page)) {
                     const hdr: *const DF2CacheHeader = @ptrCast(@alignCast(&page[0]));
                     const fsize = tiger.lseek(fd, 0, tiger.SEEK_END);

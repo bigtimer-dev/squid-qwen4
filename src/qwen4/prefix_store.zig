@@ -103,9 +103,12 @@ pub const PrefixStore = struct {
             self.cache_dir_len = cache_dir.len;
             self.cache_dir_buf[cache_dir.len] = 0;
             const dir_z: [*:0]const u8 = @ptrCast(self.cache_dir_buf[0 .. cache_dir.len + 1].ptr);
-            _ = tiger.mkdir(dir_z, 0o755);
-            self.disk_enabled = true;
-            self.scan_disk_slots();
+            if (tiger.mkdir(dir_z, 0o755) == 0 or tiger.get_errno() == tiger.EEXIST) {
+                self.disk_enabled = true;
+                self.scan_disk_slots();
+            } else {
+                tiger.print_stderr("[prefix-store] warning: mkdir({s}) failed (errno={d}); disk cache disabled\n", .{ cache_dir, tiger.get_errno() });
+            }
         }
         if (self.enabled) {
             var n_disk: usize = 0;
@@ -159,7 +162,11 @@ pub const PrefixStore = struct {
             if (!tiger.read_fd_exact(fd, std.mem.asBytes(&hdr))) continue;
             if (!std.mem.eql(u8, &hdr.magic, &magic_bytes)) continue;
             if (hdr.version != format_version or hdr.fingerprint != self.fingerprint) continue;
-            if (hdr.seq_pos == 0 or hdr.image_count > vision_mod.images_per_request_max or hdr.payload_bytes == 0) continue;
+            if (hdr.seq_pos == 0 or hdr.seq_pos > 1_048_576 or hdr.image_count > vision_mod.images_per_request_max or hdr.payload_bytes == 0) continue;
+            const fsz = tiger.lseek(fd, 0, tiger.SEEK_END);
+            const exp_sz = @sizeOf(FileHeader) + @as(u64, hdr.seq_pos) * @sizeOf(i32) + @as(u64, hdr.image_count) * @sizeOf(StoredImage) + hdr.payload_bytes;
+            if (fsz <= 0 or @as(u64, @intCast(fsz)) != exp_sz) continue;
+            if (tiger.lseek(fd, @intCast(@sizeOf(FileHeader)), tiger.SEEK_SET) != @as(i64, @intCast(@sizeOf(FileHeader)))) continue;
 
             const tok_buf = tiger.alloc_host_zeroed(i32, hdr.seq_pos);
             if (!tiger.read_fd_exact(fd, std.mem.sliceAsBytes(tok_buf))) {
@@ -397,6 +404,9 @@ pub const PrefixStore = struct {
             self.ram_used_bytes += payload_owned.len;
         } else {
             tiger.free_host_slice(u8, payload_owned);
+            if (!sl.on_disk) {
+                self.clear_slot(dst_idx);
+            }
         }
     }
 

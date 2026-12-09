@@ -3,6 +3,8 @@
 const std = @import("std");
 const constants = @import("constants.zig");
 const engine_mod = @import("engine.zig");
+const lora_mod = @import("lora.zig");
+const prefix_store_mod = @import("prefix_store.zig");
 const server_mod = @import("server.zig");
 const tiger = @import("../tiger.zig");
 const tokenizer_mod = @import("tokenizer.zig");
@@ -556,4 +558,78 @@ test "ThinkGuard enforces thinking budget and catches repeating n-gram loops" {
     try std.testing.expect(triggered);
     try std.testing.expectEqual(engine_mod.ThinkCutReason.loop, g_loop.cut_reason);
     try std.testing.expect(step < 80); // triggers promptly on 4th repeat (<= 64 tokens)
+}
+
+test "lora adapter_config.json number parsing" {
+    const sample =
+        \\{
+        \\  "lora_alpha": 16,
+        \\  "lora_dropout": 0,
+        \\  "r": 8,
+        \\  "target_modules": ".*layers\\.39\\.self_attn\\.(q_proj|v_proj)$"
+        \\}
+    ;
+    try std.testing.expectEqual(@as(?f64, 8.0), lora_mod.parse_json_number(sample, "r"));
+    try std.testing.expectEqual(@as(?f64, 16.0), lora_mod.parse_json_number(sample, "lora_alpha"));
+    try std.testing.expectEqual(@as(?f64, null), lora_mod.parse_json_number(sample, "missing_key"));
+    try std.testing.expectEqual(@as(u64, 0), lora_mod.LoraAdapter.predict_vram_bytes(.{}));
+    try std.testing.expect(lora_mod.LoraAdapter.predict_vram_bytes(.{ .path = "/tmp/pi-lora" }) > 0);
+}
+
+test "parse_json_str handles invalid UTF-16 surrogate pairs without underflow" {
+    var out: [64]u8 = undefined;
+    var pos: usize = 0;
+    const n1 = tokenizer_mod.parse_json_str("\"\\uD800\\u0041\"", &pos, &out);
+    try std.testing.expect(n1 > 0);
+    // Valid surrogate pair U+1F600 = \uD83D\uDE00 -> 4-byte UTF-8 F0 9F 98 80
+    pos = 0;
+    const n2 = tokenizer_mod.parse_json_str("\"\\uD83D\\uDE00\"", &pos, &out);
+    try std.testing.expectEqualSlices(u8, "\xf0\x9f\x98\x80", out[0..n2]);
+}
+
+test "lora path resolution and rank>64 rejection" {
+    var st_buf: [1024]u8 = undefined;
+    var cfg_buf: [1024]u8 = undefined;
+    const p_dir = lora_mod.resolve_paths("/tmp/my-lora/", &st_buf, &cfg_buf).?;
+    try std.testing.expectEqualStrings("/tmp/my-lora/adapter_model.safetensors", std.mem.span(p_dir.st_z));
+    try std.testing.expectEqualStrings("/tmp/my-lora/adapter_config.json", std.mem.span(p_dir.cfg_z));
+
+    const p_file = lora_mod.resolve_paths("/tmp/my-lora/custom.safetensors", &st_buf, &cfg_buf).?;
+    try std.testing.expectEqualStrings("/tmp/my-lora/custom.safetensors", std.mem.span(p_file.st_z));
+    try std.testing.expectEqualStrings("/tmp/my-lora/adapter_config.json", std.mem.span(p_file.cfg_z));
+
+    const ok_cfg = lora_mod.parse_adapter_config("{\"r\": 8, \"lora_alpha\": 16}").?;
+    try std.testing.expectEqual(@as(u32, 8), ok_cfg.r);
+    try std.testing.expectEqual(@as(f32, 16.0), ok_cfg.alpha);
+    try std.testing.expectEqual(@as(?lora_mod.AdapterConfig, null), lora_mod.parse_adapter_config("{\"r\": 128, \"lora_alpha\": 16}"));
+    try std.testing.expectEqual(@as(?lora_mod.AdapterConfig, null), lora_mod.parse_adapter_config("{\"r\": 0, \"lora_alpha\": 16}"));
+    try std.testing.expectEqual(@as(?lora_mod.AdapterConfig, null), lora_mod.parse_adapter_config("{\"r\": 8.5, \"lora_alpha\": 16}"));
+}
+
+test "prefix_store rejects corrupt .q4kv headers safely" {
+    var dir_buf: [128]u8 = undefined;
+    const dir_s = std.fmt.bufPrint(&dir_buf, "/tmp/q4_ut_ps_{d}\x00", .{tiger.getpid()}) catch unreachable;
+    const dir_z: [*:0]const u8 = @ptrCast(dir_s.ptr);
+    _ = tiger.mkdir(dir_z, 0o755);
+
+    const fp: u64 = 0x123456789ABCDEF0;
+    var file_buf: [256]u8 = undefined;
+    const file_s = std.fmt.bufPrint(&file_buf, "/tmp/q4_ut_ps_{d}/q4_{x:0>16}_slot_00.q4kv\x00", .{ tiger.getpid(), fp }) catch unreachable;
+    const file_z: [*:0]const u8 = @ptrCast(file_s.ptr);
+
+    var bad_hdr: prefix_store_mod.FileHeader = .{
+        .fingerprint = fp,
+        .seq_pos = 99_999_999,
+        .payload_bytes = 4096,
+    };
+    const fd = tiger.open(file_z, tiger.O_WRONLY | tiger.O_CREAT | tiger.O_TRUNC, @as(u32, 0o644));
+    try std.testing.expect(fd >= 0);
+    _ = tiger.write_fd_exact(fd, std.mem.asBytes(&bad_hdr));
+    _ = tiger.close(fd);
+    defer _ = tiger.unlink(file_z);
+
+    var ps: prefix_store_mod.PrefixStore = .{};
+    ps.init(fp, 0, dir_s[0 .. dir_s.len - 1]);
+    defer ps.deinit();
+    try std.testing.expect(!ps.slots[0].used);
 }

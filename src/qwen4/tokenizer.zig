@@ -1152,8 +1152,14 @@ pub fn parse_json_str(s: []const u8, pos: *usize, out: []u8) usize {
                         pos.* += 4;
                         if (cp >= 0xD800 and cp <= 0xDBFF and pos.* + 6 <= s.len and s[pos.*] == '\\' and s[pos.* + 1] == 'u') {
                             const lo: u21 = (hex_val(s[pos.* + 2]) << 12) | (hex_val(s[pos.* + 3]) << 8) | (hex_val(s[pos.* + 4]) << 4) | hex_val(s[pos.* + 5]);
-                            pos.* += 6;
-                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            if (lo >= 0xDC00 and lo <= 0xDFFF) {
+                                pos.* += 6;
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            } else {
+                                cp = 0xFFFD;
+                            }
+                        } else if (cp >= 0xD800 and cp <= 0xDFFF) {
+                            cp = 0xFFFD;
                         }
                         var enc: [4]u8 = undefined;
                         if (std.unicode.utf8Encode(cp, &enc)) |n| {

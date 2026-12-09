@@ -37,9 +37,9 @@ A) DAILY DRIVER — 128K VRAM Q4 KV + NVFP4 + DFlash 2 + Prompt Lookup (Recommen
    vocab, confidence-gated adaptive {2, 7} verify width; falls back to native
    host-MoE MTP if checkpoint absent) + zero-VRAM Prompt Lookup, caches 3,095
    hottest experts across all 40 layers (327 dynamic Bank-A + 2,768 persistent
-   Bank-B seeded from the 6-domain routing prior), uses B=2048 disjoint-aliased
-   prefill + 64-slot ring-buffered PCIe MoE + Tensor Core QSA indexer/attention
-   (~1,141–1,193 tok/s prefill!), and enables the 2 GiB RAM PrefixStore (27x TTFT).
+   Bank-B seeded from the blended multi-domain routing prior), uses B=2048 disjoint-aliased
+   prefill + 64-slot ring-buffered PCIe MoE + Ada FP8 TC + Tensor Core QSA indexer/attention
+   (1,203–1,293 tok/s prefill!), and enables the 2 GiB RAM PrefixStore (27x TTFT).
 
    Stock Qwen4-35B-A3B (via launcher / SquidCtl):
      MODEL=qwen4 QWEN4_MODE=nvfp4 QWEN4_KV=q4 QWEN4_EFFORT=high \
@@ -170,8 +170,8 @@ CLI flags (`squid-qwen4 serve <packed_model_dir>`):
   --no-prefix-disk               Disable disk persistence for PrefixStore (RAM-only)
   --no-ple                       Disable 19 GiB NVMe PLE table (ablation/testing only)
   --temp <F> --top-p <F> --min-p <F> --top-k <N> --presence-penalty <F>
-                                 Default sampling parameters (Stock/DealignAI: 1.0 / 0.95 / 0.0 / 20 / 1.0;
-                                 presence_penalty=1.0 prevents thinking/repetition loops with 30 KiB VRAM bitset)
+                                 Sampling parameters (binary defaults: 0.0 in generate / 1.0 in serve, 0.95, 0.0, 20, 0.0;
+                                 launchers & SquidCtl pass presence_penalty=1.0 to prevent thinking/repetition loops with 30 KiB VRAM bitset)
   --max-think-tokens <N>         ThinkGuard thinking token cap before injecting `</think>`
                                  (0 = auto by effort: 2048 low / 12288 high / 24576 xhigh; -1 = unlimited)
   --no-think-loop-guard          Disable 12-token n-gram loop breaker inside `<think>`
@@ -224,10 +224,10 @@ Environment variables:
 
 1. ALWAYS use DFlash 2 (`--dflash2`, recommended) or Host-MoE MTP (`--mtp 1`) + Prompt Lookup (`--lookup`):
    - **DFlash 2 (`RadixArk/Qwen4-35B-A3B-Dflash2`, `--dflash2-mode nvfp4 --dflash2-vocab 98304`)** lifts
-     math & code decode to **`128–165 tok/s`** (`+37–77%` vs MTP 1, peak `174.9 tok/s`) and **`8K–64K` long-context decode to `139–140 tok/s`**
-     (`+72–80%` vs MTP 1), while costing only **`159 MiB` VRAM** (`3,095` cached experts) and using `242 MiB` LESS
+     math & code decode to **`147–196 tok/s`** (`+58–96%` vs MTP 1, peak `206 tok/s` w/ opt-in MoE-Spec) and **`8K–64K` long-context decode to `141.7–153.0 tok/s`**
+     (`+75–93%` vs MTP 1), while costing only **`159 MiB` VRAM** (`3,095` cached experts) and using `242 MiB` LESS
      host RAM than host-MoE MTP. Confidence-gated adaptive `{2, 7}` verification automatically protects open-ended
-     prose (`84.8+ tok/s`, `+68%` over fixed `K=7`) and stochastic sampling (`106–109 tok/s` on OBLITERATED).
+     prose (`84.8+ tok/s`, `+68%` over fixed `K=7`) and stochastic sampling (`101.4–112+ tok/s` on OBLITERATED).
    - **Host-MoE MTP (`--mtp 1 --mtp-vocab 98304`)** requires no extra download and still lifts unseen decode from
      `71.45` to `99.7–100.1 tok/s` (`+40%`) and `64K` decode to `78–81 tok/s`, with exact mathematically lossless output.
    - Both drafters work identically on BOTH `Qwen4-35B-A3B` and `Qwen4-35B-A3B OBLITERATED`.
@@ -264,7 +264,7 @@ Environment variables:
    - Default `0` (exact): `83/108` (`38/40` HumanEval @ `196.2 tok/s`, `45/68` MMLU-Pro).
    - Opt-in `12` (coding turbo): `83/108` (`39/40` HumanEval @ `206.3 tok/s`, `44/68` MMLU-Pro) — drops 15.7% uncached CPU groups.
    - Avoid `8` for hard knowledge tasks (`42/68` MMLU-Pro, `-4.4 pp`), though it pushes pure coding to `229 tok/s` (`38/40`).
-8. Vision defaults & tuning (`SQUID_VISION=1`, `SQUID_IMAGE_MAX_TOKENS=1600`):
+9. Vision defaults & tuning (`SQUID_VISION=1`, `SQUID_IMAGE_MAX_TOKENS=1600`):
    - Leave `SQUID_VISION=1` enabled: ViT weights (~855 MiB pinned RAM) load lazily only on the
      first image request and stream layer-by-layer through the prefill workspace (0 permanent VRAM).
    - Default `SQUID_IMAGE_MAX_TOKENS=1600` (~1.64 MP, ~1280x1280) gives sharp OCR & UI screenshots;
@@ -272,13 +272,13 @@ Environment variables:
      up to `2560` for dense full-page documents.
    - OpenAI clients send inline base64 `data:image/{png,jpeg,webp};base64,...` data URLs (up to
      64 images / 48 MiB decoded / 64 MP per request).
-9. Reclaiming disk space:
+10. Reclaiming disk space:
    The large safetensors shards inside `~/Work/models/qwen4-35b-a3b-nvfp4-hf/model-*.safetensors`
    (~43.6 GiB) are no longer needed once packed. Note that `config.json`, `generation_config.json`,
    `tokenizer_config.json`, `tiktoken.model`, and `tokenizer-compat/chat_template.jinja` are
    symlinked from that folder — either delete only `model-*.safetensors` or dereference those
    small metadata symlinks before removing the whole `-hf` directory.
-10. Anti-loop & decompilation best practices (`--presence-penalty 1.0`, `ThinkGuard`, `ghidra-decomp`):
+11. Anti-loop & decompilation best practices (`--presence-penalty 1.0`, `ThinkGuard`, `ghidra-decomp`):
    - Keep `QWEN4_PRESENCE_PENALTY=1.0` and default `preserve_thinking=false` (old user turns'
      `<think>` blocks are dropped while active tool-call turns still retain reasoning).
    - For binary decompilation in `pi`, select Preset 5 (**Decompile & Code Understanding**) in

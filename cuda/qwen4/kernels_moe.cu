@@ -30,6 +30,7 @@ moe_softmax_topk8_k(
     if (b >= B) return;
 
     float acc = logits_in[(size_t)b * NUM_EXPERTS + e];
+    if (!isfinite(acc)) acc = -1e30f;
 
     float lm = warp_max(acc);
     __shared__ float sm[8];
@@ -54,7 +55,7 @@ moe_softmax_topk8_k(
         float s = (lane < 8) ? sm[lane] : 0.0f;
         #pragma unroll
         for (int off = 4; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
-        if (lane == 0) gsum = 1.0f / s;
+        if (lane == 0) gsum = (s > 0.0f && isfinite(s)) ? (1.0f / s) : (1.0f / (float)NUM_EXPERTS);
     }
     __syncthreads();
 
@@ -77,7 +78,7 @@ moe_softmax_topk8_k(
         if (lane == 0) { sm[warp] = bv; si[warp] = bi; }
         __syncthreads();
         if (warp == 0) {
-            float wv = (lane < 8) ? sm[lane] : -2.0f;
+            float wv = (lane < 8) ? sm[lane] : -3.0f;
             int wi = (lane < 8) ? si[lane] : NUM_EXPERTS;
             #pragma unroll
             for (int off = 4; off > 0; off >>= 1) {
@@ -1333,6 +1334,10 @@ void q4_moe_router_topk8(
     const void* router_w_bf16, const void* x_f16, int32_t* topk_ids, float* topk_wts,
     int B, void* stream
 ) {
+    if (B <= 0 || B > 2048) {
+        fprintf(stderr, "[moe] q4_moe_router_topk8: B=%d out of range [1, 2048]\n", B);
+        return;
+    }
     if (!qwen4::g_router_logits_dev) {
         Q4_CUDA_CHECK(cudaMalloc(&qwen4::g_router_logits_dev, 2048 * qwen4::NUM_EXPERTS * sizeof(float)));
     }
@@ -1449,6 +1454,10 @@ void q4_moe_cpu_post(
     const int32_t* slot_map, Q4CpuMoeShared* sh_dev, uint32_t* seq_ctr_dev,
     uint32_t* live_counts_layer, int layer, int B, void* stream
 ) {
+    if (B <= 0 || B > Q4_CPU_MOE_MT_MAX) {
+        fprintf(stderr, "[moe] q4_moe_cpu_post: B=%d out of range [1, %d]\n", B, Q4_CPU_MOE_MT_MAX);
+        return;
+    }
     qwen4::moe_cpu_post_k<<<1, 256, 0, (cudaStream_t)stream>>>(
         reinterpret_cast<const __half*>(x_f16), topk_ids, topk_wts, slot_map,
         sh_dev, seq_ctr_dev, live_counts_layer, layer, B);
@@ -1494,6 +1503,10 @@ void q4_moe_prefill_staged(
     void* compute_stream,
     void* copy_stream
 ) {
+    if (B <= 0 || B > 2048) {
+        fprintf(stderr, "[moe] q4_moe_prefill_staged: B=%d out of range [1, 2048]\n", B);
+        return;
+    }
     cudaStream_t cs = (cudaStream_t)compute_stream;
     cudaStream_t ds = copy_stream ? (cudaStream_t)copy_stream : cs;
 
@@ -1617,6 +1630,18 @@ void q4_moe_prefill_staged(
     float* d_y_tmp = reinterpret_cast<float*>(ptr);
     ptr += ((size_t)B * qwen4::HIDDEN * 4 + 255) & ~size_t(255); // <= 16 MiB
 
+    const size_t expert_slot_bytes = qwen4::kW13CodeStride + qwen4::kW13ScaleStride +
+                                     qwen4::kW2CodeStride + qwen4::kW2ScaleStride;
+    size_t used = (size_t)(ptr - reinterpret_cast<uint8_t*>(stage_vram));
+    if (stage_bytes < used) {
+        fprintf(stderr, "[moe] q4_moe_prefill_staged: stage_bytes=%zu < required=%zu\n", stage_bytes, used);
+        std::exit(1);
+    }
+    size_t avail = stage_bytes - used;
+    int ring_n = (int)(avail / expert_slot_bytes);
+    if (ring_n > PF_MAX_RING) ring_n = PF_MAX_RING;
+    const bool can_stage = (n_host > 0) && is_on_host && (ring_n >= 2);
+
     Q4_CUDA_CHECK(cudaMemcpyAsync(d_tok_list, flat_tok, (size_t)running * 4, cudaMemcpyHostToDevice, cs));
     Q4_CUDA_CHECK(cudaMemcpyAsync(d_wt_list, flat_wt, (size_t)running * 4, cudaMemcpyHostToDevice, cs));
 
@@ -1661,14 +1686,6 @@ void q4_moe_prefill_staged(
         qwen4::moe_single_expert_down_add_k<<<gdn, 128, 0, cs>>>(
             w2c, w2s, h_es2[e], d_act, d_tok_list + off, d_wt_list + off, cnt, y_out_f32);
     };
-
-    const size_t expert_slot_bytes = qwen4::kW13CodeStride + qwen4::kW13ScaleStride +
-                                     qwen4::kW2CodeStride + qwen4::kW2ScaleStride;
-    size_t used = (size_t)(ptr - reinterpret_cast<uint8_t*>(stage_vram));
-    size_t avail = (stage_bytes > used) ? (stage_bytes - used) : 0;
-    int ring_n = (int)(avail / expert_slot_bytes);
-    if (ring_n > PF_MAX_RING) ring_n = PF_MAX_RING;
-    const bool can_stage = (n_host > 0) && is_on_host && (ring_n >= 2);
 
     if (can_stage && !g_pf_ev_copy[0]) {
         for (int i = 0; i < PF_MAX_RING; ++i) {

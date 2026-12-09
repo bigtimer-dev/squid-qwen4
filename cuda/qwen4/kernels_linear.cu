@@ -36,6 +36,15 @@ void* get_cublas_handle_for_stream(cudaStream_t stream) {
     return static_cast<void*>(get_cublas(stream));
 }
 
+#define Q4_CUBLAS_CHECK(call)                                                               \
+    do {                                                                                  \
+        cublasStatus_t st__ = (call);                                                     \
+        if (st__ != CUBLAS_STATUS_SUCCESS) {                                              \
+            fprintf(stderr, "cuBLAS error at %s:%d: %d\n", __FILE__, __LINE__, (int)st__); \
+            std::exit(1);                                                                 \
+        }                                                                                 \
+    } while (0)
+
 void cublas_gemm_f16_f32(
     const __half* w_f16, const __half* x_f16, float* y_f32,
     int M_rows, int N_batch, int K_cols, int ld_y, bool add_res, cudaStream_t s
@@ -43,7 +52,7 @@ void cublas_gemm_f16_f32(
     cublasHandle_t handle = get_cublas(s);
     const float alpha = 1.0f;
     const float beta = add_res ? 1.0f : 0.0f;
-    cublasGemmEx(
+    Q4_CUBLAS_CHECK(cublasGemmEx(
         handle,
         CUBLAS_OP_T, CUBLAS_OP_N,
         M_rows, N_batch, K_cols,
@@ -52,7 +61,7 @@ void cublas_gemm_f16_f32(
         x_f16, CUDA_R_16F, K_cols,
         &beta,
         y_f32, CUDA_R_32F, ld_y,
-        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
 
 namespace {
@@ -217,38 +226,43 @@ linear_nvfp4_k(
     int r_in_blk = (TPR == 32) ? (threadIdx.x >> 5) : (threadIdx.x >> 4);
     int lane = threadIdx.x & (TPR - 1);
     int row = blockIdx.x * ROWS_PER_BLK + r_in_blk;
-    if (row >= N) return;
-
-    const uint2* w_row = reinterpret_cast<const uint2*>(w_data + (size_t)row * (K >> 1));
-    const uint8_t* s_row = w_scales + (size_t)row * (K >> 4);
-    int n_blocks16 = K >> 4;
+    const bool valid_row = (row < N);
+    if constexpr (TPR == 32) {
+        if (!valid_row) return;
+    }
 
     float acc[B_CONST];
     #pragma unroll
     for (int b = 0; b < B_CONST; ++b) acc[b] = 0.0f;
 
-    for (int blk = lane; blk < n_blocks16; blk += TPR) {
-        uint2 w8 = __ldg(w_row + blk);
-        float sc = cvt_e4m3_to_float(__ldg(s_row + blk));
-        __half2 wh[8];
-        cvt_e2m1x8_to_half2x4(w8.x, wh[0], wh[1], wh[2], wh[3]);
-        cvt_e2m1x8_to_half2x4(w8.y, wh[4], wh[5], wh[6], wh[7]);
-        int koff = blk << 4;
-        #pragma unroll
-        for (int b = 0; b < B_CONST; ++b) {
-            const uint4* x4 = reinterpret_cast<const uint4*>(x_h + (size_t)b * K + koff);
-            uint4 xv0 = __ldg(x4);
-            uint4 xv1 = __ldg(x4 + 1);
-            const __half2* xb0 = reinterpret_cast<const __half2*>(&xv0);
-            const __half2* xb1 = reinterpret_cast<const __half2*>(&xv1);
-            acc[b] = fmaf(dot_half2x8_hfma2(wh, xb0, xb1), sc, acc[b]);
+    if (valid_row) {
+        const uint2* w_row = reinterpret_cast<const uint2*>(w_data + (size_t)row * (K >> 1));
+        const uint8_t* s_row = w_scales + (size_t)row * (K >> 4);
+        int n_blocks16 = K >> 4;
+
+        for (int blk = lane; blk < n_blocks16; blk += TPR) {
+            uint2 w8 = __ldg(w_row + blk);
+            float sc = cvt_e4m3_to_float(__ldg(s_row + blk));
+            __half2 wh[8];
+            cvt_e2m1x8_to_half2x4(w8.x, wh[0], wh[1], wh[2], wh[3]);
+            cvt_e2m1x8_to_half2x4(w8.y, wh[4], wh[5], wh[6], wh[7]);
+            int koff = blk << 4;
+            #pragma unroll
+            for (int b = 0; b < B_CONST; ++b) {
+                const uint4* x4 = reinterpret_cast<const uint4*>(x_h + (size_t)b * K + koff);
+                uint4 xv0 = __ldg(x4);
+                uint4 xv1 = __ldg(x4 + 1);
+                const __half2* xb0 = reinterpret_cast<const __half2*>(&xv0);
+                const __half2* xb1 = reinterpret_cast<const __half2*>(&xv1);
+                acc[b] = fmaf(dot_half2x8_hfma2(wh, xb0, xb1), sc, acc[b]);
+            }
         }
     }
 
     #pragma unroll
     for (int b = 0; b < B_CONST; ++b) {
         float s = ((TPR == 32) ? warp_sum(acc[b]) : half_warp_sum(acc[b])) * global_scale;
-        if (lane == 0) {
+        if (valid_row && lane == 0) {
             if constexpr (ADD_RES) y[(size_t)b * N + row] += s;
             else                   y[(size_t)b * N + row] = s;
         }
@@ -379,36 +393,38 @@ linear_bf16_split_k(
     const int r_local = warp / WARPS_PER_ROW;
     const int k_split = warp % WARPS_PER_ROW;
     const int row = blockIdx.x * ROWS_PER_CTA + r_local;
-    if (row >= N) return;
-
-    const uint4* w_row = reinterpret_cast<const uint4*>(w_data + (size_t)row * K);
-    const int n_vec8 = K >> 3;
-    const int stride = WARPS_PER_ROW * 32;
+    const bool valid_row = (row < N);
 
     float acc[B_CONST];
     #pragma unroll
     for (int b = 0; b < B_CONST; ++b) acc[b] = 0.0f;
 
-    for (int v = k_split * 32 + lane; v < n_vec8; v += stride) {
-        uint4 wv = __ldg(w_row + v);
-        const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
-        float2 wf0 = __bfloat1622float2(wb[0]);
-        float2 wf1 = __bfloat1622float2(wb[1]);
-        float2 wf2 = __bfloat1622float2(wb[2]);
-        float2 wf3 = __bfloat1622float2(wb[3]);
-        int koff = v << 3;
-        #pragma unroll
-        for (int b = 0; b < B_CONST; ++b) {
-            uint4 xv = __ldg(reinterpret_cast<const uint4*>(x_h + (size_t)b * K + koff));
-            const __half2* xb = reinterpret_cast<const __half2*>(&xv);
-            float2 xf0 = __half22float2(xb[0]);
-            float2 xf1 = __half22float2(xb[1]);
-            float2 xf2 = __half22float2(xb[2]);
-            float2 xf3 = __half22float2(xb[3]);
-            acc[b] = fmaf(wf0.x, xf0.x, fmaf(wf0.y, xf0.y, acc[b]));
-            acc[b] = fmaf(wf1.x, xf1.x, fmaf(wf1.y, xf1.y, acc[b]));
-            acc[b] = fmaf(wf2.x, xf2.x, fmaf(wf2.y, xf2.y, acc[b]));
-            acc[b] = fmaf(wf3.x, xf3.x, fmaf(wf3.y, xf3.y, acc[b]));
+    if (valid_row) {
+        const uint4* w_row = reinterpret_cast<const uint4*>(w_data + (size_t)row * K);
+        const int n_vec8 = K >> 3;
+        const int stride = WARPS_PER_ROW * 32;
+
+        for (int v = k_split * 32 + lane; v < n_vec8; v += stride) {
+            uint4 wv = __ldg(w_row + v);
+            const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            float2 wf0 = __bfloat1622float2(wb[0]);
+            float2 wf1 = __bfloat1622float2(wb[1]);
+            float2 wf2 = __bfloat1622float2(wb[2]);
+            float2 wf3 = __bfloat1622float2(wb[3]);
+            int koff = v << 3;
+            #pragma unroll
+            for (int b = 0; b < B_CONST; ++b) {
+                uint4 xv = __ldg(reinterpret_cast<const uint4*>(x_h + (size_t)b * K + koff));
+                const __half2* xb = reinterpret_cast<const __half2*>(&xv);
+                float2 xf0 = __half22float2(xb[0]);
+                float2 xf1 = __half22float2(xb[1]);
+                float2 xf2 = __half22float2(xb[2]);
+                float2 xf3 = __half22float2(xb[3]);
+                acc[b] = fmaf(wf0.x, xf0.x, fmaf(wf0.y, xf0.y, acc[b]));
+                acc[b] = fmaf(wf1.x, xf1.x, fmaf(wf1.y, xf1.y, acc[b]));
+                acc[b] = fmaf(wf2.x, xf2.x, fmaf(wf2.y, xf2.y, acc[b]));
+                acc[b] = fmaf(wf3.x, xf3.x, fmaf(wf3.y, xf3.y, acc[b]));
+            }
         }
     }
 
@@ -420,7 +436,7 @@ linear_bf16_split_k(
     }
     __syncthreads();
 
-    if (k_split == 0 && lane < B_CONST) {
+    if (valid_row && k_split == 0 && lane < B_CONST) {
         int b = lane;
         float s = sm[r_local][b][0];
         #pragma unroll
@@ -1371,6 +1387,17 @@ float q4_pack_bf16_to_nvfp4(const void* src_bf16, void* dst_u8, uint8_t* dst_sca
     return global_scale;
 }
 
+void q4_pack_bf16_to_nvfp4_with_scale(
+    const void* src_bf16, void* dst_u8, uint8_t* dst_scales, int rows, int cols, float global_scale
+) {
+    if (rows <= 0 || cols <= 0) return;
+    size_t n_blocks = (size_t)rows * (cols / 16);
+    qwen4::quant_bf16_to_nvfp4_k<<<(int)((n_blocks + 255) / 256), 256>>>(
+        reinterpret_cast<const __nv_bfloat16*>(src_bf16),
+        reinterpret_cast<uint8_t*>(dst_u8), dst_scales, rows, cols, global_scale);
+    Q4_CUDA_CHECK(cudaGetLastError());
+}
+
 void q4_convert_bf16_to_f32(const void* src_bf16, float* dst_f32, int n, void* stream) {
     qwen4::bf16_to_f32_k<<<(n + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(src_bf16), dst_f32, n);
@@ -1398,6 +1425,7 @@ void q4_linear_forward(
     const qwen4::LinearWeight* w, const void* x_f16, float* y_f32,
     void* scratch_f16, int B, int add_residual, void* stream
 ) {
+    if (B <= 0) return;
     cudaStream_t s = (cudaStream_t)stream;
     const __half* xh = reinterpret_cast<const __half*>(x_f16);
     if (B <= 8) {
@@ -1484,7 +1512,7 @@ void q4_linear_forward(
                 reinterpret_cast<const __nv_bfloat16*>(w->data), w_f16, nt, K, r0);
         }
 
-        cublasGemmEx(
+        Q4_CUBLAS_CHECK(cublasGemmEx(
             handle,
             CUBLAS_OP_T, CUBLAS_OP_N,
             nt, B, K,
@@ -1493,7 +1521,7 @@ void q4_linear_forward(
             xh, CUDA_R_16F, K,
             &beta,
             y_f32 + r0, CUDA_R_32F, N,
-            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
 }
 
@@ -1611,6 +1639,7 @@ void q4_sample_logits(
     const float* logits, const qwen4::SampleConfig* cfg_dev, int32_t* out_tokens,
     int B, int vocab_size, void* stream
 ) {
+    if (B <= 0 || B > 8) return;
     cudaStream_t s = (cudaStream_t)stream;
     if (!qwen4::g_sample_pool_v) {
         size_t n = (size_t)8 * qwen4::SAMPLE_CTAS * qwen4::SAMPLE_PER_CTA;
@@ -1622,6 +1651,96 @@ void q4_sample_logits(
         logits, cfg_dev, qwen4::g_sample_pool_v, qwen4::g_sample_pool_i, vocab_size);
     qwen4::sample_vocab_stage2_k<<<B, 256, 0, s>>>(
         qwen4::g_sample_pool_v, qwen4::g_sample_pool_i, cfg_dev, out_tokens);
+}
+
+} // extern "C"
+
+namespace qwen4 {
+
+__global__ void lora_proj_a_k(
+    const float* __restrict__ a_f32,   // [R, K]
+    const __half* __restrict__ x_f16,  // [B, K]
+    float* __restrict__ tmp_f32,       // [B, R]
+    int K, int R, float scale
+) {
+    const int r = blockIdx.x;
+    const int b = blockIdx.y;
+    const int tid = threadIdx.x;
+    const float* a_row = a_f32 + (size_t)r * K;
+    const __half* x_row = x_f16 + (size_t)b * K;
+
+    float acc = 0.0f;
+    for (int k = tid; k < K; k += 256) {
+        acc = fmaf(a_row[k], __half2float(x_row[k]), acc);
+    }
+
+    // Warp reduction
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    __shared__ float warp_sums[8];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) warp_sums[warp] = acc;
+    __syncthreads();
+
+    if (warp == 0) {
+        float v = (lane < 8) ? warp_sums[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        }
+        if (lane == 0) {
+            tmp_f32[(size_t)b * R + r] = v * scale;
+        }
+    }
+}
+
+__global__ void lora_proj_b_add_k(
+    const float* __restrict__ b_f32,   // [N, R]
+    const float* __restrict__ tmp_f32, // [B, R]
+    float* __restrict__ y_f32,         // [B, N]
+    int N, int R
+) {
+    const int n = blockIdx.x * 256 + threadIdx.x;
+    const int b = blockIdx.y;
+
+    __shared__ float s_tmp[64];
+    if (threadIdx.x < R) {
+        s_tmp[threadIdx.x] = tmp_f32[(size_t)b * R + threadIdx.x];
+    }
+    __syncthreads();
+
+    if (n >= N) return;
+    const float* b_row = b_f32 + (size_t)n * R;
+    float acc = 0.0f;
+    #pragma unroll 4
+    for (int r = 0; r < R; ++r) {
+        acc = fmaf(b_row[r], s_tmp[r], acc);
+    }
+    y_f32[(size_t)b * N + n] += acc;
+}
+
+} // namespace qwen4
+
+extern "C" {
+
+void q4_lora_add(
+    const float* a_f32, const float* b_f32, const void* x_f16,
+    float* tmp_f32, float* y_f32,
+    int N, int K, int R, int B, float scale, void* stream
+) {
+    if (B <= 0 || R <= 0 || N <= 0 || K <= 0 || scale == 0.0f) return;
+    if (R > 64 || B > 65535) {
+        fprintf(stderr, "[lora] error: q4_lora_add out of range (R=%d max 64, B=%d max 65535)\n", R, B);
+        return;
+    }
+    cudaStream_t s = (cudaStream_t)stream;
+    dim3 g_a(R, B);
+    qwen4::lora_proj_a_k<<<g_a, 256, 0, s>>>(
+        a_f32, reinterpret_cast<const __half*>(x_f16), tmp_f32, K, R, scale);
+    dim3 g_b((N + 255) / 256, B);
+    qwen4::lora_proj_b_add_k<<<g_b, 256, 0, s>>>(
+        b_f32, tmp_f32, y_f32, N, R);
 }
 
 } // extern "C"

@@ -211,6 +211,7 @@ pub extern "c" fn q4_cuda_graph_exec_destroy(exec: *anyopaque) i32;
 // ---- Packers ----
 pub extern "c" fn q4_pack_bf16_to_fp8(src_bf16: *const anyopaque, dst_fp8: *anyopaque, dst_row_scales: [*]f32, rows: i32, cols: i32) void;
 pub extern "c" fn q4_pack_bf16_to_nvfp4(src_bf16: *const anyopaque, dst_u8: *anyopaque, dst_scales: [*]u8, d_amax: *f32, rows: i32, cols: i32) f32;
+pub extern "c" fn q4_pack_bf16_to_nvfp4_with_scale(src_bf16: *const anyopaque, dst_u8: *anyopaque, dst_scales: [*]u8, rows: i32, cols: i32, global_scale: f32) void;
 pub extern "c" fn q4_convert_bf16_to_f32(src_bf16: *const anyopaque, dst_f32: [*]f32, n: i32, stream: ?*anyopaque) void;
 
 // ---- Forward Kernels ----
@@ -221,6 +222,7 @@ pub extern "c" fn q4_linear_forward(w: *const CLinearWeight, x_f16: *const anyop
 pub extern "c" fn q4_linear_forward_pair(w0: *const CLinearWeight, y0_f32: [*]f32, w1: *const CLinearWeight, y1_f32: [*]f32, x_f16: *const anyopaque, scratch_f16: ?*anyopaque, B: i32, stream: ?*anyopaque) void;
 pub extern "c" fn q4_linear_forward_triple(w0: *const CLinearWeight, y0_f32: [*]f32, w1: *const CLinearWeight, y1_f32: [*]f32, w2: *const CLinearWeight, y2_f32: [*]f32, x_f16: *const anyopaque, scratch_f16: ?*anyopaque, B: i32, stream: ?*anyopaque) void;
 pub extern "c" fn q4_linear_bf16_raw(w_bf16: *const anyopaque, x_f16: *const anyopaque, y_f32: [*]f32, N: i32, K: i32, B: i32, add_residual: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_lora_add(a_f32: [*]const f32, b_f32: [*]const f32, x_f16: *const anyopaque, tmp_f32: [*]f32, y_f32: [*]f32, N: i32, K: i32, R: i32, B: i32, scale: f32, stream: ?*anyopaque) void;
 pub extern "c" fn q4_sample_logits(logits: [*]const f32, cfg_dev: ?*const CSampleConfig, out_tokens: [*]i32, B: i32, vocab_size: i32, stream: ?*anyopaque) void;
 
 pub extern "c" fn q4_hc_pre_mix(

@@ -180,6 +180,11 @@ static inline void get_expert_ptrs(
         *es2 = ov->es2;
     } else {
         const LayerBank* lb = &g_layers[layer];
+        if (!lb->w13_codes || !lb->w13_scales || !lb->es13_pair || !lb->w2_codes || !lb->w2_scales || !lb->es2) {
+            *w13_c = NULL; *w13_s = NULL; *es_g = 0.f; *es_u = 0.f;
+            *w2_c = NULL; *w2_s = NULL; *es2 = 0.f;
+            return;
+        }
         *w13_c = lb->w13_codes + (size_t)e * kW13CodeStride;
         *w13_s = lb->w13_scales + (size_t)e * kW13ScaleStride;
         *es_g = lb->es13_pair[2 * e + 0];
@@ -206,8 +211,17 @@ typedef struct {
 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq")))
 static inline void quant_block_v_i16(int16_t* q16, float (*sv_out)[16], int b, __m512 x) {
     const float m = _mm512_reduce_max_ps(_mm512_abs_ps(x));
-    int e = 0;
-    if (m > 0.f) e = (int)_mm_cvtss_f32(_mm_getexp_ss(_mm_setzero_ps(), _mm_set_ss(m)));
+    const int q = b >> 2, o = 64 * q + 8 * (b & 3);
+    if (!isfinite(m) || m < 0x1p-100f) {
+        __m128i z = _mm_setzero_si128();
+        _mm_storeu_si128((__m128i*)(q16 + o), z);
+        _mm_storeu_si128((__m128i*)(q16 + o + 32), z);
+        _mm_storeu_ps(&sv_out[q][4 * (b & 3)], _mm_setzero_ps());
+        return;
+    }
+    int e = (int)_mm_cvtss_f32(_mm_getexp_ss(_mm_setzero_ps(), _mm_set_ss(m)));
+    if (e < -100) e = -100;
+    if (e > 22) e = 22;
     uint32_t fb = (uint32_t)(127 + 14 - e) << 23;
     uint32_t svb = (uint32_t)(127 + e + 105) << 23;
     float f, sv;
@@ -218,7 +232,6 @@ static inline void quant_block_v_i16(int16_t* q16, float (*sv_out)[16], int b, _
     v = _mm512_max_epi32(_mm512_min_epi32(v, _mm512_set1_epi32(32767)), _mm512_set1_epi32(-32767));
     const __m256i deint = _mm256_setr_epi16(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
     const __m256i vq = _mm256_permutexvar_epi16(deint, _mm512_cvtepi32_epi16(v));
-    const int q = b >> 2, o = 64 * q + 8 * (b & 3);
     _mm_storeu_si128((__m128i*)(q16 + o), _mm256_castsi256_si128(vq));
     _mm_storeu_si128((__m128i*)(q16 + o + 32), _mm256_extracti128_si256(vq, 1));
     _mm_storeu_ps(&sv_out[q][4 * (b & 3)], _mm_set1_ps(sv));
@@ -311,6 +324,7 @@ void q4_cpu_moe_reference(int layer, const uint16_t* x16, const int32_t* ids, co
         const uint8_t *w13_c, *w13_s, *w2_c, *w2_s;
         float es_g, es_u, es2;
         get_expert_ptrs(layer, e, &w13_c, &w13_s, &es_g, &es_u, &w2_c, &w2_s, &es2);
+        if (!w13_c || !w2_c) continue;
         for (int r = 0; r < INTER; ++r) {
             float g = row_dot_scalar(w13_c + (size_t)r * (HIDDEN / 2), w13_s + (size_t)r * (HIDDEN / 16), x, HIDDEN) * es_g;
             int ru = r + INTER;
@@ -692,6 +706,8 @@ static uint64_t mono_ns(void) {
 
 static void pin_thread(int cpu) {
     if (cpu < 0) return;
+    long n_onln = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n_onln <= 0 || cpu >= n_onln) return;
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
@@ -700,7 +716,8 @@ static void pin_thread(int cpu) {
 
 static void* keepalive_loop(void* unused) {
     (void)unused;
-    pin_thread(15); // Keep FCLK keepalive off CPUs 0..7!
+    long n_onln = sysconf(_SC_NPROCESSORS_ONLN);
+    pin_thread(n_onln > 15 ? 15 : (n_onln > 8 ? (int)(n_onln - 1) : -1)); // Keep FCLK keepalive off CPUs 0..7!
     const size_t sz = 64 * 1024 * 1024;
     uint8_t* buf = (uint8_t*)aligned_alloc(64, sz);
     if (!buf) return NULL;
@@ -750,6 +767,10 @@ static void worker_exec(int tid) {
         const uint8_t *w13_c, *w13_s, *w2_c, *w2_s;
         float es_g, es_u, es2;
         get_expert_ptrs(layer, job.expert, &w13_c, &w13_s, &es_g, &es_u, &w2_c, &w2_s, &es2);
+        if (!w13_c || !w2_c) {
+            memset(g_y_partial[tid][0], 0, HIDDEN * sizeof(float));
+            return;
+        }
         float local_act[INTER] __attribute__((aligned(64)));
         AQ512 local_aq __attribute__((aligned(64)));
         compute_expert_up_i16(w13_c, w13_s, es_g, es_u, &g_xq[0], local_act, 0, INTER);
@@ -771,6 +792,7 @@ static void worker_exec(int tid) {
         const uint8_t *w13_c, *w13_s, *w2_c, *w2_s;
         float es_g, es_u, es2;
         get_expert_ptrs(layer, grp->expert, &w13_c, &w13_s, &es_g, &es_u, &w2_c, &w2_s, &es2);
+        if (!w13_c) continue;
         if (g_have_vnni) {
             if (grp->n_toks == 1) {
                 compute_expert_up_i16(w13_c, w13_s, es_g, es_u, &g_xq[grp->toks[0]], g_act[grp->job_idx[0]], r0, r0 + UP_TILE);
@@ -831,6 +853,7 @@ static void worker_exec(int tid) {
         const uint8_t *w13_c, *w13_s, *w2_c, *w2_s;
         float es_g, es_u, es2;
         get_expert_ptrs(layer, grp->expert, &w13_c, &w13_s, &es_g, &es_u, &w2_c, &w2_s, &es2);
+        if (!w2_c) continue;
         if (g_have_vnni) {
             if (grp->n_toks == 1) {
                 compute_expert_down_i16(w2_c, w2_s, grp->weights[0] * es2, &g_aq[grp->job_idx[0]], g_y_partial[tid][grp->toks[0]], r0, r0 + DOWN_TILE);
@@ -881,16 +904,16 @@ static void* worker_loop(void* argp) {
         while (!atomic_load_explicit(&g_stop, memory_order_relaxed)) {
             uint32_t g;
             int spins = 0;
-            while ((g = atomic_load_explicit(&g_gen, memory_order_acquire)) == seen) {
+            while ((g = atomic_load_explicit(&g_gen, memory_order_seq_cst)) == seen) {
                 if (atomic_load_explicit(&g_stop, memory_order_relaxed)) return NULL;
                 if (++spins > 500000) {
                     pthread_mutex_lock(&g_wake_mu);
-                    atomic_fetch_add_explicit(&g_workers_asleep, 1, memory_order_release);
-                    if (atomic_load_explicit(&g_gen, memory_order_acquire) == seen &&
+                    atomic_fetch_add_explicit(&g_workers_asleep, 1, memory_order_seq_cst);
+                    if (atomic_load_explicit(&g_gen, memory_order_seq_cst) == seen &&
                         !atomic_load_explicit(&g_stop, memory_order_relaxed)) {
                         pthread_cond_wait(&g_wake_cv, &g_wake_mu);
                     }
-                    atomic_fetch_sub_explicit(&g_workers_asleep, 1, memory_order_release);
+                    atomic_fetch_sub_explicit(&g_workers_asleep, 1, memory_order_seq_cst);
                     pthread_mutex_unlock(&g_wake_mu);
                     spins = 0;
                 } else {
@@ -935,8 +958,11 @@ static void* worker_loop(void* argp) {
 
         g_cur_layer = (int)g_sh->layer;
         int n_jobs = 0;
-        if (g_sh->mode == Q4_CPU_MOE_MODE_MULTI) {
+        if (g_cur_layer < 0 || g_cur_layer >= MAX_LAYERS) {
+            g_cur_n_tok = 0;
+        } else if (g_sh->mode == Q4_CPU_MOE_MODE_MULTI) {
             int nt = (int)g_sh->n_tok;
+            if (nt < 0) nt = 0;
             if (nt > Q4_CPU_MOE_MT_MAX) nt = Q4_CPU_MOE_MT_MAX;
             g_cur_n_tok = nt;
             for (int t = 0; t < nt; ++t) {
@@ -1050,8 +1076,8 @@ static void* worker_loop(void* argp) {
 
             // Wake workers (zero-mutex fast path when workers are already spinning!)
             uint32_t next_g = atomic_load_explicit(&g_gen, memory_order_relaxed) + 1;
-            atomic_store_explicit(&g_gen, next_g, memory_order_release);
-            if (atomic_load_explicit(&g_workers_asleep, memory_order_acquire) > 0) {
+            atomic_store_explicit(&g_gen, next_g, memory_order_seq_cst);
+            if (atomic_load_explicit(&g_workers_asleep, memory_order_seq_cst) > 0) {
                 pthread_mutex_lock(&g_wake_mu);
                 pthread_cond_broadcast(&g_wake_cv);
                 pthread_mutex_unlock(&g_wake_mu);
@@ -1124,6 +1150,9 @@ int q4_cpu_moe_start(Q4CpuMoeShared* shared_host, int n_threads, const int* cpus
     }
     for (int i = 0; i < n_threads; ++i) {
         if (pthread_create(&g_threads[i], NULL, worker_loop, (void*)(intptr_t)i) != 0) {
+            g_n_threads = i;
+            if (i > 0) q4_cpu_moe_stop();
+            g_n_threads = 0;
             return -2;
         }
     }

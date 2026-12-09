@@ -116,9 +116,9 @@ fn read_tensor_f32(sf: *const sf_mod.SafetensorsFile, name: []const u8, dst: []f
         },
         .bf16 => {
             tiger.assert(raw.len == dst.len * 2);
-            const src_u16: [*]const u16 = @ptrCast(@alignCast(raw.ptr));
             for (dst, 0..) |*out, idx| {
-                out.* = bf16_to_f32(src_u16[idx]);
+                const bits: u16 = std.mem.readInt(u16, raw[idx * 2 ..][0..2], .little);
+                out.* = bf16_to_f32(bits);
             }
         },
         else => {

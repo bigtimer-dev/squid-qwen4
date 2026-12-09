@@ -68,7 +68,9 @@ depth_attn_fused_k(
             if (lane == 0) sm_red[0] = tot;
         }
         __syncthreads();
-        return sm_red[0];
+        float res = sm_red[0];
+        __syncthreads();
+        return res;
     };
 
     const size_t stream_off = (size_t)b * HC_DIM + (size_t)h * HIDDEN;
@@ -304,7 +306,11 @@ void launch_fp32_linear(const float* W, const float* X, float* Y, int M, int K, 
     if (B > 8) {
         cublasHandle_t h = static_cast<cublasHandle_t>(get_cublas_handle_for_stream(s));
         const float alpha = 1.0f, beta = 0.0f;
-        cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, M, B, K, &alpha, W, K, X, K, &beta, Y, M);
+        cublasStatus_t st = cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, M, B, K, &alpha, W, K, X, K, &beta, Y, M);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            fprintf(stderr, "cuBLAS error at %s:%d: %d\n", __FILE__, __LINE__, (int)st);
+            std::exit(1);
+        }
         return;
     }
     if (K == 128) {
@@ -341,12 +347,12 @@ void launch_fp32_linear(const float* W, const float* X, float* Y, int M, int K, 
 // Safe when out_hc aliases ref_hc!
 __global__ void __launch_bounds__(256)
 bridge_combine_rms_match_k(
-    const float* __restrict__ ref_hc,
+    const float* ref_hc,
     const float* __restrict__ s_tilde,
     const float* __restrict__ delta4,
     const float* __restrict__ g1, // g_open_eff or g_state_eff [4, 2048]
     const float* __restrict__ g2, // g_mix_eff or gamma_eff [4, 2048]
-    float* __restrict__ out_hc,
+    float* out_hc,
     int B
 ) {
     const int h = blockIdx.x;
@@ -417,10 +423,10 @@ bridge_combine_rms_match_k(
 //   out = extrap * (rms(final) / rms(extrap))
 __global__ void __launch_bounds__(256)
 loop_cd_hidden_k(
-    const float* __restrict__ final_hc,
+    const float* final_hc,
     const float* __restrict__ ref_hc,
     float omega,
-    float* __restrict__ out_hc,
+    float* out_hc,
     int B
 ) {
     const int h = blockIdx.x;
@@ -687,8 +693,14 @@ void q4_loop4hc_cd_hidden(
     int B,
     void* stream
 ) {
-    if (B <= 0 || omega == 0.0f) return;
+    if (B <= 0) return;
     cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (omega == 0.0f) {
+        if (out_hc != final_hc) {
+            Q4_CUDA_CHECK(cudaMemcpyAsync(out_hc, final_hc, (size_t)B * qwen4::HC_DIM * sizeof(float), cudaMemcpyDeviceToDevice, s));
+        }
+        return;
+    }
     dim3 grid(qwen4::HC_COUNT, B);
     qwen4::loop_cd_hidden_k<<<grid, 256, 0, s>>>(final_hc, ref_hc, omega, out_hc, B);
 }

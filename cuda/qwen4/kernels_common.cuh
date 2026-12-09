@@ -134,6 +134,7 @@ __device__ __forceinline__ float softplus_f32(float x) {
 
 // Clamp to finite FP16 range [-65504, 65504] so outlier activations can never turn into +/-Inf -> NaN!
 __device__ __forceinline__ __half f32_to_f16_safe(float v) {
+    if (isnan(v)) return __float2half(0.0f);
     return __float2half(fmaxf(-65504.0f, fminf(65504.0f, v)));
 }
 

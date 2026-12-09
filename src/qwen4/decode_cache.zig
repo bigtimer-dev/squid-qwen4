@@ -463,9 +463,7 @@ pub const DecodeCache = struct {
         if (fd < 0) return;
         defer _ = tiger.close(fd);
         var raw: [constants.layer_count * constants.expert_count]u64 = undefined;
-        const need = @sizeOf(@TypeOf(raw));
-        const got = tiger.read(fd, @ptrCast(&raw), need);
-        if (got != need) return;
+        if (!tiger.read_fd_exact(fd, std.mem.asBytes(&raw))) return;
         var l: u32 = 0;
         while (l < constants.layer_count) : (l += 1) {
             var sum: f64 = 0.0;

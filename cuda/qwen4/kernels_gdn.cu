@@ -12,8 +12,8 @@ namespace {
 __global__ void gdn_conv1d_silu_k(
     const float* __restrict__ qkv_in,        // [B, 8192]
     const __nv_bfloat16* __restrict__ w,     // [8192, 4]
-    const float* __restrict__ conv_state_in, // [3, 8192]
-    float* __restrict__ conv_state_out,      // [3, 8192] (may alias conv_state_in)
+    const float* conv_state_in,              // [3, 8192]
+    float* conv_state_out,                   // [3, 8192] (may alias conv_state_in)
     float* __restrict__ qkv_out,             // [B, 8192]
     int B
 ) {
@@ -100,8 +100,8 @@ gdn_register_recurrent_k(
     const float* __restrict__ qkv_conv,   // [B, 8192]: Q[16,128] | K[16,128] | V[32,128]
     const float* __restrict__ g_in,       // [B, 32]
     const float* __restrict__ beta_in,    // [B, 32]
-    const float* __restrict__ ssm_in,     // [32, 128, 128] FP32
-    float* __restrict__ ssm_out,          // [32, 128, 128] FP32 (may alias ssm_in)
+    const float* ssm_in,                  // [32, 128, 128] FP32
+    float* ssm_out,                       // [32, 128, 128] FP32 (may alias ssm_in)
     float* __restrict__ core_out,         // [B, 4096] FP32 (nullable for state-only replay!)
     int B
 ) {

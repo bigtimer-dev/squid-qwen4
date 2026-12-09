@@ -39,7 +39,7 @@ A high-performance, zero-dependency Zig + CUDA + AVX-512 VNNI inference engine b
 
 ## Measured Benchmarks (RTX 4060 Laptop 8 GB + Ryzen 9 8945HS)
 
-Default configuration: `--mode nvfp4 --kv q4 --ctx 131072 --dflash2 ~/Work/models/qwen4-35b-a3b-dflash2 --dflash2-mode nvfp4 --dflash2-vocab 98304 --lookup` (or `--mtp 1 --mtp-vocab 98304 --lookup` fallback), `SQUID_QWEN4_VRAM_LAYERS=0` (`3,095` cached experts w/ DFlash 2 or `3,129` w/ MTP, `126 MiB` free VRAM, `~19–20 s` warm load).
+Default configuration: `--mode nvfp4 --kv q4 --ctx 131072 --dflash2 ~/Work/models/qwen4-35b-a3b-dflash2 --dflash2-mode nvfp4 --dflash2-vocab 98304 --lookup` (or `--mtp 1 --mtp-vocab 98304 --lookup` fallback), `SQUID_QWEN4_VRAM_LAYERS=0` (`3,095` cached experts w/ DFlash 2 or `3,129` w/ MTP, `126 MiB` free VRAM, `~12.1 s` nocow cold load).
 
 ### Short-Context Decode (DFlash 2 vs Host-MoE MTP vs No-Spec)
 | Workload | Decode Speed | Notes |
@@ -84,11 +84,11 @@ Default configuration: `--mode nvfp4 --kv q4 --ctx 131072 --dflash2 ~/Work/model
 
 ### 1. Build (Zig 0.17+ & CUDA Toolkit)
 ```bash
-# RTX 4060 / Ada Lovelace (sm_89, Arch Linux /opt/cuda default)
-zig build -Doptimize=ReleaseFast -Dcuda-arch=89 -Dcuda-path=/opt/cuda
+# RTX 4060 / Ada Lovelace (sm_89, Arch Linux /opt/cuda default; `zig build` already defaults to `-Doptimize=fast`)
+zig build -Doptimize=fast -Dcuda-arch=89 -Dcuda-path=/opt/cuda
 
 # Blackwell RTX 5090 (sm_120a)
-zig build -Doptimize=ReleaseFast -Dcuda-arch=120a -Dcuda-path=/usr/local/cuda
+zig build -Doptimize=fast -Dcuda-arch=120a -Dcuda-path=/usr/local/cuda
 
 # Fast GPU-free unit tests (36/36 golden tokenizer IDs, PLE EOS parity, AVX-512 VNNI vs scalar MoE)
 zig build test
@@ -108,7 +108,7 @@ python3 tools/pack-qwen4/pack_obliterated.py
 
 ### 3. Run the OpenAI-Compatible API Server
 ```bash
-# Stock Qwen4-35B-A3B (120-134 tok/s with DFlash 2 NVFP4 + Prompt Lookup + 2 GiB RAM PrefixStore)
+# Stock Qwen4-35B-A3B (142-196 tok/s with DFlash 2 NVFP4 + Prompt Lookup + 2 GiB RAM PrefixStore)
 SQUID_CPU_MOE=1 SQUID_CPU_MOE_KEEPALIVE=20 SQUID_QWEN4_VRAM_LAYERS=0 \
 ./zig-out/bin/squid-qwen4 serve ~/Work/models/qwen4-35b-a3b-squid \
   --mode nvfp4 --kv q4 --ctx 131072 --effort high \

@@ -96,7 +96,6 @@ enum class KVFormat : uint8_t {
     BF16   = 0,
     FP8    = 1,
     Q4     = 2,
-    WHT_Q4 = 3,
 };
 
 struct SampleConfig {

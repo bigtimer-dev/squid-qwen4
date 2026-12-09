@@ -109,11 +109,11 @@ const ServerBufs = struct {
     tool_params: []ToolParamEntry,
     tok_scratch: tokenizer_mod.TokenizerScratch,
 
-    fn init() ServerBufs {
+    fn init(max_ctx: u32) ServerBufs {
         return .{
             .req = tiger.alloc_host_zeroed(u8, max_req_bytes),
             .resp = tiger.alloc_host_zeroed(u8, 4 * 1024 * 1024),
-            .msg_store = tiger.alloc_host_zeroed(u8, 4 * 1024 * 1024),
+            .msg_store = tiger.alloc_host_zeroed(u8, 16 * 1024 * 1024),
             .tool_schema_store = tiger.alloc_host_zeroed(u8, 1024 * 1024),
             .content = tiger.alloc_host_zeroed(u8, 2 * 1024 * 1024),
             .reasoning = tiger.alloc_host_zeroed(u8, 2 * 1024 * 1024),
@@ -123,7 +123,7 @@ const ServerBufs = struct {
             .image_bytes = tiger.alloc_host_zeroed(u8, max_image_bytes),
             .images = tiger.alloc_host_zeroed(vision_mod.ImageRef, vision_mod.images_per_request_max),
             .content_parts = tiger.alloc_host_zeroed(tokenizer_mod.Tokenizer.ContentPart, max_content_parts),
-            .tokens = tiger.alloc_host_zeroed(i32, 262_144),
+            .tokens = tiger.alloc_host_zeroed(i32, @max(@as(usize, 262_144), @as(usize, max_ctx))),
             .msgs = tiger.alloc_host_zeroed(tokenizer_mod.Tokenizer.ChatMessage, max_messages),
             .in_tool_calls = tiger.alloc_host_zeroed(tokenizer_mod.Tokenizer.ToolCall, max_in_tool_calls),
             .tools_items = tiger.alloc_host_zeroed([]const u8, max_tools),
@@ -168,8 +168,11 @@ pub fn run_server(
     std.posix.sigaction(std.posix.SIG.TERM, &sa, null);
     _ = tiger.signal(tiger.SIGPIPE, tiger.SIG_IGN);
 
-    var bufs = ServerBufs.init();
+    var bufs = ServerBufs.init(eng.max_ctx);
     defer bufs.deinit();
+
+    const rcv_timeout_s = env_timeout_s("SQUID_HTTP_RECV_TIMEOUT_S", 30);
+    const snd_timeout_s = env_timeout_s("SQUID_HTTP_SEND_TIMEOUT_S", 60);
 
     const sock = tiger.socket(tiger.AF_INET, tiger.SOCK_STREAM, 0);
     tiger.assert(sock >= 0);
@@ -199,6 +202,14 @@ pub fn run_server(
         const client = tiger.accept(sock, null, null);
         if (client < 0) continue;
         defer _ = tiger.close(client);
+        if (rcv_timeout_s > 0) {
+            const tv: tiger.Timeval = .{ .tv_sec = rcv_timeout_s, .tv_usec = 0 };
+            _ = tiger.setsockopt(client, tiger.SOL_SOCKET, tiger.SO_RCVTIMEO, &tv, @sizeOf(tiger.Timeval));
+        }
+        if (snd_timeout_s > 0) {
+            const tv: tiger.Timeval = .{ .tv_sec = snd_timeout_s, .tv_usec = 0 };
+            _ = tiger.setsockopt(client, tiger.SOL_SOCKET, tiger.SO_SNDTIMEO, &tv, @sizeOf(tiger.Timeval));
+        }
         handle_client(client, eng, tok, &bufs, cfg, &prng_state);
     }
     tiger.print_stdout("\n[server] Shutting down cleanly.\n", .{});
@@ -219,12 +230,20 @@ fn handle_client(
     var sent_continue = false;
     while (got < bufs.req.len) {
         const n = tiger.read(fd, bufs.req.ptr + got, bufs.req.len - got);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (tiger.get_errno() == tiger.EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
         got += @intCast(n);
         if (hdr_end == null) {
             if (std.mem.indexOf(u8, bufs.req[0..got], "\r\n\r\n")) |idx| {
                 hdr_end = idx + 4;
                 content_len = parse_content_length(bufs.req[0..idx]);
+                if (content_len > bufs.req.len or hdr_end.? > bufs.req.len - content_len) {
+                    send_json(fd, 413, "{\"error\":\"request body exceeds 64 MiB limit\"}");
+                    return;
+                }
                 if (!sent_continue and has_expect_continue(bufs.req[0..idx]) and got < hdr_end.? + content_len) {
                     _ = write_all(fd, "HTTP/1.1 100 Continue\r\n\r\n");
                     sent_continue = true;
@@ -232,7 +251,7 @@ fn handle_client(
             }
         }
         if (hdr_end) |he| {
-            if (he + content_len > bufs.req.len) {
+            if (content_len > bufs.req.len or he > bufs.req.len - content_len) {
                 send_json(fd, 413, "{\"error\":\"request body exceeds 64 MiB limit\"}");
                 return;
             }
@@ -243,15 +262,25 @@ fn handle_client(
     const req_head = bufs.req[0 .. hdr_end.? - 4];
     const body = bufs.req[hdr_end.? .. @min(got, hdr_end.? + content_len)];
 
-    if (std.mem.startsWith(u8, req_head, "OPTIONS ")) {
+    const req_line_end = std.mem.indexOf(u8, req_head, "\r\n") orelse req_head.len;
+    const req_line = req_head[0..req_line_end];
+    const sp1 = std.mem.indexOfScalar(u8, req_line, ' ') orelse 0;
+    const method = req_line[0..sp1];
+    const rest = if (sp1 + 1 <= req_line.len) req_line[sp1 + 1 ..] else "";
+    const sp2 = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
+    const full_target = rest[0..sp2];
+    const qmark = std.mem.indexOfScalar(u8, full_target, '?') orelse full_target.len;
+    const path = full_target[0..qmark];
+
+    if (std.mem.eql(u8, method, "OPTIONS")) {
         _ = write_all(fd, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n");
         return;
     }
-    if (std.mem.startsWith(u8, req_head, "GET /health")) {
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/health")) {
         send_json(fd, 200, "{\"status\":\"ok\"}");
         return;
     }
-    if (std.mem.startsWith(u8, req_head, "GET /v1/models") or std.mem.startsWith(u8, req_head, "GET /models")) {
+    if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/v1/models") or std.mem.eql(u8, path, "/models"))) {
         var bw = tiger.ByteWriter.init(bufs.resp);
         const ok = bw.try_append_slice("{\"object\":\"list\",\"data\":[{\"id\":") and
             bw.try_append_json_escaped(cfg.model_name) and
@@ -259,13 +288,13 @@ fn handle_client(
                 tiger.epoch_seconds(),
                 eng.max_ctx,
                 cfg.default_max_tokens,
-                if (eng.vision.max_tokens > 0) "true" else "false",
+                if (eng.vision.max_tokens > 0 and !eng.vision.load_failed) "true" else "false",
             });
         if (ok) send_json(fd, 200, bw.slice());
         return;
     }
-    if (!std.mem.startsWith(u8, req_head, "POST /v1/chat/completions") and
-        !std.mem.startsWith(u8, req_head, "POST /chat/completions"))
+    if (!std.mem.eql(u8, method, "POST") or
+        (!std.mem.eql(u8, path, "/v1/chat/completions") and !std.mem.eql(u8, path, "/chat/completions")))
     {
         send_json(fd, 404, "{\"error\":\"not found\"}");
         return;
@@ -378,6 +407,10 @@ fn handle_client(
         &msg_store_off,
         &imgs,
     );
+    if (msg_store_off >= bufs.msg_store.len - 256) {
+        send_json(fd, 413, "{\"error\":\"message payload exceeds 16 MiB store limit\"}");
+        return;
+    }
     if (imgs.err) |emsg| {
         var bw = tiger.ByteWriter.init(bufs.resp);
         if (bw.try_append_slice("{\"error\":{\"message\":") and
@@ -477,7 +510,7 @@ fn handle_client(
                 }
             }
             if (ev.content.len > 0) {
-                if (!send_sse_text_delta(self.fd, self.sse_buf, self.req_id, self.created, self.model, "content", ev.content)) {
+                if (!send_sse_text_chunked(self.fd, self.sse_buf, self.req_id, self.created, self.model, "content", ev.content)) {
                     self.conn_ok = false;
                     return false;
                 }
@@ -503,7 +536,7 @@ fn handle_client(
     };
 
     if (stream) {
-        const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
         if (!write_all(fd, hdr)) return;
         if (!send_sse_role_delta(fd, bufs.sse_buf, req_id, created, cfg.model_name)) return;
     }
@@ -2139,16 +2172,32 @@ fn write_all(fd: i32, data: []const u8) bool {
     return true;
 }
 
+fn env_timeout_s(name: [*:0]const u8, default_s: i64) i64 {
+    const raw = tiger.getenv(name) orelse return default_s;
+    const v = std.fmt.parseInt(i64, std.mem.span(raw), 10) catch return default_s;
+    return if (v < 0) 0 else @min(v, 86400);
+}
+
 fn send_json(fd: i32, status: u16, body: []const u8) void {
     var hbuf: [256]u8 = undefined;
-    const msg = if (status == 200) "OK" else if (status == 400) "Bad Request" else if (status == 500) "Internal Server Error" else "Not Found";
-    const hdr = std.fmt.bufPrint(&hbuf, "HTTP/1.1 {d} {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, msg, body.len }) catch return;
+    const msg = if (status == 200)
+        "OK"
+    else if (status == 400)
+        "Bad Request"
+    else if (status == 413)
+        "Payload Too Large"
+    else if (status == 500)
+        "Internal Server Error"
+    else
+        "Not Found";
+    const hdr = std.fmt.bufPrint(&hbuf, "HTTP/1.1 {d} {s}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, msg, body.len }) catch return;
     _ = write_all(fd, hdr);
     _ = write_all(fd, body);
 }
 
 fn parse_ipv4(host: []const u8) u32 {
     if (std.mem.eql(u8, host, "0.0.0.0")) return 0;
+    if (std.mem.eql(u8, host, "localhost")) return @bitCast([4]u8{ 127, 0, 0, 1 });
     var parts: [4]u8 = .{ 127, 0, 0, 1 };
     var it = std.mem.splitScalar(u8, host, '.');
     var i: usize = 0;
@@ -2195,20 +2244,39 @@ fn parse_json_bool(s: []const u8, pos: *usize) ?bool {
 
 fn parse_json_f32(s: []const u8, pos: *usize) ?f32 {
     const st = pos.*;
-    while (pos.* < s.len) {
-        const c = s[pos.*];
-        if ((c >= '0' and c <= '9') or c == '.' or c == '-' or c == '+' or c == 'e' or c == 'E') {
-            pos.* += 1;
-        } else break;
+    if (!validate_json_number(s, pos)) {
+        pos.* = st;
+        return null;
     }
-    if (pos.* == st) return null;
-    return std.fmt.parseFloat(f32, s[st..pos.*]) catch null;
+    return std.fmt.parseFloat(f32, s[st..pos.*]) catch {
+        pos.* = st;
+        return null;
+    };
 }
 
 fn parse_json_i32(s: []const u8, pos: *usize) ?i32 {
     const st = pos.*;
-    if (pos.* < s.len and s[pos.*] == '-') pos.* += 1;
-    while (pos.* < s.len and s[pos.*] >= '0' and s[pos.*] <= '9') pos.* += 1;
-    if (pos.* == st) return null;
-    return std.fmt.parseInt(i32, s[st..pos.*], 10) catch null;
+    if (!validate_json_number(s, pos)) {
+        pos.* = st;
+        return null;
+    }
+    const tok = s[st..pos.*];
+    if (std.mem.indexOfAny(u8, tok, ".eE") == null) {
+        return std.fmt.parseInt(i32, tok, 10) catch {
+            pos.* = st;
+            return null;
+        };
+    }
+    const fv = std.fmt.parseFloat(f64, tok) catch {
+        pos.* = st;
+        return null;
+    };
+    if (!std.math.isFinite(fv) or @floor(fv) != fv or
+        fv < @as(f64, @floatFromInt(std.math.minInt(i32))) or
+        fv > @as(f64, @floatFromInt(std.math.maxInt(i32))))
+    {
+        pos.* = st;
+        return null;
+    }
+    return @intFromFloat(fv);
 }
