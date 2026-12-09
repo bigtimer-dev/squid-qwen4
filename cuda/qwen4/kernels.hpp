@@ -387,6 +387,20 @@ void q4_moe_cpu_wait_add(
     void* stream
 );
 
+// Cross-layer L+1 prefill PCIe expert prefetch into unused upper phase_pool (0 extra VRAM)
+void q4_moe_prefill_set_next_prefetch(
+    const qwen4::ExpertBank* next_w13,
+    const qwen4::ExpertBank* next_w2,
+    const int32_t* next_slot_map_host,
+    const float* next_prior,    // nullable [256] prior scores
+    void* next_pf_vram,         // top of phase_pool (disjoint from L ring & L+1 Phase B/C)
+    size_t next_pf_bytes,
+    int next_max_experts,       // window-matched cap (e.g. 16 GDN / 24 QSA)
+    int next_on_host
+);
+
+void q4_moe_prefill_prefetch_reset(void* copy_stream);
+
 // Prefill expert staging over PCIe (reuses persistent Bank-B VRAM experts directly with 0 PCIe traffic!)
 void q4_moe_prefill_staged(
     const qwen4::ExpertBank* w13_host_dev,

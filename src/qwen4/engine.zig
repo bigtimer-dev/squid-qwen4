@@ -218,9 +218,17 @@ const ActBufs = struct {
     gemm_scratch: ?*anyopaque = null,       // 32 MiB cuBLAS FP16 weight tile (prefill only)
     prefill_stage: ?*anyopaque = null,      // Aliased prefill expert ring-buffer stage (prefill only)
     prefill_stage_bytes: usize = 0,
+    pool_base: ?[*]u8 = null,
+    pool_bytes: usize = 0,
+    stage_off: usize = 0,
+    phase_b_end: usize = 0,
+    gdn_end: usize = 0,
+    qsa_tail_off: usize = 0,
 
     fn phase_pool_layout(B: u64, max_blks: u64) struct {
         pool_bytes: u64,
+        phase_b_end: u64,
+        gdn_end: u64,
         ple_off: u64,
         hc_mid_f32_off: u64,
         hc_mid_f16_off: u64,
@@ -277,6 +285,8 @@ const ActBufs = struct {
 
         return .{
             .pool_bytes = @max(@max(phase_a_end, phase_b_end), @max(phase_c_end, phase_d_end)),
+            .phase_b_end = phase_b_end,
+            .gdn_end = gdn_qsa_tail_off + qkv_conv_sz,
             .ple_off = ple_off,
             .hc_mid_f32_off = hc_mid_f32_off,
             .hc_mid_f16_off = hc_mid_f16_off,
@@ -383,6 +393,12 @@ const ActBufs = struct {
             ab.moe_act_f16 = @ptrCast(pool + @as(usize, @intCast(lay.moe_act_f16_off)));
             ab.prefill_stage = @ptrCast(pool + @as(usize, @intCast(lay.stage_off)));
             ab.prefill_stage_bytes = @intCast(lay.pool_bytes - lay.stage_off);
+            ab.pool_base = pool;
+            ab.pool_bytes = @intCast(lay.pool_bytes);
+            ab.stage_off = @intCast(lay.stage_off);
+            ab.phase_b_end = @intCast(lay.phase_b_end);
+            ab.gdn_end = @intCast(lay.gdn_end);
+            ab.qsa_tail_off = @intCast(lay.gdn_qsa_tail_off);
             return ab;
         }
         ab.hc_state = arena.alloc_many(f32, B * constants.hc_dim);
@@ -517,6 +533,7 @@ pub const Engine = struct {
     ev_df2_kv_ready: ?*anyopaque = null,
     ev_commit_done: ?*anyopaque = null,
     commit_pending: bool = false,
+    xpf_cur_bytes: usize = 0,
 
     // BasinQSA host-backed cold KV (0 VRAM when basin_kv_host=true!)
     host_kv_pinned: ?*anyopaque = null,
@@ -1466,19 +1483,91 @@ pub const Engine = struct {
                 &lw.shared_gate, &lw.shared_up, &lw.shared_down, lw.shared_s_gate.?,
                 ab.x_f16, ab.moe_act_f32, ab.moe_act_f16, ab.block_out, ab.gemm_scratch, Bi, s,
             );
-            self.dcache.invalidate_bank_a(self.copy_stream);
             const smap_host: ?[*]const i32 = if (self.dcache.active and self.dcache.nb > 0 and self.dcache.b_loaded)
                 &self.dcache.slot_map_host[l]
             else
                 null;
+
+            // Window-matched cross-layer L+1 PCIe expert prefetch into unused upper phase_pool (B >= 1536):
+            //   - 16 experts (~27 MiB / ~2.2 ms) into GDN layers, 24 (~40.5 MiB / ~3.3 ms) into QSA layers
+            //   - Finishes strictly inside L+1 HC/GDN/QSA/Router/Shared window (0 D2H contention, full 64-slot ring!)
+            //   - Never prefetches into Layer 1 PLE (Phase A uses full 432 MiB) or Loop4-HC
+            var next_pf_vram: ?*anyopaque = null;
+            var next_pf_bytes: usize = 0;
+            if (pass == 0 and !self.loop_w.enabled and B >= 1536 and l + 1 < constants.layer_count and ab.pool_base != null) {
+                const next_l: u32 = l + 1;
+                const next_lw = &w.layers[next_l];
+                const next_is_ple = (next_l == constants.ple_layer_idx and w.ple_enabled);
+                if (next_lw.on_host != 0 and !next_is_ple) {
+                    const next_is_qsa = constants.is_full_attn_layer(next_l);
+                    const next_used_end: usize = if (!next_is_qsa)
+                        @max(ab.phase_b_end, ab.gdn_end)
+                    else blk: {
+                        const p_base: u64 = if (pos_host > 0) @intCast(pos_host) else 0;
+                        const score_stride: u64 = @min(((p_base + @as(u64, B)) >> 2) + 4, @as(u64, self.max_blocks));
+                        const cur_idx_sz: usize = @intCast(tiger.align_up_u64(@as(u64, B) * score_stride * 4, constants.vram_alignment_bytes));
+                        break :blk @max(ab.phase_b_end, ab.qsa_tail_off + cur_idx_sz);
+                    };
+                    const slot_b: usize = @intCast(constants.expert_total_bytes);
+                    const total_pairs: u64 = @as(u64, B) * constants.top_k_experts;
+                    const ws_b: usize = @intCast(
+                        tiger.align_up_u64(total_pairs * 4, 256) * 2 +
+                            tiger.align_up_u64(@as(u64, B) * constants.intermediate_dim * 4, 256) +
+                            tiger.align_up_u64(@as(u64, 2 * constants.intermediate_dim) * constants.hidden_dim * 2, 256) +
+                            tiger.align_up_u64(@as(u64, B) * constants.hidden_dim * 2, 256) +
+                            tiger.align_up_u64(@as(u64, B) * (2 * constants.intermediate_dim) * 4, 256) +
+                            tiger.align_up_u64(@as(u64, B) * constants.intermediate_dim * 2, 256) +
+                            tiger.align_up_u64(@as(u64, B) * 4, 256) +
+                            tiger.align_up_u64(@as(u64, B) * constants.hidden_dim * 4, 256) +
+                            4096,
+                    );
+                    const min_top_start: usize = @intCast(tiger.align_up_u64(
+                        @as(u64, @max(next_used_end, ab.stage_off + ws_b + 64 * slot_b)),
+                        constants.vram_alignment_bytes,
+                    ));
+                    if (ab.pool_bytes > min_top_start) {
+                        const avail_top: usize = ab.pool_bytes - min_top_start;
+                        const cap_slots: usize = if (next_is_qsa) 24 else 16;
+                        const max_slots: usize = @min(avail_top / slot_b, cap_slots);
+                        if (max_slots >= 4) {
+                            next_pf_bytes = max_slots * slot_b;
+                            next_pf_vram = @ptrCast(ab.pool_base.? + (ab.pool_bytes - next_pf_bytes));
+                            const next_smap: ?[*]const i32 = if (self.dcache.active and self.dcache.nb > 0 and self.dcache.b_loaded)
+                                &self.dcache.slot_map_host[next_l]
+                            else
+                                null;
+                            const next_prior: ?[*]const f32 = if (self.dcache.active and self.dcache.has_prior)
+                                &self.dcache.prior[next_l]
+                            else
+                                null;
+                            cuda.q4_moe_prefill_set_next_prefetch(
+                                &next_lw.w13,
+                                &next_lw.w2,
+                                next_smap,
+                                next_prior,
+                                next_pf_vram,
+                                next_pf_bytes,
+                                @intCast(max_slots),
+                                next_lw.on_host,
+                            );
+                        }
+                    }
+                }
+            }
+            if (next_pf_bytes == 0) {
+                cuda.q4_moe_prefill_set_next_prefetch(null, null, null, null, null, 0, 0, 0);
+            }
+            const reserved_top: usize = @max(self.xpf_cur_bytes, next_pf_bytes);
+            const stage_bytes_for_l: usize = ab.prefill_stage_bytes - reserved_top;
             cuda.q4_moe_prefill_staged(
                 &lw.w13, &lw.w2, ab.x_f16, ab.topk_ids, ab.topk_wts,
                 smap_host,
                 self.dcache.b_w13_c, self.dcache.b_w13_s,
                 self.dcache.b_w2_c, self.dcache.b_w2_s,
                 w.host_es13[l], w.host_es2[l],
-                ab.prefill_stage.?, ab.prefill_stage_bytes, ab.block_out, Bi, lw.on_host, s, self.copy_stream,
+                ab.prefill_stage.?, stage_bytes_for_l, ab.block_out, Bi, lw.on_host, s, self.copy_stream,
             );
+            self.xpf_cur_bytes = next_pf_bytes;
         } else if (lw.on_host != 0 and self.use_cpu_moe) {
             // Hybrid Decode (B=1..8):
             const smap = self.dcache.layer_slot_map_dev(l);
@@ -1925,6 +2014,8 @@ pub const Engine = struct {
 
         if (is_prefill_chunk) {
             self.dcache.invalidate_bank_a(self.copy_stream);
+            cuda.q4_moe_prefill_prefetch_reset(self.copy_stream);
+            self.xpf_cur_bytes = 0;
         }
         if (self.use_cpu_moe) cuda.q4_cpu_moe_kick();
 
@@ -1989,6 +2080,10 @@ pub const Engine = struct {
             while (l < constants.layer_count) : (l += 1) {
                 self.forward_layer_pass(l, 0, B, pos_host, rope_pos_host, mrope_pos_dev, is_prefill_chunk);
             }
+        }
+        if (is_prefill_chunk) {
+            cuda.q4_moe_prefill_prefetch_reset(self.copy_stream);
+            self.xpf_cur_bytes = 0;
         }
 
         if (compute_logits) {
