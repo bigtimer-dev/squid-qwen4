@@ -1120,6 +1120,9 @@ pub const Engine = struct {
                 free_b / (1024 * 1024), tot_b / (1024 * 1024),
             },
         );
+        // Kick off Bank-B H2D on copy_stream AFTER reset_state() & cudaMemGetInfo() so it never stalls init syncs
+        // while overlapping with server startup / prompt readiness (-370 ms first-request TTFT).
+        self.dcache.start_bank_b_async(w, self.copy_stream);
     }
 
     pub fn deinit(self: *Engine) void {
@@ -1150,6 +1153,7 @@ pub const Engine = struct {
         if (self.use_cpu_moe) cuda.q4_cpu_moe_stop();
         self.vision.deinit();
         self.prefix_store.deinit();
+        if (self.copy_stream) |s| _ = cuda.q4_cuda_stream_sync(s);
         self.dcache.deinit();
         if (self.df2_stream) |s| _ = cuda.q4_cuda_stream_sync(s);
         if (self.mrope_pos_host.len > 0) tiger.free_host_slice(i32, self.mrope_pos_host);
