@@ -962,14 +962,122 @@ df2_score_lattice_k(
     }
 }
 
-// Single-warp path walker (Expected-Prefix-Length Backward DP for greedy OR calibrated/support-aligned
-// stochastic softmax over 16 candidates per slot).
-// - Greedy mode: exact backward DP over e = 6..0 maximizing E[accepted prefix length]
-//   W[e][p] = max_c P_e(c | p) * (1 + W[e+1][c]) on the [7, 16, 16] lattice (<2 us, 0 VRAM, 100% lossless).
-// - Stochastic mode: applies exact target presence_penalty, min_p, top_k, top_p support alignment +
-//   post-hoc draft temp sharpening (alpha, arXiv:2611.33111) to q_rows BEFORE sampling, so out_q_rows
-//   matches the sampled proposal identically (TVD = 0 under Block Verification!).
-// Writes per-slot confidence into out_conf[0..6].
+__device__ __forceinline__ void df2_write_tree_meta(
+    TreeMeta* out,
+    int fork_pos,
+    int trunk_len,
+    float tree_gain
+) {
+    if (out == nullptr) return;
+    out->fork_pos = fork_pos;
+    out->trunk_len = (fork_pos >= 0) ? trunk_len : DF2_GAMMA;
+    out->branch_len = (fork_pos >= 0) ? (DF2_GAMMA - trunk_len) : 0;
+    out->tree_gain = (fork_pos >= 0) ? tree_gain : 0.0f;
+    out->_pad[0] = 0; out->_pad[1] = 0; out->_pad[2] = 0; out->_pad[3] = 0;
+    if (fork_pos < 0) {
+        #pragma unroll
+        for (int t = 0; t < DF2_BLOCK; ++t) {
+            out->parent[t] = (int8_t)(t - 1);
+            out->pos_off[t] = (int8_t)t;
+            out->attn_mask[t] = (uint8_t)((1u << (t + 1)) - 1u);
+            out->lat_step[t] = (int8_t)(t - 1);
+        }
+        return;
+    }
+    const int b0 = trunk_len + 1;
+    for (int t = 0; t <= trunk_len; ++t) {
+        out->parent[t] = (int8_t)(t - 1);
+        out->pos_off[t] = (int8_t)t;
+        out->attn_mask[t] = (uint8_t)((1u << (t + 1)) - 1u);
+        out->lat_step[t] = (int8_t)(t - 1);
+    }
+    uint8_t bmask = (uint8_t)((1u << (fork_pos + 1)) - 1u);
+    for (int s = b0; s < DF2_BLOCK; ++s) {
+        const int j = s - b0;
+        out->parent[s] = (int8_t)((j == 0) ? fork_pos : (s - 1));
+        out->pos_off[s] = (int8_t)(fork_pos + 1 + j);
+        bmask |= (uint8_t)(1u << s);
+        out->attn_mask[s] = bmask;
+        out->lat_step[s] = (int8_t)(fork_pos + j);
+    }
+}
+
+__device__ __forceinline__ void df2_build_stoch_q_row(
+    const float* s_sc,
+    const SampleConfig* cfg,
+    float inv_temp,
+    float draft_temp_alpha,
+    float* s_q,
+    int* ord0_out
+) {
+    int ord[DF2_SEL_TOPK];
+    #pragma unroll
+    for (int i = 0; i < DF2_SEL_TOPK; ++i) ord[i] = i;
+    for (int i = 1; i < DF2_SEL_TOPK; ++i) {
+        const int key = ord[i];
+        const float kv = s_sc[key];
+        int j = i - 1;
+        while (j >= 0 && (s_sc[ord[j]] < kv || (s_sc[ord[j]] == kv && ord[j] > key))) {
+            ord[j + 1] = ord[j];
+            --j;
+        }
+        ord[j + 1] = key;
+    }
+    *ord0_out = ord[0];
+
+    const float gmax = s_sc[ord[0]];
+    const float top_p = cfg->top_p;
+    const int top_k = cfg->top_k;
+    const float min_p = cfg->min_p;
+    const int eff_k = (top_k > 0 && top_k < DF2_SEL_TOPK) ? top_k : DF2_SEL_TOPK;
+    const float alpha = fmaxf(0.25f, fminf(2.0f, draft_temp_alpha));
+    const float cal_inv_t = inv_temp / alpha;
+
+    float w_cal[DF2_SEL_TOPK];
+    float sum_cal = 0.0f;
+    int n_valid = 0;
+    for (int k = 0; k < eff_k; ++k) {
+        const float dv = s_sc[ord[k]] - gmax;
+        if (k > 0 && min_p > 0.0f) {
+            const float p_supp = __expf(dv * inv_temp);
+            if (p_supp < min_p) break;
+        }
+        const float pc = __expf(dv * cal_inv_t);
+        w_cal[k] = pc;
+        sum_cal += pc;
+        n_valid++;
+    }
+
+    float cum = 0.0f;
+    float cut_sum = 0.0f;
+    int cut_n = 0;
+    const float inv_sum = (sum_cal > 0.0f) ? (1.0f / sum_cal) : 0.0f;
+    for (int k = 0; k < n_valid; ++k) {
+        cum += w_cal[k] * inv_sum;
+        cut_sum += w_cal[k];
+        cut_n = k + 1;
+        if (top_p > 0.0f && top_p < 1.0f && cum >= top_p) break;
+    }
+
+    #pragma unroll
+    for (int c = 0; c < DF2_SEL_TOPK; ++c) s_q[c] = 0.0f;
+    if (cut_n == 0 || cut_sum <= 0.0f) {
+        s_q[ord[0]] = 1.0f;
+    } else {
+        const float inv_cut = 1.0f / cut_sum;
+        for (int k = 0; k < cut_n; ++k) {
+            s_q[ord[k]] = w_cal[k] * inv_cut;
+        }
+    }
+}
+
+// Single-warp path & 1-fork diffusion tree walker (CaDDTree-style optimal 1-fork inside B=8):
+// - Greedy mode: exact M5 Expected-Prefix-Length Backward DP over [7, 16, 16] lattice, plus exact
+//   evaluation of all 12 optimal 1-fork splits (f in [0..5], T in [max(4,f+1)..6], branch_len = 7-T <= T-f).
+//   Emits a 1-fork tree ONLY when E[tree] > E[chain] + tree_margin; otherwise straight chain (0.00 ms overhead).
+// - Stochastic mode: decides (f*, T*) deterministically from calibrated lattice BEFORE any RNG draw
+//   (guaranteeing 0 conditioning bias -> exact TVD = 0 under Traversal Verification!), samples trunk y_0..y_{T-1},
+//   then samples branch root y_{b0} WITHOUT REPLACEMENT from q_2(. | y_{f*}) and branch continuation y_{b0+1..7}.
 __global__ void __launch_bounds__(32)
 df2_walk_path_k(
     const float* __restrict__ scores,         // [7, 16, 16]
@@ -977,11 +1085,14 @@ df2_walk_path_k(
     const int32_t* __restrict__ anchor_tok_dev,
     const SampleConfig* __restrict__ cfg,
     float draft_temp_alpha,
+    int tree_enable,
+    float tree_margin,
     int32_t* __restrict__ out_draft_toks,     // [7]
     int32_t* __restrict__ out_verify_toks,    // [8]
     float* __restrict__ out_q_rows,           // [7, 16]
     int32_t* __restrict__ out_chosen_idx,     // [7]
-    float* __restrict__ out_conf              // [7]
+    float* __restrict__ out_conf,             // [7]
+    TreeMeta* __restrict__ out_tree_meta      // [1] nullable
 ) {
     const int lane = threadIdx.x; // 0..31
     const float inv_temp = (cfg != nullptr) ? cfg->inv_temp : 0.0f;
@@ -992,20 +1103,41 @@ df2_walk_path_k(
     const int n_extra = (seen_bits != nullptr) ? cfg->n_extra_seen : 0;
 
     __shared__ int32_t s_draft_hist[DF2_GAMMA];
+    __shared__ int32_t s_branch_hist[4];
     __shared__ float s_sc[DF2_SEL_TOPK];
     __shared__ float s_q[DF2_SEL_TOPK];
+    __shared__ float s_q_fork[DF2_SEL_TOPK];
     __shared__ float s_V[DF2_SEL_TOPK];
     __shared__ float s_V_next[DF2_SEL_TOPK];
     __shared__ uint8_t s_next[DF2_GAMMA][DF2_SEL_TOPK];
     __shared__ float s_prob[DF2_GAMMA][DF2_SEL_TOPK];
+    // Horizon-1 and Horizon-2 exact continuation values for L_b in {1, 2, 3} branch evaluation (1.1 KiB)
+    __shared__ float s_v1[DF2_GAMMA][DF2_SEL_TOPK];
+    __shared__ float s_v2[DF2_GAMMA][DF2_SEL_TOPK];
+    __shared__ uint8_t s_n1[DF2_GAMMA][DF2_SEL_TOPK];
+    __shared__ uint8_t s_n2[DF2_GAMMA][DF2_SEL_TOPK];
+    __shared__ int s_chain_idx[DF2_GAMMA];
+    __shared__ float s_chain_prob[DF2_GAMMA];
+    __shared__ float s_best_alt_val[6][3];   // [f=0..5][L_b-1 = 0..2]
+    __shared__ uint8_t s_best_alt_c[6][3];   // [f=0..5][L_b-1 = 0..2]
+    __shared__ int s_fork_f;
+    __shared__ int s_fork_T;
+    __shared__ int s_fork_alt_c;
+    __shared__ float s_fork_gain;
 
     if (lane == 0) {
         out_verify_toks[0] = anchor_tok_dev[0];
+        s_fork_f = -1;
+        s_fork_T = DF2_GAMMA;
+        s_fork_alt_c = 0;
+        s_fork_gain = 0.0f;
     }
 
-    if (greedy) {
-        // Exact Expected-Prefix-Length Backward DP over e = DF2_GAMMA-1 .. 0:
-        // Two 16-lane half-warps evaluate 2 predecessor rows p in parallel per iteration!
+    const float dp_scale = greedy ? 1.0f : (inv_temp / fmaxf(0.25f, fminf(2.0f, draft_temp_alpha)));
+
+    if (greedy || tree_enable != 0) {
+        // Exact Backward DP over e = DF2_GAMMA-1 .. 0 (used directly for greedy path + tree selection,
+        // and as deterministic ZERO-RNG lattice estimator for stochastic 1-fork topology selection!).
         const int hw = lane >> 4; // 0 or 1
         const int c  = lane & 15; // 0..15 candidate index at slot e
         if (lane < DF2_SEL_TOPK) {
@@ -1015,6 +1147,7 @@ df2_walk_path_k(
 
         for (int e = DF2_GAMMA - 1; e >= 0; --e) {
             const float v_next_c = s_V[c];
+            const float v1_next_c = (e + 1 < DF2_GAMMA) ? s_v1[e + 1][c] : 0.0f;
             const int32_t tok_c = cand_ids[e * DF2_SEL_TOPK + c];
             float pen_c = 0.0f;
             if (seen_bits != nullptr && tok_c >= 0 && tok_c < EOS_TOKEN) {
@@ -1039,9 +1172,9 @@ df2_walk_path_k(
                     if (seen_bits != nullptr && pen_c == 0.0f && e > 0 && tok_c >= 0 && tok_c < EOS_TOKEN) {
                         if (cand_ids[(e - 1) * DF2_SEL_TOPK + p] == tok_c) sc -= pres_pen;
                     }
+                    sc *= dp_scale;
                 }
 
-                // Exact temp=1.0 row softmax over c=0..15 within each 16-lane half-warp
                 float smax = sc;
                 #pragma unroll
                 for (int off = 8; off > 0; off >>= 1) {
@@ -1055,7 +1188,7 @@ df2_walk_path_k(
                 }
                 const float prob = (sum > 0.0f) ? (ep / sum) : ((c == 0) ? 1.0f : 0.0f);
 
-                // Bellman step: maximize P_e(c | p) * (1 + W[e+1][c]) with lowest-index tie-break
+                // Full-horizon Bellman step
                 float bv = valid_p ? (prob * (1.0f + v_next_c)) : -1.0f;
                 int bi = c;
                 #pragma unroll
@@ -1065,10 +1198,33 @@ df2_walk_path_k(
                     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
                 }
                 const float best_p = __shfl_sync(0xffffffffu, prob, (hw << 4) | bi);
+
+                // Horizon-1 and Horizon-2 Bellman steps (for exact L_b in {1, 2, 3} branch continuations!)
+                float b1v = valid_p ? prob : -1.0f;
+                int b1i = c;
+                #pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, b1v, off);
+                    const int oi = __shfl_xor_sync(0xffffffffu, b1i, off);
+                    if (ov > b1v || (ov == b1v && oi < b1i)) { b1v = ov; b1i = oi; }
+                }
+                float b2v = valid_p ? (prob * (1.0f + v1_next_c)) : -1.0f;
+                int b2i = c;
+                #pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, b2v, off);
+                    const int oi = __shfl_xor_sync(0xffffffffu, b2i, off);
+                    if (ov > b2v || (ov == b2v && oi < b2i)) { b2v = ov; b2i = oi; }
+                }
+
                 if (valid_p && c == 0) {
                     s_V_next[p] = bv;
                     s_next[e][p] = (uint8_t)bi;
                     s_prob[e][p] = best_p;
+                    s_v1[e][p] = b1v;
+                    s_n1[e][p] = (uint8_t)b1i;
+                    s_v2[e][p] = b2v;
+                    s_n2[e][p] = (uint8_t)b2i;
                 }
             }
             __syncwarp();
@@ -1078,10 +1234,167 @@ df2_walk_path_k(
             __syncwarp();
         }
 
-        // Forward trace the DP-optimal path e = 0 .. DF2_GAMMA-1
-        int prev = 0;
-        for (int e = 0; e < DF2_GAMMA; ++e) {
-            const int chosen = (int)s_next[e][prev];
+        // Trace the DP-optimal straight chain e = 0..6
+        if (lane == 0) {
+            int prev = 0;
+            for (int e = 0; e < DF2_GAMMA; ++e) {
+                const int chosen = (int)s_next[e][prev];
+                s_chain_idx[e] = chosen;
+                s_chain_prob[e] = s_prob[e][prev];
+                prev = chosen;
+            }
+        }
+        __syncwarp();
+
+        // Evaluate all 12 optimal 1-fork splits (f in 0..5, T in [max(4,f+1)..6], L_b = 7-T <= T-f)
+        if (tree_enable != 0) {
+            for (int f = 0; f < 6; ++f) {
+                const int pf = (f == 0) ? 0 : s_chain_idx[f - 1];
+                const int cf = s_chain_idx[f];
+                float prob_c = 0.0f;
+                if (lane < DF2_SEL_TOPK) {
+                    const int32_t tok_c = cand_ids[f * DF2_SEL_TOPK + lane];
+                    float pen_c = 0.0f;
+                    if (seen_bits != nullptr && tok_c >= 0 && tok_c < EOS_TOKEN) {
+                        bool seen = ((seen_bits[tok_c >> 5] >> (tok_c & 31)) & 1u) != 0u;
+                        if (!seen && n_extra > 0) {
+                            #pragma unroll
+                            for (int ex = 0; ex < 8; ++ex) {
+                                if (ex < n_extra && cfg->extra_seen[ex] == tok_c) { seen = true; break; }
+                            }
+                        }
+                        if (!seen && f > 0 && cand_ids[(f - 1) * DF2_SEL_TOPK + pf] == tok_c) seen = true;
+                        if (seen) pen_c = pres_pen;
+                    }
+                    float sc = (scores[(f * DF2_SEL_TOPK + pf) * DF2_SEL_TOPK + lane] - pen_c) * dp_scale;
+                    float smax = sc;
+                    #pragma unroll
+                    for (int off = 8; off > 0; off >>= 1) smax = fmaxf(smax, __shfl_xor_sync(0x0000ffffu, smax, off));
+                    const float ep = __expf(sc - smax);
+                    float sum = ep;
+                    #pragma unroll
+                    for (int off = 8; off > 0; off >>= 1) sum += __shfl_xor_sync(0x0000ffffu, sum, off);
+                    prob_c = (sum > 0.0f) ? (ep / sum) : 0.0f;
+
+                    const bool is_alt = (lane != cf);
+                    // L_b = 1 (T = 6)
+                    float v1 = is_alt ? prob_c : -1.0f;
+                    int i1 = lane;
+                    #pragma unroll
+                    for (int off = 8; off > 0; off >>= 1) {
+                        float ov = __shfl_xor_sync(0x0000ffffu, v1, off);
+                        int oi = __shfl_xor_sync(0x0000ffffu, i1, off);
+                        if (ov > v1 || (ov == v1 && oi < i1)) { v1 = ov; i1 = oi; }
+                    }
+                    // L_b = 2 (T = 5)
+                    float v2 = (is_alt && f + 1 < DF2_GAMMA) ? (prob_c * (1.0f + s_v1[f + 1][lane])) : -1.0f;
+                    int i2 = lane;
+                    #pragma unroll
+                    for (int off = 8; off > 0; off >>= 1) {
+                        float ov = __shfl_xor_sync(0x0000ffffu, v2, off);
+                        int oi = __shfl_xor_sync(0x0000ffffu, i2, off);
+                        if (ov > v2 || (ov == v2 && oi < i2)) { v2 = ov; i2 = oi; }
+                    }
+                    // L_b = 3 (T = 4)
+                    float v3 = (is_alt && f + 2 < DF2_GAMMA) ? (prob_c * (1.0f + s_v2[f + 1][lane])) : -1.0f;
+                    int i3 = lane;
+                    #pragma unroll
+                    for (int off = 8; off > 0; off >>= 1) {
+                        float ov = __shfl_xor_sync(0x0000ffffu, v3, off);
+                        int oi = __shfl_xor_sync(0x0000ffffu, i3, off);
+                        if (ov > v3 || (ov == v3 && oi < i3)) { v3 = ov; i3 = oi; }
+                    }
+                    if (lane == 0) {
+                        s_best_alt_val[f][0] = fmaxf(0.0f, v1); s_best_alt_c[f][0] = (uint8_t)i1;
+                        s_best_alt_val[f][1] = fmaxf(0.0f, v2); s_best_alt_c[f][1] = (uint8_t)i2;
+                        s_best_alt_val[f][2] = fmaxf(0.0f, v3); s_best_alt_c[f][2] = (uint8_t)i3;
+                    }
+                }
+                __syncwarp();
+            }
+
+            if (lane == 0) {
+                float Q[DF2_GAMMA + 1];
+                Q[0] = 1.0f;
+                for (int e = 0; e < DF2_GAMMA; ++e) {
+                    const float pe = greedy ? s_chain_prob[e] : fminf(0.92f, 0.35f + 0.55f * s_chain_prob[e]);
+                    Q[e + 1] = Q[e] * pe;
+                }
+                float best_delta = tree_margin;
+                int best_f = -1, best_T = DF2_GAMMA, best_c = 0;
+                float best_gain = 0.0f;
+                for (int f = 0; f < 6; ++f) {
+                    for (int T = 4; T <= 6; ++T) {
+                        if (T <= f) continue;
+                        const int lb = DF2_GAMMA - T; // 1..3
+                        if (T - f < lb) continue;     // optimal symmetry invariant: trunk_after_f >= branch_len
+                        float loss = 0.0f;
+                        for (int k = T; k < DF2_GAMMA; ++k) loss += Q[k + 1];
+                        float gain = 0.0f;
+                        if (greedy) {
+                            gain = Q[f] * s_best_alt_val[f][lb - 1];
+                        } else {
+                            // Stochastic expected recovery from 2nd draft y_2 ~ q_2(. | y_1)
+                            const float pf_top = s_chain_prob[f];
+                            const float p2_top = s_best_alt_val[f][0];
+                            const float sf = fminf(0.92f, 0.35f + 0.55f * pf_top);
+                            const float rem_mass = fmaxf(1.0f - pf_top, 1e-4f);
+                            const float q2_conc = fminf(1.0f, p2_top / rem_mass);
+                            const float a_b0 = (1.0f - sf) * fminf(0.85f, (0.20f + 0.65f * q2_conc) * fminf(1.0f, rem_mass * 1.6f));
+                            float cont = 1.0f;
+                            if (lb >= 2 && f + 1 < DF2_GAMMA) {
+                                const float s1 = fminf(0.92f, 0.35f + 0.55f * s_chain_prob[f + 1]);
+                                cont += s1;
+                                if (lb >= 3 && f + 2 < DF2_GAMMA) {
+                                    const float s2 = fminf(0.92f, 0.35f + 0.55f * s_chain_prob[f + 2]);
+                                    cont += s1 * s2;
+                                }
+                            }
+                            gain = Q[f] * a_b0 * cont;
+                        }
+                        const float delta = gain - loss;
+                        if (delta > best_delta) {
+                            best_delta = delta;
+                            best_f = f;
+                            best_T = T;
+                            best_c = (int)s_best_alt_c[f][lb - 1];
+                            best_gain = gain;
+                        }
+                    }
+                }
+                s_fork_f = best_f;
+                s_fork_T = best_T;
+                s_fork_alt_c = best_c;
+                s_fork_gain = best_gain;
+            }
+            __syncwarp();
+        }
+    }
+
+    if (greedy) {
+        const int ff = s_fork_f;
+        const int TT = s_fork_T;
+        if (ff < 0) {
+            // Straight chain (0.00 ms overhead!)
+            for (int e = 0; e < DF2_GAMMA; ++e) {
+                const int chosen = s_chain_idx[e];
+                if (lane < DF2_SEL_TOPK) {
+                    out_q_rows[e * DF2_SEL_TOPK + lane] = (lane == chosen) ? 1.0f : 0.0f;
+                }
+                if (lane == 0) {
+                    const int32_t tok = cand_ids[e * DF2_SEL_TOPK + chosen];
+                    out_chosen_idx[e] = chosen;
+                    out_draft_toks[e] = tok;
+                    out_verify_toks[1 + e] = tok;
+                    out_conf[e] = s_chain_prob[e];
+                }
+            }
+            if (lane == 0) df2_write_tree_meta(out_tree_meta, -1, DF2_GAMMA, 0.0f);
+            return;
+        }
+        // Emit 1-fork greedy tree: trunk [0..TT-1], branch [TT..6] starting at (lat=ff, c=s_fork_alt_c)
+        for (int e = 0; e < TT; ++e) {
+            const int chosen = s_chain_idx[e];
             if (lane < DF2_SEL_TOPK) {
                 out_q_rows[e * DF2_SEL_TOPK + lane] = (lane == chosen) ? 1.0f : 0.0f;
             }
@@ -1090,15 +1403,44 @@ df2_walk_path_k(
                 out_chosen_idx[e] = chosen;
                 out_draft_toks[e] = tok;
                 out_verify_toks[1 + e] = tok;
-                out_conf[e] = s_prob[e][prev];
+                out_conf[e] = s_chain_prob[e];
             }
-            prev = chosen;
         }
+        const int lb = DF2_GAMMA - TT; // 1..3
+        int prev_b = s_fork_alt_c;
+        for (int j = 0; j < lb; ++j) {
+            const int e = TT + j;
+            const int lat = ff + j;
+            int chosen = prev_b;
+            if (j == 1) {
+                chosen = (lb == 2) ? (int)s_n1[lat][prev_b] : (int)s_n2[lat][prev_b];
+            } else if (j == 2) {
+                chosen = (int)s_n1[lat][prev_b];
+            }
+            if (lane < DF2_SEL_TOPK) {
+                out_q_rows[e * DF2_SEL_TOPK + lane] = (lane == chosen) ? 1.0f : 0.0f;
+            }
+            if (lane == 0) {
+                const int32_t tok = cand_ids[lat * DF2_SEL_TOPK + chosen];
+                out_chosen_idx[e] = chosen;
+                out_draft_toks[e] = tok;
+                out_verify_toks[1 + e] = tok;
+                out_conf[e] = s_chain_prob[e]; // preserve straight-chain conf for M4/diagnostics
+            }
+            prev_b = chosen;
+        }
+        if (lane == 0) df2_write_tree_meta(out_tree_meta, ff, TT, s_fork_gain);
         return;
     }
 
+    // ---- Stochastic mode (exact TVD = 0!): (s_fork_f, s_fork_T) was chosen with ZERO RNG ----
+    int chosen_f = s_fork_f;
+    int chosen_T = (chosen_f >= 0) ? s_fork_T : DF2_GAMMA;
+    float chosen_gain = (chosen_f >= 0) ? s_fork_gain : 0.0f;
+    int fork_chosen_1 = 0;
+
     int prev_idx = 0;
-    for (int e = 0; e < DF2_GAMMA; ++e) {
+    for (int e = 0; e < chosen_T; ++e) {
         const int p = (e == 0) ? 0 : prev_idx;
         float sc = -1e30f;
         if (lane < DF2_SEL_TOPK) {
@@ -1127,72 +1469,12 @@ df2_walk_path_k(
         __syncwarp();
         int chosen = 0;
         if (lane == 0) {
-            // Sort 16 candidates descending by score (lowest index breaks ties)
-            int ord[DF2_SEL_TOPK];
-            #pragma unroll
-            for (int i = 0; i < DF2_SEL_TOPK; ++i) ord[i] = i;
-            for (int i = 1; i < DF2_SEL_TOPK; ++i) {
-                const int key = ord[i];
-                const float kv = s_sc[key];
-                int j = i - 1;
-                while (j >= 0 && (s_sc[ord[j]] < kv || (s_sc[ord[j]] == kv && ord[j] > key))) {
-                    ord[j + 1] = ord[j];
-                    --j;
-                }
-                ord[j + 1] = key;
-            }
+            int ord0 = 0;
+            df2_build_stoch_q_row(s_sc, cfg, inv_temp, draft_temp_alpha, s_q, &ord0);
 
-            const float gmax = s_sc[ord[0]];
-            const float top_p = cfg->top_p;
-            const int top_k = cfg->top_k;
-            const float min_p = cfg->min_p;
-            const int eff_k = (top_k > 0 && top_k < DF2_SEL_TOPK) ? top_k : DF2_SEL_TOPK;
-            const float alpha = fmaxf(0.25f, fminf(2.0f, draft_temp_alpha));
-            const float cal_inv_t = inv_temp / alpha;
-
-            // Target-support min_p + top_k alignment, calibrated with draft_temp_alpha
-            float w_cal[DF2_SEL_TOPK];
-            float sum_cal = 0.0f;
-            int n_valid = 0;
-            for (int k = 0; k < eff_k; ++k) {
-                const float dv = s_sc[ord[k]] - gmax;
-                if (k > 0 && min_p > 0.0f) {
-                    const float p_supp = __expf(dv * inv_temp);
-                    if (p_supp < min_p) break;
-                }
-                const float pc = __expf(dv * cal_inv_t);
-                w_cal[k] = pc;
-                sum_cal += pc;
-                n_valid++;
-            }
-
-            // Target-support top_p truncation over calibrated probabilities
-            float cum = 0.0f;
-            float cut_sum = 0.0f;
-            int cut_n = 0;
-            const float inv_sum = (sum_cal > 0.0f) ? (1.0f / sum_cal) : 0.0f;
-            for (int k = 0; k < n_valid; ++k) {
-                cum += w_cal[k] * inv_sum;
-                cut_sum += w_cal[k];
-                cut_n = k + 1;
-                if (top_p > 0.0f && top_p < 1.0f && cum >= top_p) break;
-            }
-
-            #pragma unroll
-            for (int c = 0; c < DF2_SEL_TOPK; ++c) s_q[c] = 0.0f;
-            if (cut_n == 0 || cut_sum <= 0.0f) {
-                s_q[ord[0]] = 1.0f;
-            } else {
-                const float inv_cut = 1.0f / cut_sum;
-                for (int k = 0; k < cut_n; ++k) {
-                    s_q[ord[k]] = w_cal[k] * inv_cut;
-                }
-            }
-
-            // Sample directly from the exact s_q written to out_q_rows (guarantees TVD = 0 & s_q[chosen] > 0!)
             const float u = df2_rng_u01(seed ^ 0xD1F2A5B0ULL, (uint64_t)e);
             float acc = 0.0f;
-            chosen = ord[0];
+            chosen = ord0;
             for (int c = 0; c < DF2_SEL_TOPK; ++c) {
                 if (s_q[c] <= 0.0f) continue;
                 chosen = c;
@@ -1205,13 +1487,125 @@ df2_walk_path_k(
             out_draft_toks[e] = tok;
             out_verify_toks[1 + e] = tok;
             out_conf[e] = s_q[chosen];
+            if (e == chosen_f) {
+                for (int c = 0; c < DF2_SEL_TOPK; ++c) s_q_fork[c] = s_q[c];
+            }
         }
         __syncwarp();
         if (lane < DF2_SEL_TOPK) {
             out_q_rows[e * DF2_SEL_TOPK + lane] = s_q[lane];
         }
-        prev_idx = __shfl_sync(0xffffffffu, chosen, 0);
+        chosen = __shfl_sync(0xffffffffu, chosen, 0);
+        if (e == chosen_f) fork_chosen_1 = chosen;
+        prev_idx = chosen;
     }
+
+    // Sample branch slots j = 0 .. (DF2_GAMMA - chosen_T) - 1 with (chosen_f, chosen_T) strictly invariant
+    // to realized trunk draws y_0..y_{T-1} (guaranteeing exact TVD = 0 everywhere, even on degenerate point mass!).
+    if (chosen_f >= 0) {
+        const float rem_mass = 1.0f - s_q_fork[fork_chosen_1];
+        const int lb = DF2_GAMMA - chosen_T;
+        int prev_b = 0;
+        for (int j = 0; j < lb; ++j) {
+            const int e = chosen_T + j;
+            const int lat = chosen_f + j;
+            int chosen_b = 0;
+            if (j == 0) {
+                if (lane == 0) {
+                    if (rem_mass > 1e-5f) {
+                        const float inv_rem = 1.0f / rem_mass;
+                        int first_nz = -1;
+                        for (int c = 0; c < DF2_SEL_TOPK; ++c) {
+                            if (c == fork_chosen_1 || s_q_fork[c] <= 0.0f) {
+                                s_q[c] = 0.0f;
+                            } else {
+                                s_q[c] = s_q_fork[c] * inv_rem;
+                                if (first_nz < 0) first_nz = c;
+                            }
+                        }
+                        const float u = df2_rng_u01(seed ^ 0xD1F2A5B0ULL, 0x100ULL + (uint64_t)e);
+                        float acc = 0.0f;
+                        chosen_b = (first_nz >= 0) ? first_nz : ((fork_chosen_1 + 1) & (DF2_SEL_TOPK - 1));
+                        for (int c = 0; c < DF2_SEL_TOPK; ++c) {
+                            if (s_q[c] <= 0.0f) continue;
+                            chosen_b = c;
+                            acc += s_q[c];
+                            if (acc >= u) break;
+                        }
+                    } else {
+                        // Degenerate point mass (q_1[y_1] == 1.0): valid 1-hot proposal on alternate cand -> still exact TVD = 0!
+                        chosen_b = (fork_chosen_1 + 1) & (DF2_SEL_TOPK - 1);
+                        for (int c = 0; c < DF2_SEL_TOPK; ++c) s_q[c] = (c == chosen_b) ? 1.0f : 0.0f;
+                    }
+                    const int32_t tok = cand_ids[lat * DF2_SEL_TOPK + chosen_b];
+                    s_branch_hist[0] = tok;
+                    out_chosen_idx[e] = chosen_b;
+                    out_draft_toks[e] = tok;
+                    out_verify_toks[1 + e] = tok;
+                    out_conf[e] = s_q[chosen_b];
+                }
+                __syncwarp();
+            } else {
+                float sc = -1e30f;
+                if (lane < DF2_SEL_TOPK) {
+                    sc = scores[(lat * DF2_SEL_TOPK + prev_b) * DF2_SEL_TOPK + lane];
+                    if (seen_bits != nullptr) {
+                        const int32_t tok = cand_ids[lat * DF2_SEL_TOPK + lane];
+                        if (tok >= 0 && tok < EOS_TOKEN) {
+                            bool seen = ((seen_bits[tok >> 5] >> (tok & 31)) & 1u) != 0u;
+                            if (!seen && n_extra > 0) {
+                                #pragma unroll
+                                for (int ex = 0; ex < 8; ++ex) {
+                                    if (ex < n_extra && cfg->extra_seen[ex] == tok) { seen = true; break; }
+                                }
+                            }
+                            if (!seen) {
+                                for (int prev = 0; prev < chosen_f; ++prev) {
+                                    if (s_draft_hist[prev] == tok) { seen = true; break; }
+                                }
+                            }
+                            if (!seen) {
+                                for (int bj = 0; bj < j; ++bj) {
+                                    if (s_branch_hist[bj] == tok) { seen = true; break; }
+                                }
+                            }
+                            if (seen) sc -= pres_pen;
+                        }
+                    }
+                }
+                if (lane < DF2_SEL_TOPK) s_sc[lane] = sc;
+                __syncwarp();
+                if (lane == 0) {
+                    int ord0 = 0;
+                    df2_build_stoch_q_row(s_sc, cfg, inv_temp, draft_temp_alpha, s_q, &ord0);
+                    const float u = df2_rng_u01(seed ^ 0xD1F2A5B0ULL, 0x100ULL + (uint64_t)e);
+                    float acc = 0.0f;
+                    chosen_b = ord0;
+                    for (int c = 0; c < DF2_SEL_TOPK; ++c) {
+                        if (s_q[c] <= 0.0f) continue;
+                        chosen_b = c;
+                        acc += s_q[c];
+                        if (acc >= u) break;
+                    }
+                    const int32_t tok = cand_ids[lat * DF2_SEL_TOPK + chosen_b];
+                    s_branch_hist[j] = tok;
+                    out_chosen_idx[e] = chosen_b;
+                    out_draft_toks[e] = tok;
+                    out_verify_toks[1 + e] = tok;
+                    out_conf[e] = s_q[chosen_b];
+                }
+                __syncwarp();
+            }
+            if (lane < DF2_SEL_TOPK) {
+                out_q_rows[e * DF2_SEL_TOPK + lane] = s_q[lane];
+            }
+            prev_b = __shfl_sync(0xffffffffu, chosen_b, 0);
+        }
+        if (lane == 0) df2_write_tree_meta(out_tree_meta, chosen_f, chosen_T, chosen_gain);
+        return;
+    }
+
+    if (lane == 0) df2_write_tree_meta(out_tree_meta, -1, DF2_GAMMA, 0.0f);
 }
 
 // ---- 11. Lossless Stochastic Speculative Rejection Verification ----
@@ -1230,6 +1624,7 @@ df2_ver_stage1_k(
     const float* __restrict__ logits,
     const int32_t* __restrict__ draft_toks,
     const SampleConfig* __restrict__ cfg,
+    const TreeMeta* __restrict__ tree_meta,
     float* __restrict__ pool_v,
     int32_t* __restrict__ pool_i,
     int vocab
@@ -1242,6 +1637,7 @@ df2_ver_stage1_k(
 
     const float pres_pen = cfg->presence_penalty;
     const uint32_t* seen_bits = (pres_pen != 0.0f) ? cfg->seen_bits : nullptr;
+    const uint32_t anc_mask = (tree_meta != nullptr) ? (uint32_t)tree_meta->attn_mask[b] : ((1u << (b + 1)) - 1u);
 
     const float* row = logits + (size_t)b * vocab;
     const int chunk = (((vocab + VER_CTAS - 1) / VER_CTAS) + 3) & ~3;
@@ -1265,7 +1661,7 @@ df2_ver_stage1_k(
                 if (!seen && b > 0) {
                     #pragma unroll
                     for (int e = 0; e < 7; ++e) {
-                        if (e < b && draft_toks[e] == idx) { seen = true; break; }
+                        if (((anc_mask >> (e + 1)) & 1u) && draft_toks[e] == idx) { seen = true; break; }
                     }
                 }
                 if (seen) v -= pres_pen;
@@ -1282,7 +1678,7 @@ df2_ver_stage1_k(
                 if (!seen && b > 0) {
                     #pragma unroll
                     for (int e = 0; e < 7; ++e) {
-                        if (e < b && draft_toks[e] == j) { seen = true; break; }
+                        if (((anc_mask >> (e + 1)) & 1u) && draft_toks[e] == j) { seen = true; break; }
                     }
                 }
                 if (seen) v -= pres_pen;
@@ -1426,6 +1822,47 @@ df2_ver_stage2_probs_k(
     }
 }
 
+__device__ __forceinline__ int32_t df2_sample_residual(
+    const int32_t* pids,
+    const float* ppr,
+    int cnt,
+    float p_scale,
+    const int32_t* cids,
+    const float* qrow,
+    uint64_t seed,
+    uint64_t salt
+) {
+    float res[VER_KMAX];
+    float rsum = 0.0f;
+    for (int k = 0; k < cnt; ++k) {
+        const int32_t tok = pids[k];
+        float qv = 0.0f;
+        for (int c = 0; c < DF2_SEL_TOPK; ++c) {
+            if (cids[c] == tok) { qv = qrow[c]; break; }
+        }
+        float rv = fmaxf(0.0f, p_scale * ppr[k] - qv);
+        res[k] = rv;
+        rsum += rv;
+    }
+    int32_t bonus = pids[0];
+    if (rsum > 1e-12f) {
+        const float u_res = df2_rng_u01(seed, salt) * rsum;
+        float acc = 0.0f;
+        for (int k = 0; k < cnt; ++k) {
+            acc += res[k];
+            if (acc >= u_res) { bonus = pids[k]; break; }
+        }
+    } else {
+        const float u_res = df2_rng_u01(seed, salt);
+        float acc = 0.0f;
+        for (int k = 0; k < cnt; ++k) {
+            acc += ppr[k];
+            if (acc >= u_res) { bonus = pids[k]; break; }
+        }
+    }
+    return bonus;
+}
+
 __global__ void __launch_bounds__(32)
 df2_ver_reject_k(
     const float* __restrict__ p_probs,
@@ -1436,23 +1873,29 @@ df2_ver_reject_k(
     const float* __restrict__ q_rows,
     const int32_t* __restrict__ chosen_idx,
     const SampleConfig* __restrict__ cfg,
+    const TreeMeta* __restrict__ tree_meta,
     int32_t stop_token_id,
     int n_draft,
     int use_block_verify,
-    int32_t* __restrict__ out_result
+    int32_t* __restrict__ out_result // [4]: [n_accept, bonus_tok, accepted_branch, branch_accept]
 ) {
     if (threadIdx.x != 0) return;
     const uint64_t seed = cfg->seed;
+
+    const bool forked = (tree_meta != nullptr && tree_meta->fork_pos >= 0 &&
+                         tree_meta->branch_len > 0 && n_draft == DF2_GAMMA);
+    const int fork_pos = forked ? tree_meta->fork_pos : -1;
+    const int trunk_n = forked ? tree_meta->trunk_len : n_draft;
+    const int branch_len = forked ? tree_meta->branch_len : 0;
+    const int b0 = trunk_n + 1;
 
     int tau = 0;
     float p_tau = 1.0f;
 
     if (use_block_verify) {
-        // Lossless Block Verification (Sun et al., ICLR 2025 / arXiv:2403.10444, Algorithm 2):
-        // Couples acceptance jointly across the draft block (strictly dominates token verification
-        // while preserving exact target distribution M_b^*).
+        // Lossless Block Verification (Sun et al., ICLR 2025 / arXiv:2403.10444, Algorithm 2) along trunk 0..trunk_n-1
         float p_cur = 1.0f;
-        for (int i = 1; i <= n_draft; ++i) {
+        for (int i = 1; i <= trunk_n; ++i) {
             const int e = i - 1;
             const int32_t d_tok = draft_toks[e];
             const int cnt = p_cnt[e];
@@ -1467,11 +1910,10 @@ df2_ver_reject_k(
             const float q_d = (cidx >= 0 && cidx < DF2_SEL_TOPK) ? q_rows[e * DF2_SEL_TOPK + cidx] : 1.0f;
 
             p_cur = (p_d > 0.0f && q_d > 0.0f) ? fminf(p_cur * (p_d / q_d), 1.0f) : 0.0f;
-            if (p_cur <= 0.0f) break; // p_j == 0 for all j >= i
+            if (p_cur <= 0.0f) break;
 
             float h_i = p_cur;
-            if (i < n_draft) {
-                // Z_i = sum_x max(p_i * p_target(x | X^i) - q_draft(x | X^i), 0)
+            if (i < trunk_n) {
                 const int ncnt = p_cnt[i];
                 const int32_t* npids = p_ids + i * VER_KMAX;
                 const float* nppr = p_probs + i * VER_KMAX;
@@ -1497,9 +1939,9 @@ df2_ver_reject_k(
             }
         }
     } else {
-        // Legacy Token Verification (Leviathan et al., Algorithm 1)
-        tau = n_draft;
-        for (int e = 0; e < n_draft; ++e) {
+        // Legacy Token Verification (Leviathan et al., Algorithm 1) along trunk 0..trunk_n-1
+        tau = trunk_n;
+        for (int e = 0; e < trunk_n; ++e) {
             const int32_t d_tok = draft_toks[e];
             const int cnt = p_cnt[e];
             const int32_t* pids = p_ids + e * VER_KMAX;
@@ -1522,18 +1964,19 @@ df2_ver_reject_k(
         }
     }
 
-    // Stop early if any accepted draft token is a stop/EOS token
+    // Stop early if any accepted trunk draft token is a stop/EOS token
     for (int e = 0; e < tau; ++e) {
         const int32_t d_tok = draft_toks[e];
         if (d_tok == stop_token_id || d_tok == EOS_TOKEN || d_tok == IM_END_TOKEN) {
             out_result[0] = e + 1;
             out_result[1] = d_tok;
+            out_result[2] = 0;
+            out_result[3] = 0;
             return;
         }
     }
 
-    if (tau < n_draft) {
-        // Sample exact residual r(x) = max(0, p_tau * p(x) - q(x)) at slot tau
+    if (tau < trunk_n) {
         const int cnt = p_cnt[tau];
         const int32_t* pids = p_ids + tau * VER_KMAX;
         const float* ppr = p_probs + tau * VER_KMAX;
@@ -1551,6 +1994,153 @@ df2_ver_reject_k(
             res[k] = rv;
             rsum += rv;
         }
+
+        // Exact TVD=0 Traversal Verification (arXiv:2505.12398) at fork node `fork_pos`!
+        if (forked && tau == fork_pos && rsum > 1e-12f) {
+            float p_res[VER_KMAX];
+            const float inv_rsum = 1.0f / rsum;
+            for (int k = 0; k < cnt; ++k) p_res[k] = res[k] * inv_rsum;
+
+            int tau_b = 0;
+            float p_tau_b = 1.0f;
+            if (use_block_verify) {
+                float p_cur_b = 1.0f;
+                for (int ib = 1; ib <= branch_len; ++ib) {
+                    const int j = ib - 1;
+                    const int eb = trunk_n + j;
+                    const int32_t d_tok = draft_toks[eb];
+                    const int bcnt = (j == 0) ? cnt : p_cnt[b0 + j - 1];
+                    const int32_t* bpids = (j == 0) ? pids : (p_ids + (b0 + j - 1) * VER_KMAX);
+                    const float* bppr = (j == 0) ? p_res : (p_probs + (b0 + j - 1) * VER_KMAX);
+
+                    float p_d = 0.0f;
+                    for (int k = 0; k < bcnt; ++k) {
+                        if (bpids[k] == d_tok) { p_d = bppr[k]; break; }
+                    }
+                    const int cidx = chosen_idx[eb];
+                    const float q_d = (cidx >= 0 && cidx < DF2_SEL_TOPK) ? q_rows[eb * DF2_SEL_TOPK + cidx] : 1.0f;
+
+                    p_cur_b = (p_d > 0.0f && q_d > 0.0f) ? fminf(p_cur_b * (p_d / q_d), 1.0f) : 0.0f;
+                    if (p_cur_b <= 0.0f) break;
+
+                    float h_ib = p_cur_b;
+                    if (ib < branch_len) {
+                        const int next_row = b0 + j; // verify slot of branch token j
+                        const int next_eb = trunk_n + ib;
+                        const int next_lat = fork_pos + ib;
+                        const int ncnt = p_cnt[next_row];
+                        const int32_t* npids = p_ids + next_row * VER_KMAX;
+                        const float* nppr = p_probs + next_row * VER_KMAX;
+                        const int32_t* ncids = cand_ids + next_lat * DF2_SEL_TOPK;
+                        const float* nqrow = q_rows + next_eb * DF2_SEL_TOPK;
+                        float z_ib = 0.0f;
+                        for (int k = 0; k < ncnt; ++k) {
+                            const int32_t tok = npids[k];
+                            float qv = 0.0f;
+                            for (int c = 0; c < DF2_SEL_TOPK; ++c) {
+                                if (ncids[c] == tok) { qv = nqrow[c]; break; }
+                            }
+                            z_ib += fmaxf(0.0f, p_cur_b * nppr[k] - qv);
+                        }
+                        const float denom = z_ib + (1.0f - p_cur_b);
+                        h_ib = (denom > 0.0f) ? (z_ib / denom) : 0.0f;
+                    }
+
+                    const float eta_ib = df2_rng_u01(seed, 0xD000ULL + (uint64_t)j);
+                    if (eta_ib < h_ib) {
+                        tau_b = ib;
+                        p_tau_b = p_cur_b;
+                    }
+                }
+            } else {
+                tau_b = branch_len;
+                for (int j = 0; j < branch_len; ++j) {
+                    const int eb = trunk_n + j;
+                    const int32_t d_tok = draft_toks[eb];
+                    const int bcnt = (j == 0) ? cnt : p_cnt[b0 + j - 1];
+                    const int32_t* bpids = (j == 0) ? pids : (p_ids + (b0 + j - 1) * VER_KMAX);
+                    const float* bppr = (j == 0) ? p_res : (p_probs + (b0 + j - 1) * VER_KMAX);
+                    float p_d = 0.0f;
+                    for (int k = 0; k < bcnt; ++k) {
+                        if (bpids[k] == d_tok) { p_d = bppr[k]; break; }
+                    }
+                    const int cidx = chosen_idx[eb];
+                    const float q_d = (cidx >= 0 && cidx < DF2_SEL_TOPK) ? q_rows[eb * DF2_SEL_TOPK + cidx] : 1.0f;
+                    const float u_acc = df2_rng_u01(seed, 0xD000ULL + (uint64_t)j);
+                    const bool accept = (p_d > 0.0f) && (p_d >= q_d || (u_acc * q_d < p_d));
+                    if (!accept) {
+                        tau_b = j;
+                        p_tau_b = 1.0f;
+                        break;
+                    }
+                }
+            }
+
+            if (tau_b == 0) {
+                // Both trunk & branch children rejected at fork_pos: exact 2nd residual norm(max(0, p_res - q_2))!
+                const int32_t bonus = df2_sample_residual(
+                    pids, p_res, cnt, 1.0f,
+                    cand_ids + fork_pos * DF2_SEL_TOPK,
+                    q_rows + trunk_n * DF2_SEL_TOPK,
+                    seed, 0xE000ULL
+                );
+                out_result[0] = fork_pos;
+                out_result[1] = bonus;
+                out_result[2] = 0;
+                out_result[3] = 0;
+                return;
+            }
+
+            // Stop early if any accepted branch token is a stop/EOS token
+            for (int j = 0; j < tau_b; ++j) {
+                const int32_t d_tok = draft_toks[trunk_n + j];
+                if (d_tok == stop_token_id || d_tok == EOS_TOKEN || d_tok == IM_END_TOKEN) {
+                    out_result[0] = fork_pos + j + 1;
+                    out_result[1] = d_tok;
+                    out_result[2] = 1;
+                    out_result[3] = j + 1;
+                    return;
+                }
+            }
+
+            if (tau_b < branch_len) {
+                const int row = b0 + tau_b - 1;
+                const int32_t bonus = df2_sample_residual(
+                    p_ids + row * VER_KMAX,
+                    p_probs + row * VER_KMAX,
+                    p_cnt[row],
+                    p_tau_b,
+                    cand_ids + (fork_pos + tau_b) * DF2_SEL_TOPK,
+                    q_rows + (trunk_n + tau_b) * DF2_SEL_TOPK,
+                    seed, 0xE000ULL + (uint64_t)tau_b
+                );
+                out_result[0] = fork_pos + tau_b;
+                out_result[1] = bonus;
+                out_result[2] = 1;
+                out_result[3] = tau_b;
+                return;
+            }
+
+            // Full alternate branch accepted! Sample bonus token from final branch slot (b0 + branch_len - 1)!
+            const int last_row = b0 + branch_len - 1;
+            const int lcnt = p_cnt[last_row];
+            const int32_t* lpids = p_ids + last_row * VER_KMAX;
+            const float* lppr = p_probs + last_row * VER_KMAX;
+            const float u_bon = df2_rng_u01(seed, 0xF000ULL + (uint64_t)branch_len);
+            float acc = 0.0f;
+            int32_t bonus = lpids[0];
+            for (int k = 0; k < lcnt; ++k) {
+                acc += lppr[k];
+                if (acc >= u_bon) { bonus = lpids[k]; break; }
+            }
+            out_result[0] = fork_pos + branch_len;
+            out_result[1] = bonus;
+            out_result[2] = 1;
+            out_result[3] = branch_len;
+            return;
+        }
+
+        // Standard trunk rejection (not at fork_pos, or straight chain)
         int32_t bonus = pids[0];
         if (rsum > 1e-12f) {
             const float u_res = df2_rng_u01(seed, 0xB000ULL + (uint64_t)tau) * rsum;
@@ -1569,22 +2159,26 @@ df2_ver_reject_k(
         }
         out_result[0] = tau;
         out_result[1] = bonus;
+        out_result[2] = 0;
+        out_result[3] = 0;
         return;
     }
 
-    // All n_draft accepted! Sample bonus token from slot n_draft!
-    const int cnt = p_cnt[n_draft];
-    const int32_t* pids = p_ids + n_draft * VER_KMAX;
-    const float* ppr = p_probs + n_draft * VER_KMAX;
-    const float u_bon = df2_rng_u01(seed, 0xC000ULL + (uint64_t)n_draft);
+    // All trunk_n accepted! Sample bonus token from slot trunk_n!
+    const int cnt = p_cnt[trunk_n];
+    const int32_t* pids = p_ids + trunk_n * VER_KMAX;
+    const float* ppr = p_probs + trunk_n * VER_KMAX;
+    const float u_bon = df2_rng_u01(seed, 0xC000ULL + (uint64_t)trunk_n);
     float acc = 0.0f;
     int32_t bonus = pids[0];
     for (int k = 0; k < cnt; ++k) {
         acc += ppr[k];
         if (acc >= u_bon) { bonus = pids[k]; break; }
     }
-    out_result[0] = n_draft;
+    out_result[0] = trunk_n;
     out_result[1] = bonus;
+    out_result[2] = 0;
+    out_result[3] = 0;
 }
 
 } // namespace
@@ -1725,8 +2319,10 @@ void q4_dflash2_select_path(
     const float* h_proj_f32, const int32_t* cand_ids, const float* unary_logits,
     const int32_t* anchor_tok_dev, const void* pred_cb_bf16, const void* succ_cb_bf16,
     float* scores_scratch, const qwen4::SampleConfig* cfg_dev, float draft_temp_alpha,
+    int tree_enable, float tree_margin,
     int32_t* out_draft_toks, int32_t* out_verify_toks,
-    float* out_q_rows, int32_t* out_chosen_idx, float* out_conf, void* stream
+    float* out_q_rows, int32_t* out_chosen_idx, float* out_conf,
+    qwen4::TreeMeta* out_tree_meta, void* stream
 ) {
     cudaStream_t s = (cudaStream_t)stream;
     qwen4::df2_score_lattice_k<<<qwen4::DF2_GAMMA, 256, 0, s>>>(
@@ -1737,15 +2333,16 @@ void q4_dflash2_select_path(
     );
     qwen4::df2_walk_path_k<<<1, 32, 0, s>>>(
         scores_scratch, cand_ids, anchor_tok_dev, cfg_dev, draft_temp_alpha,
-        out_draft_toks, out_verify_toks, out_q_rows, out_chosen_idx, out_conf
+        tree_enable, tree_margin,
+        out_draft_toks, out_verify_toks, out_q_rows, out_chosen_idx, out_conf, out_tree_meta
     );
 }
 
 void q4_dflash2_verify_stochastic(
     const float* target_logits, const int32_t* draft_toks,
     const int32_t* cand_ids, const float* q_rows, const int32_t* chosen_idx,
-    const qwen4::SampleConfig* cfg_dev, int32_t stop_token_id,
-    int n_draft, int vocab_size, int32_t* out_result, void* stream
+    const qwen4::SampleConfig* cfg_dev, const qwen4::TreeMeta* tree_meta_dev,
+    int32_t stop_token_id, int n_draft, int vocab_size, int32_t* out_result, void* stream
 ) {
     if (n_draft <= 0 || n_draft > 7) {
         fprintf(stderr, "[df2] q4_dflash2_verify_stochastic: n_draft=%d out of range [1, 7]\n", n_draft);
@@ -1763,7 +2360,7 @@ void q4_dflash2_verify_stochastic(
     const int B_ver = n_draft + 1;
     dim3 g1(qwen4::VER_CTAS, B_ver);
     qwen4::df2_ver_stage1_k<<<g1, 256, 0, s>>>(
-        target_logits, draft_toks, cfg_dev, qwen4::g_ver_pool_v, qwen4::g_ver_pool_i, vocab_size
+        target_logits, draft_toks, cfg_dev, tree_meta_dev, qwen4::g_ver_pool_v, qwen4::g_ver_pool_i, vocab_size
     );
     qwen4::df2_ver_stage2_probs_k<<<B_ver, 256, 0, s>>>(
         qwen4::g_ver_pool_v, qwen4::g_ver_pool_i, cfg_dev,
@@ -1776,7 +2373,7 @@ void q4_dflash2_verify_stochastic(
     }
     qwen4::df2_ver_reject_k<<<1, 32, 0, s>>>(
         qwen4::g_ver_p_probs, qwen4::g_ver_p_ids, qwen4::g_ver_p_cnt,
-        draft_toks, cand_ids, q_rows, chosen_idx, cfg_dev,
+        draft_toks, cand_ids, q_rows, chosen_idx, cfg_dev, tree_meta_dev,
         stop_token_id, n_draft, use_block_verify, out_result
     );
 }

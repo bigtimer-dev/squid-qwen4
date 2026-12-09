@@ -156,6 +156,7 @@ void q4_ple_layer_forward_oop(
     const float* conv_state_in, // [9, 8192] FP32
     float* conv_state_out,      // [9, 8192] FP32 (may alias conv_state_in)
     float* saved_norm_gated,    // optional [B, 8192] FP32 for speculative rollback
+    const qwen4::TreeMeta* tree_meta, // optional 1-fork tree metadata
     float* scratch_f32,         // >= B * 47,104 floats FP32
     int B,
     void* stream
@@ -165,6 +166,15 @@ void q4_ple_conv_advance(
     const float* saved_norm_gated, // [B, 8192] FP32
     float* conv_state_f32,         // [9, 8192] FP32
     int n_commit,
+    void* stream
+);
+
+void q4_ple_conv_advance_tree(
+    const float* saved_norm_gated, // [B, 8192] FP32
+    float* conv_state_f32,         // [9, 8192] FP32
+    int n_prefix,
+    int b0,
+    int m_branch,
     void* stream
 );
 
@@ -184,6 +194,7 @@ void q4_gdn_conv1d_silu_oop(
     const float* conv_state_in, // [3, 8192] FP32
     float* conv_state_out,      // [3, 8192] FP32
     float* qkv_out,             // [B, 8192] FP32
+    const qwen4::TreeMeta* tree_meta, // optional 1-fork tree metadata
     int B,
     void* stream
 );
@@ -192,6 +203,15 @@ void q4_gdn_conv1d_advance(
     const float* qkv_in,        // [B, 8192] FP32
     float* conv_state_f32,      // [3, 8192] FP32
     int n_commit,
+    void* stream
+);
+
+void q4_gdn_conv1d_advance_tree(
+    const float* qkv_in,        // [B, 8192] FP32
+    float* conv_state_f32,      // [3, 8192] FP32
+    int n_prefix,
+    int b0,
+    int m_branch,
     void* stream
 );
 
@@ -229,6 +249,8 @@ void q4_gdn_step_oop(
     float* ssm_state_out,       // [32, 128, 128] FP32
     void* out_f16,              // [B, 4096] FP16
     float* scratch_f32,
+    const qwen4::TreeMeta* tree_meta, // optional 1-fork tree metadata
+    float* fork_ssm_tmp,        // optional [32, 128, 128] FP32 temp buffer (aliased to logits_f32!)
     int B,
     void* stream
 );
@@ -239,6 +261,17 @@ void q4_gdn_ssm_replay(
     const float* beta_in,       // [B, 32] FP32
     float* ssm_state_f32,       // [32, 128, 128] FP32 (updated in-place by n_commit steps)
     int n_commit,
+    void* stream
+);
+
+void q4_gdn_ssm_replay_tree(
+    const float* qkv_conv,      // [B, 8192] FP32
+    const float* g_in,          // [B, 32] FP32
+    const float* beta_in,       // [B, 32] FP32
+    float* ssm_state_f32,       // [32, 128, 128] FP32 (updated along [0..n_prefix-1] then [b0..b0+m_branch-1])
+    int n_prefix,
+    int b0,
+    int m_branch,
     void* stream
 );
 
@@ -264,6 +297,28 @@ void q4_qsa_prep_store_kv(
     void* stream
 );
 
+void q4_qsa_prep_store_kv_tree(
+    const float* q_gate_in,
+    const float* k_in,
+    const float* v_in,
+    const void* q_norm_bf16,
+    const void* k_norm_bf16,
+    float* q_out,
+    float* gate_out,
+    void* k_cache,
+    void* v_cache,
+    void* k_scales,
+    void* v_scales,
+    const int32_t* pos_dev,
+    int pos_host,
+    int rope_pos_host,
+    const int32_t* mrope_pos_dev,
+    const qwen4::TreeMeta* tree_meta,
+    int B,
+    int kv_format,
+    void* stream
+);
+
 void q4_qsa_indexer_and_select(
     const float* idx_qk_in,     // [B, 640] FP32 ([Q(512) | K(128)])
     const void* q_norm_bf16,    // [128] BF16 (zero-centered 1+w)
@@ -283,6 +338,27 @@ void q4_qsa_indexer_and_select(
     void* stream
 );
 
+void q4_qsa_indexer_and_select_tree(
+    const float* idx_qk_in,
+    const void* q_norm_bf16,
+    const void* k_norm_bf16,
+    float* idx_tail_k,
+    int32_t* idx_tail_pos,
+    void* idx_k_pool_fp8,
+    float* idx_k_pool_scales,
+    float* scores_scratch,
+    int32_t* topk_blocks_out,
+    const int32_t* pos_dev,
+    int pos_host,
+    int rope_pos_host,
+    const int32_t* mrope_pos_dev,
+    const qwen4::TreeMeta* tree_meta,
+    void* branch_kpool_scratch, // >= 528 bytes scratch (aliased to ab.qkv_buf!)
+    int B,
+    int max_blocks,
+    void* stream
+);
+
 void q4_qsa_indexer_update_kpool_only(
     const float* idx_qk_in,     // [B, 640] FP32
     const void* k_norm_bf16,    // [128] BF16 (zero-centered 1+w)
@@ -294,6 +370,35 @@ void q4_qsa_indexer_update_kpool_only(
     int rope_pos_host,
     int B,
     int max_blocks,
+    void* stream
+);
+
+void q4_qsa_indexer_update_kpool_tree(
+    const float* idx_qk_in,
+    const void* k_norm_bf16,
+    float* idx_tail_k,
+    int32_t* idx_tail_pos,
+    void* idx_k_pool_fp8,
+    float* idx_k_pool_scales,
+    int pos_host,
+    int rope_pos_host,
+    int n_prefix,
+    int b0,
+    int m_branch,
+    int max_blocks,
+    void* stream
+);
+
+void q4_qsa_compact_branch_kv(
+    void* k_cache,
+    void* v_cache,
+    void* k_scales,
+    void* v_scales,
+    int base_kv,
+    int fork_pos,
+    int b0,
+    int m_branch,
+    int kv_format,
     void* stream
 );
 
@@ -311,6 +416,24 @@ void q4_qsa_attention(
     int kv_format,
     void* o_gated_f16,          // [B, 4096] FP16 (o * sigmoid(gate), ready for o_proj!)
     float* split_scratch,       // FlashDecoding split workspace
+    void* stream
+);
+
+void q4_qsa_attention_tree(
+    const float* q_in,
+    const float* gate_in,
+    const void* k_cache,
+    const void* v_cache,
+    const void* k_scales,
+    const void* v_scales,
+    const int32_t* topk_blocks,
+    const int32_t* pos_dev,
+    int pos_host,
+    const qwen4::TreeMeta* tree_meta,
+    int B,
+    int kv_format,
+    void* o_gated_f16,
+    float* split_scratch,
     void* stream
 );
 
@@ -590,12 +713,15 @@ void q4_dflash2_select_path(
     const void* succ_cb_bf16,   // [248320, 256] BF16 (mapped pinned host)
     float* scores_scratch,      // [7, 16, 16] FP32
     const qwen4::SampleConfig* cfg_dev, // nullable (null or inv_temp <= 0 => greedy)
-    float draft_temp_alpha,     // post-hoc draft temp sharpening factor (default 0.85; 1.0 = uncalibrated)
+    float draft_temp_alpha,     // post-hoc draft temp sharpening factor (default 0.90; 1.0 = uncalibrated)
+    int tree_enable,            // 1 = enable optimal B=8 1-fork diffusion tree, 0 = straight chain only
+    float tree_margin,          // minimum net expected token gain to emit a 1-fork tree
     int32_t* out_draft_toks,    // [7] INT32
     int32_t* out_verify_toks,   // [8] INT32 ([anchor_tok, draft[0..6]])
     float* out_q_rows,          // [7, 16] FP32
     int32_t* out_chosen_idx,    // [7] INT32
     float* out_conf,            // [7] FP32 (per-slot top-16 softmax confidence)
+    qwen4::TreeMeta* out_tree_meta, // [1] compact 64-byte tree metadata
     void* stream
 );
 
@@ -605,11 +731,12 @@ void q4_dflash2_verify_stochastic(
     const int32_t* cand_ids,    // [7, 16] INT32
     const float* q_rows,        // [7, 16] FP32
     const int32_t* chosen_idx,  // [7] INT32
-    const qwen4::SampleConfig* cfg_dev, // [1] (with base seed, inv_temp, top_p, top_k, min_p, seen_bits, presence_penalty)
+    const qwen4::SampleConfig* cfg_dev, // [1]
+    const qwen4::TreeMeta* tree_meta_dev, // optional 1-fork tree metadata
     int32_t stop_token_id,
     int n_draft,
     int vocab_size,
-    int32_t* out_result,        // [2] INT32: [n_accept, bonus_tok]
+    int32_t* out_result,        // [4] INT32: [n_accept, bonus_tok, accepted_branch, branch_accept]
     void* stream
 );
 
