@@ -12,6 +12,12 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+static inline void ple_cpu_relax(void) { _mm_pause(); }
+#else
+static inline void ple_cpu_relax(void) {}
+#endif
 
 static int g_ple_fd = -1;
 static Qwen4PleConfig g_cfg;
@@ -245,7 +251,7 @@ static void* ple_dec_worker_loop(void* argp) {
         int spins = 0;
         while ((g = atomic_load_explicit(&g_dec_gen, memory_order_seq_cst)) == seen) {
             if (atomic_load_explicit(&g_dec_stop, memory_order_relaxed)) return NULL;
-            if (++spins > 20000) {
+            if (++spins > 2000) {
                 pthread_mutex_lock(&g_dec_mu);
                 atomic_fetch_add_explicit(&g_dec_asleep, 1, memory_order_seq_cst);
                 if (atomic_load_explicit(&g_dec_gen, memory_order_seq_cst) == seen &&
@@ -255,6 +261,8 @@ static void* ple_dec_worker_loop(void* argp) {
                 atomic_fetch_sub_explicit(&g_dec_asleep, 1, memory_order_seq_cst);
                 pthread_mutex_unlock(&g_dec_mu);
                 spins = 0;
+            } else {
+                ple_cpu_relax();
             }
         }
         seen = g;
@@ -305,11 +313,13 @@ static void* ple_prefill_worker(void* argp) {
 static void gather_rows_internal(const int64_t* rows, int n_tokens, uint16_t* out_f16) {
     const size_t total = (size_t)n_tokens * QWEN4_PLE_NUM_HEADS;
     if (n_tokens <= 8) {
-        // Check RAM cache first on coordinator; batch misses across 4 NVMe reader threads!
-        int64_t miss_rows[PLE_ASYNC_MAX_TOK * QWEN4_PLE_NUM_HEADS];
+        // Check RAM cache first on coordinator; deduplicate misses before waking NVMe reader threads!
+        int64_t uniq_rows[PLE_ASYNC_MAX_TOK * QWEN4_PLE_NUM_HEADS];
         int miss_idx[PLE_ASYNC_MAX_TOK * QWEN4_PLE_NUM_HEADS];
+        int miss_uniq[PLE_ASYNC_MAX_TOK * QWEN4_PLE_NUM_HEADS];
         uint16_t miss_buf[PLE_ASYNC_MAX_TOK * QWEN4_PLE_NUM_HEADS * QWEN4_PLE_HEAD_DIM];
         int n_miss = 0;
+        int n_uniq = 0;
         for (size_t i = 0; i < total; ++i) {
             int64_t r = rows[i];
             if (g_cache_tag) {
@@ -319,14 +329,22 @@ static void gather_rows_internal(const int64_t* rows, int n_tokens, uint16_t* ou
                     continue;
                 }
             }
-            miss_rows[n_miss] = r;
+            int u = -1;
+            for (int k = 0; k < n_uniq; ++k) {
+                if (uniq_rows[k] == r) { u = k; break; }
+            }
+            if (u < 0) {
+                u = n_uniq++;
+                uniq_rows[u] = r;
+            }
             miss_idx[n_miss] = (int)i;
+            miss_uniq[n_miss] = u;
             n_miss++;
         }
         if (n_miss == 0) return;
-        if (g_dec_running && n_miss >= 4) {
-            g_dec_rows = miss_rows;
-            g_dec_total_rows = n_miss;
+        if (g_dec_running && n_uniq >= 4) {
+            g_dec_rows = uniq_rows;
+            g_dec_total_rows = n_uniq;
             g_dec_out = miss_buf;
             atomic_store_explicit(&g_dec_done, 0, memory_order_relaxed);
             uint32_t ng = atomic_load_explicit(&g_dec_gen, memory_order_relaxed) + 1;
@@ -336,19 +354,27 @@ static void gather_rows_internal(const int64_t* rows, int n_tokens, uint16_t* ou
                 pthread_cond_broadcast(&g_dec_cv);
                 pthread_mutex_unlock(&g_dec_mu);
             }
-            while (atomic_load_explicit(&g_dec_done, memory_order_acquire) < PLE_DEC_WORKERS) {}
+            while (atomic_load_explicit(&g_dec_done, memory_order_acquire) < PLE_DEC_WORKERS) {
+                ple_cpu_relax();
+            }
             for (int m = 0; m < n_miss; ++m) {
-                const uint16_t* src = miss_buf + (size_t)m * QWEN4_PLE_HEAD_DIM;
+                const uint16_t* src = miss_buf + (size_t)miss_uniq[m] * QWEN4_PLE_HEAD_DIM;
                 memcpy(out_f16 + (size_t)miss_idx[m] * QWEN4_PLE_HEAD_DIM, src, QWEN4_PLE_HEAD_DIM * sizeof(uint16_t));
-                if (g_cache_tag) {
-                    uint32_t s = ple_cache_slot(miss_rows[m]);
-                    memcpy(g_cache_val + (size_t)s * QWEN4_PLE_HEAD_DIM, src, QWEN4_PLE_HEAD_DIM * sizeof(uint16_t));
-                    g_cache_tag[s] = miss_rows[m];
+            }
+            if (g_cache_tag) {
+                for (int u = 0; u < n_uniq; ++u) {
+                    uint32_t s = ple_cache_slot(uniq_rows[u]);
+                    memcpy(g_cache_val + (size_t)s * QWEN4_PLE_HEAD_DIM, miss_buf + (size_t)u * QWEN4_PLE_HEAD_DIM, QWEN4_PLE_HEAD_DIM * sizeof(uint16_t));
+                    g_cache_tag[s] = uniq_rows[u];
                 }
             }
         } else {
+            for (int u = 0; u < n_uniq; ++u) {
+                read_one_row_f16(uniq_rows[u], miss_buf + (size_t)u * QWEN4_PLE_HEAD_DIM, 1);
+            }
             for (int m = 0; m < n_miss; ++m) {
-                read_one_row_f16(miss_rows[m], out_f16 + (size_t)miss_idx[m] * QWEN4_PLE_HEAD_DIM, 1);
+                const uint16_t* src = miss_buf + (size_t)miss_uniq[m] * QWEN4_PLE_HEAD_DIM;
+                memcpy(out_f16 + (size_t)miss_idx[m] * QWEN4_PLE_HEAD_DIM, src, QWEN4_PLE_HEAD_DIM * sizeof(uint16_t));
             }
         }
         return;
@@ -551,6 +577,31 @@ void qwen4_ple_prefetch_start(
     }
     pthread_mutex_lock(&g_bg_mu);
     while (g_bg_busy) pthread_cond_wait(&g_bg_cv_done, &g_bg_mu);
+    // Fast inline RAM-cache probe when background worker is idle: avoids waking bg thread on 100% cache hit!
+    if (g_cache_tag && n_tokens <= 8) {
+        int64_t rows[8 * QWEN4_PLE_NUM_HEADS];
+        int32_t pctx[2] = { prev_ctx[0], prev_ctx[1] };
+        qwen4_ple_hash_tokens(&g_cfg, tokens, n_tokens, pctx, 1, rows);
+        const size_t total = (size_t)n_tokens * QWEN4_PLE_NUM_HEADS;
+        int all_hit = 1;
+        for (size_t i = 0; i < total; ++i) {
+            uint32_t s = ple_cache_slot(rows[i]);
+            if (g_cache_tag[s] != rows[i]) { all_hit = 0; break; }
+        }
+        if (all_hit) {
+            for (size_t i = 0; i < total; ++i) {
+                uint32_t s = ple_cache_slot(rows[i]);
+                memcpy(out_f16 + i * QWEN4_PLE_HEAD_DIM, g_cache_val + (size_t)s * QWEN4_PLE_HEAD_DIM, QWEN4_PLE_HEAD_DIM * sizeof(uint16_t));
+            }
+            pthread_mutex_unlock(&g_bg_mu);
+            atomic_fetch_add_explicit(&g_stat_tokens, (uint64_t)n_tokens, memory_order_relaxed);
+            if (update_ctx) {
+                prev_ctx[0] = pctx[0];
+                prev_ctx[1] = pctx[1];
+            }
+            return;
+        }
+    }
     memcpy(g_bg_tokens, tokens, (size_t)n_tokens * sizeof(int32_t));
     g_bg_n_tokens = n_tokens;
     g_bg_prev_ctx[0] = prev_ctx[0];
