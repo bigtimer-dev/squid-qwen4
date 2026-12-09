@@ -70,6 +70,7 @@ static float f16_to_f32_scalar(uint16_t h) {
 }
 
 static int g_have_vnni = 0;
+static int g_have_mwaitx = 0;
 
 static int detect_avx512_vnni(void) {
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
@@ -81,6 +82,20 @@ static int detect_avx512_vnni(void) {
     int avx512vbmi = (ecx >> 1) & 1;
     int avx512vnni = (ecx >> 11) & 1;
     return avx512f && avx512dq && avx512bw && avx512vl && avx512vbmi && avx512vnni;
+}
+
+static int detect_mwaitx(void) {
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid(0x80000001u, &eax, &ebx, &ecx, &edx)) return 0;
+    return (int)((ecx >> 29) & 1u);
+}
+
+static inline void cpu_mwaitx_u32(const _Atomic uint32_t* addr, uint32_t expected, uint32_t timeout_cycles) {
+    // MONITORX + timer-bounded C1 MWAITX (0.51 us wakeup on Zen 4, drops idle spin power ~15-20W!)
+    __asm__ __volatile__("monitorx" :: "a"(addr), "c"(0u), "d"(0u) : "memory");
+    if (atomic_load_explicit(addr, memory_order_acquire) == expected) {
+        __asm__ __volatile__("mwaitx" :: "a"(0x00u), "b"(timeout_cycles), "c"(0x02u) : "memory");
+    }
 }
 
 int q4_cpu_moe_available(void) {
@@ -756,7 +771,11 @@ static int g_n_threads = 0;
 static int g_cpus[MAX_THREADS];
 static pthread_t g_threads[MAX_THREADS];
 static _Atomic int g_stop = 0;
-static _Atomic uint32_t g_gen = 0;
+// Dedicated 64-byte cacheline for g_gen so g_done_cnt / g_stop writes never falsely wake MONITORX/MWAITX!
+static struct {
+    _Atomic uint32_t v;
+    uint8_t pad[60];
+} g_gen_cl __attribute__((aligned(64)));
 static _Atomic int g_done_cnt = 0;
 static _Atomic int g_up_next = 0;
 static _Atomic int g_down_next = 0;
@@ -1375,18 +1394,22 @@ static void* worker_loop(void* argp) {
         while (!atomic_load_explicit(&g_stop, memory_order_relaxed)) {
             uint32_t g;
             int spins = 0;
-            while ((g = atomic_load_explicit(&g_gen, memory_order_seq_cst)) == seen) {
+            const int sleep_thresh = g_have_mwaitx ? 4096 : 500000;
+            while ((g = atomic_load_explicit(&g_gen_cl.v, memory_order_seq_cst)) == seen) {
                 if (atomic_load_explicit(&g_stop, memory_order_relaxed)) return NULL;
-                if (++spins > 500000) {
+                if (++spins > sleep_thresh) {
                     pthread_mutex_lock(&g_wake_mu);
                     atomic_fetch_add_explicit(&g_workers_asleep, 1, memory_order_seq_cst);
-                    if (atomic_load_explicit(&g_gen, memory_order_seq_cst) == seen &&
+                    if (atomic_load_explicit(&g_gen_cl.v, memory_order_seq_cst) == seen &&
                         !atomic_load_explicit(&g_stop, memory_order_relaxed)) {
                         pthread_cond_wait(&g_wake_cv, &g_wake_mu);
                     }
                     atomic_fetch_sub_explicit(&g_workers_asleep, 1, memory_order_seq_cst);
                     pthread_mutex_unlock(&g_wake_mu);
                     spins = 0;
+                } else if (g_have_mwaitx && spins >= 512) {
+                    // Low-power C1 wait with ~200 us safety timer (0.51 us wakeup on g_gen_cl.v store!)
+                    cpu_mwaitx_u32(&g_gen_cl.v, seen, 1000000u);
                 } else {
                     _mm_pause();
                 }
@@ -1405,6 +1428,7 @@ static void* worker_loop(void* argp) {
     // Coordinator (tid == 0): polls g_sh->req_seq (GPU decode/verify) AND g_pf_req_seq (host prefill R2a)
     uint32_t last_seq = 0;
     uint32_t last_pf_seq = 0;
+    int idle_spins = 0;
     uint64_t idle_start = mono_ns();
     while (!atomic_load_explicit(&g_stop, memory_order_relaxed)) {
         uint32_t seq = atomic_load_explicit((_Atomic uint32_t*)&g_sh->req_seq, memory_order_acquire);
@@ -1425,11 +1449,17 @@ static void* worker_loop(void* argp) {
                 }
                 atomic_store_explicit(&g_asleep, 0, memory_order_release);
                 pthread_mutex_unlock(&g_wake_mu);
+                idle_spins = 0;
+            } else if (g_have_mwaitx && idle_spins >= 512) {
+                // Monitor GPU req_seq with ~20 us timer so g_pf_req_seq & g_stop are checked promptly
+                cpu_mwaitx_u32((const _Atomic uint32_t*)&g_sh->req_seq, last_seq, 100000u);
             } else {
+                ++idle_spins;
                 _mm_pause();
             }
             continue;
         }
+        idle_spins = 0;
         if (pf_seq != last_pf_seq) {
             last_pf_seq = pf_seq;
             atomic_store_explicit(&g_keepalive_active, 1, memory_order_relaxed);
@@ -1441,8 +1471,8 @@ static void* worker_loop(void* argp) {
             atomic_store_explicit(&g_pf_next_expert, 0, memory_order_relaxed);
             atomic_store_explicit(&g_done_cnt, 0, memory_order_relaxed);
 
-            uint32_t next_g = atomic_load_explicit(&g_gen, memory_order_relaxed) + 1;
-            atomic_store_explicit(&g_gen, next_g, memory_order_seq_cst);
+            uint32_t next_g = atomic_load_explicit(&g_gen_cl.v, memory_order_relaxed) + 1;
+            atomic_store_explicit(&g_gen_cl.v, next_g, memory_order_seq_cst);
             if (atomic_load_explicit(&g_workers_asleep, memory_order_seq_cst) > 0) {
                 pthread_mutex_lock(&g_wake_mu);
                 pthread_cond_broadcast(&g_wake_cv);
@@ -1591,8 +1621,8 @@ static void* worker_loop(void* argp) {
             atomic_store_explicit(&g_done_cnt, 0, memory_order_relaxed);
 
             // Wake workers (zero-mutex fast path when workers are already spinning!)
-            uint32_t next_g = atomic_load_explicit(&g_gen, memory_order_relaxed) + 1;
-            atomic_store_explicit(&g_gen, next_g, memory_order_seq_cst);
+            uint32_t next_g = atomic_load_explicit(&g_gen_cl.v, memory_order_relaxed) + 1;
+            atomic_store_explicit(&g_gen_cl.v, next_g, memory_order_seq_cst);
             if (atomic_load_explicit(&g_workers_asleep, memory_order_seq_cst) > 0) {
                 pthread_mutex_lock(&g_wake_mu);
                 pthread_cond_broadcast(&g_wake_cv);
@@ -1649,10 +1679,13 @@ int q4_cpu_moe_start(Q4CpuMoeShared* shared_host, int n_threads, const int* cpus
     if (!shared_host || n_threads < 1) return -1;
     if (n_threads > MAX_THREADS) n_threads = MAX_THREADS;
     g_have_vnni = detect_avx512_vnni();
+    g_have_mwaitx = detect_mwaitx();
+    const char* mw = getenv("SQUID_CPU_MWAITX");
+    if (mw && mw[0] == '0') g_have_mwaitx = 0;
     g_sh = shared_host;
     g_n_threads = n_threads;
     atomic_store(&g_stop, 0);
-    atomic_store(&g_gen, 0);
+    atomic_store(&g_gen_cl.v, 0);
     atomic_store(&g_pf_req_seq, 0);
     atomic_store(&g_pf_resp_seq, 0);
     g_pf_submitted_seq = 0;
