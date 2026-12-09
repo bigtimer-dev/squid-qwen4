@@ -29,17 +29,22 @@ Supported checkpoints:
 1. RECOMMENDED PRESETS (also selectable in SquidCtl)
 --------------------------------------------------------------------------------
 
-A) DAILY DRIVER — 128K VRAM Q4 KV + NVFP4 + DFlash 2 + Prompt Lookup (Recommended)
-   Best all-around speed and accuracy up to 128K context on 8 GB VRAM.
+A) DAILY DRIVER — 128K VRAM Q4 KV + NVFP4 + DFlash 2 Trees + 128K Suffix Automaton (Recommended)
+   Best all-around speed and accuracy up to 128K context on 8 GB VRAM (0% quantization loss).
    Keeps all 10 QSA layers' 128K Q4 KV directly in VRAM (only 680 MiB!), runs
    RadixArk's DFlash 2 block-8 diffusion drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`,
    only 159 MiB VRAM in NVFP4 + 242.5 MiB pinned host codebooks, pruned 98K draft
-   vocab, confidence-gated adaptive {2, 7} verify width; falls back to native
-   host-MoE MTP if checkpoint absent) + zero-VRAM Prompt Lookup, caches 3,095
-   hottest experts across all 40 layers (327 dynamic Bank-A + 2,768 persistent
-   Bank-B seeded from the blended multi-domain routing prior), uses B=2048 disjoint-aliased
-   prefill + 64-slot ring-buffered PCIe MoE + Ada FP8 TC + Tensor Core QSA indexer/attention
-   (1,203–1,293 tok/s prefill!), and enables the 2 GiB RAM PrefixStore (27x TTFT).
+   vocab, exact Expected-Prefix-Length Backward DP, fixed-budget B<=8 1-fork lossless
+   diffusion trees with TreeWY + Traversal Verification, TVD=0 alpha=0.90 draft
+   calibration + target-support alignment, 3-tier adaptive {2, 4, 7} verify width across
+   6 verify graphs; falls back to native host-MoE MTP if checkpoint absent) + full-128K
+   O(1) Suffix Automaton (`--lookup`, 14.5 MiB RAM, 0 VRAM), caches 3,115 hottest VRAM
+   experts across all 40 layers (327 Bank-A + 2,788 Bank-B: 1,024 pinned + 1,764
+   session-adaptive unique-step EWMA/Least-Stale with pipelined draft-window warming),
+   uses Fiddler CPU+PCIe hybrid prefill split + Ada FP8 TC + direct-NVFP4 TC MoE +
+   window-matched L+1 PCIe prefetch + lossless TC split-K QSA (1,263–1,523 tok/s prefill!),
+   and enables the 2 GiB RAM PrefixStore with 16 MiB ping-pong pinned bounce D2H/H2D
+   and refcounted async background disk persistence (27x multi-turn TTFT).
 
    Stock Qwen4-35B-A3B (via launcher / SquidCtl):
      MODEL=qwen4 QWEN4_MODE=nvfp4 QWEN4_KV=q4 QWEN4_EFFORT=high \
@@ -63,23 +68,24 @@ A) DAILY DRIVER — 128K VRAM Q4 KV + NVFP4 + DFlash 2 + Prompt Lookup (Recommen
        --prior tools/decode-cache/qwen4-35b-a3b-routing-prior.bin \
        --host 127.0.0.1 --port 8080
 
-   Measured (RTX 4060 Laptop 8 GB, Session 4 qualification 2026-12-07):
-     - Cold load time: ~12.1 s on `chattr +C` nocow Btrfs (~19–20 s on compressed Btrfs; DFlash 2 NVFP4 cache loads in 0.17–0.27 s; 159.2 MiB DFlash 2 VRAM + 3,095 cached experts = 126 MiB free)
-       First DFlash 2 launch writes `qwen4-dflash2-nvfp4.cache` inside the DFlash 2 dir; saves 242 MiB host RAM vs host-MoE MTP!
-     - DFlash 2 short decode (`--dflash2 --dflash2-mode nvfp4 --dflash2-vocab 98304 --lookup`, adaptive `{2, 7}`, Block Verification, 2-stage cp.async + fused TC NVFP4 dense + GPU MoE, v2blend prior + bulk post-prefill Bank-A):
+   Measured (RTX 4060 Laptop 8 GB + Ryzen 9 8945HS, `--ctx 131072`, 0% quantization loss):
+     - Startup & first-request TTFT: ~12.1 s nocow Btrfs cold load (~17.5 s warm / ~19–20 s compressed Btrfs; DFlash 2 NVFP4 cache loads in 0.17–0.27 s via 2-stream H2D + 4K zero-copy O_DIRECT); post-init async Bank-B H2D cuts first-request TTFT -65% (559 ms -> 188–196 ms); 3,115 cached VRAM experts (1,024 pinned + 1,764 dynamic Bank-B + 327 Bank-A), 92 MiB init / 15 MiB steady free VRAM across 6 verify graphs {2, 4, 7}.
+     - DFlash 2 lossless decode (`--dflash2 --dflash2-mode nvfp4 --dflash2-vocab 98304 --lookup`, 3-tier `{2, 4, 7}`, `B<=8` 1-fork trees, `alpha=0.90`, 128K Suffix Automaton):
          * HumanEval Coding (`40` problems, `effort=off`, executed unit tests): 196.15 tok/s median (38/40 = 95.0% pass@1, 0% loss; opt-in `SQUID_MOE_SPEC_BUDGET=12`: 206.25 tok/s @ 39/40)
-         * Warm GSM8K Math (`effort=high`): 147.0–164.9 tok/s (peak 174.9 tok/s, +58–77% vs MTP 1's 93.09 tok/s; exact BF16 AL=5.86; fixed B=8 step 37.46 ms)
-         * Warm TypeScript CRUD Code (`effort=off`): 120.3–139.0 tok/s (+28–48% vs MTP 1's 93.85 tok/s)
-         * Stochastic Stock (`T=1.0, top_p=0.95, top_k=20`, Block Verification): +6.0% median vs token verify (94.35 vs 89.08 tok/s, 64.2% acc)
-         * OBLITERATED (`effort=high`, stochastic `T=0.70, min_p=0.08, top_k=0`, Block Verification): +4.1% mean / +5.8% AL vs token verify (101.4–112+ tok/s, 100% lossless)
-     - DFlash 2 long-context decode (`1K -> 64K`, `--ctx 131072`): 98.38 / 153.02 / 146.71 / 141.71 tok/s (+27–93% vs MTP 1!)
-     - Long-context prefill (`1K -> 64K`, Ada `sm_89` FP8 `cublasLtMatmul` + B=2048 + TC QSA + 64-slot ring): 701.8 / 1,292.8 / 1,233.8 / 1,202.8 tok/s (64K in 54.5 s!)
-     - 16K Dual-Needle Retrieval (FP8 prefill): 2/2 exact PASS (`13.8 s` vs `14.2 s` FP16; MMLU-Pro 11/20 vs FP16 9/20)
+         * Greedy `math_high` (`effort=high`): 188.4–188.9 tok/s (dl=5.93; +33% vs 141.8 baseline)
+         * Code-Edit (`code_edit_go`, 8.7K ctx): 164.2–188.7 tok/s (+34.0% via 128K Suffix Automaton, BIT-EXACT)
+         * Repetitive JSONL (`rep_jsonl`, 4.4K ctx): 149.2–159.0 tok/s (+49.6% via 128K Suffix Automaton, BIT-EXACT)
+         * Medium-Entropy Prose (`noir_prose`): +12.9% via `B<=8` 1-fork lossless diffusion trees (0 extra VRAM)
+         * Stochastic TVD=0 (`alpha=0.90` draft calibration + target-support alignment + Traversal Verification): +16.7% (6-prompt mean 122.4 tok/s; `T=0.70, min_p=0.08`: 115–126 tok/s)
+     - DFlash 2 long-context decode (`8K / 32K / 64K`, `--ctx 131072`): ~170 / 190.4 / 196.7 tok/s (`64K` +38.8% vs 141.7, completely flat to 64K!)
+     - Long-context prefill (`1K / 8K / 32K / 64K`, Fiddler CPU+PCIe split + Ada FP8 TC + direct-NVFP4 TC MoE + window-matched L+1 prefetch + TC split-K QSA): 1,262.6 / 1,522.7 / 1,448.2 / 1,409.0 tok/s (64K in 46.51 s, down from 54.5 s; 1K +80%!)
+     - 12.4K Dual-Archive Needle Retrieval (hybrid prefill + trees): 2/2 exact PASS (BIT-EXACT) @ 1,250.8 tok/s prefill / 73.6 tok/s decode (10.6K: 127.9 tok/s decode)
+     - CPU MoE (`cpu/cpu_moe_qwen4.c`, Zen 4 AVX-512 + zero-spill M=3..8 + MONITORX/MWAITX): warm `cpu_moe_avg` 244.3 us (-14.4% vs 285.3 us)
      - Fallback Host-MoE MTP (`--mtp 1 --mtp-vocab 98304 --lookup`): 99.7–100.1 tok/s short median (peak 106.1 tok/s), 77–81 tok/s @ 8K–64K
      - No-spec baseline (`--mtp 0`): 71.45 tok/s median; short prefill median: 189–212 ms
      - 121,716-token (93% of 128K ctx, `--mtp 1`): 1,041.9 tok/s prefill (116.8 s), 67.30 tok/s decode (85.3% acc)
      - 106,358-token dual-needle-in-a-haystack (35% & 80% depth, `--mtp 1`): 2/2 exact PASS @ 69.90 tok/s decode (92.3% acc)
-     - Multi-turn PrefixStore (2,335-tok system prompt): cold 4,689.2 ms -> RAM hit 166.3–172.1 ms (27x–28x) -> disk restore 660.9 ms (7.1x, bit-exact)
+     - Multi-turn PrefixStore: cold 4,689.2 ms -> RAM hit 166.3–172.1 ms (27x–28x) -> `--cache-dir` Turn-1 -123 to -577 ms wall via async bg writer, disk restore 627–661 ms (7.0x–7.1x, bit-exact RAM==disk)
      - Vision (PNG/JPEG/WebP, OpenAI `image_url` & `--image`): 0 permanent VRAM (runs in prefill scratch, fits up to 2,360 tok/img @ 128K),
        ~855 MiB pinned RAM loaded lazily on first image (~1.35 s), 107–184 ms encode (64–300 tok), multi-turn prefix + LRU vision caching
 
@@ -161,10 +167,10 @@ CLI flags (`squid-qwen4 serve <packed_model_dir>`):
   --dflash2-mode <nvfp4|fp8|exact> DFlash 2 draft weight precision (default: nvfp4 = 159 MiB VRAM total)
   --dflash2-vocab <N>            Pruned DFlash 2 draft LM-head vocab rows (default: 98304; 0 = full 248320)
   --dflash2-k <1..7>             Max DFlash 2 draft tokens per step (default: 7)
-  --dflash2-no-adaptive          Disable confidence-gated adaptive {2, 7} verify width (always verify K)
+  --dflash2-no-adaptive          Disable online EWMA adaptive {2, 4, 7} verify width (always verify K)
   --mtp [K]                      Native 1-layer host-MoE MTP speculative decoding (1 recommended; 0 = off)
   --mtp-vocab <N>                Pruned MTP draft LM-head vocab rows (default: 98304; 0 = full 248320)
-  --lookup                       Enable zero-VRAM Prompt Lookup n-gram speculative decoding (stacks with MTP)
+  --lookup                       Enable zero-VRAM 128K O(1) Suffix Automaton speculation (stacks with DFlash 2 & MTP)
   --prior <PATH>                 Routing prior binary (tools/decode-cache/qwen4-35b-a3b-routing-prior.bin)
   --cache-dir <DIR>              Optional disk directory for persistent `.q4kv` multi-turn PrefixStore slots
   --no-prefix-disk               Disable disk persistence for PrefixStore (RAM-only)
@@ -198,7 +204,12 @@ Environment variables:
   SQUID_PREFILL_CHUNK=2048       Prefill chunk size (default: 2048 for ctx<=256K, 1024 for >256K; range 256–2048)
   SQUID_PREFILL_FP8=1            Ada sm_89 per-token row-scaled FP8 Tensor Core prefill (1=on default, 0=FP16 fallback)
   SQUID_PREFILL_FP8_FAST=0       cuBLASLt FP8 fast_accum mode (0=full FP32 promotion default; 1=faster, slightly less exact)
-  SQUID_DFLASH2_TOKEN_VERIFY=0   0 = lossless Block Verification (default, +4–6% stochastic); 1 = legacy token verify
+  SQUID_PREFILL_CPU_CNT_MAX=36   Fiddler/HybriMoE CPU+PCIe prefill split: max tokens/expert routed to 8 AVX-512 cores (0=off)
+  SQUID_PREFILL_XPF_MAX=-1       Cross-layer L+1 prefill PCIe prefetch cap (-1=auto: 16 GDN / 24 QSA for B>=1536; 0=off)
+  SQUID_DFLASH2_DRAFT_ALPHA=0.90 Post-hoc draft temperature calibration exponent on DFlash 2 q_rows (TVD=0, range 0.25–2.0)
+  SQUID_DFLASH2_TREE=1           1 = fixed-budget B<=8 1-fork lossless diffusion trees (TreeWY + Traversal Verification); 0 = off
+  SQUID_DFLASH2_TREE_MARGIN=<F>  Min expected-token gain margin to fork (default: 0.08 greedy / 0.06 stochastic; range 0.0–2.0)
+  SQUID_DFLASH2_TOKEN_VERIFY=0   0 = lossless Block/Traversal Verification (default, TVD=0); 1 = legacy token verify
   SQUID_MOE_SPEC_BUDGET=0        Opt-in cache-aware MoE-Spec CPU expert cap per layer during B>1 verify (0=exact default;
                                  12 = coding turbo: +5% / 206 tok/s HumanEval @ 83/108 parity; 8 = +17% coding but -4.4pp MMLU-Pro)
   SQUID_MOE_SPEC_MIN_WT=0        Opt-in min aggregate router weight for uncached CPU experts (0=off; BUDGET=12 is superior)
@@ -207,10 +218,13 @@ Environment variables:
   SQUID_NO_WEIGHT_CACHE=1        Bypass disk-cached pre-quantized dense/MTP weight caches (force rebuild)
   SQUID_MTP_VRAM_EXPERTS=1       Escape hatch: pin MTP experts in VRAM instead of host RAM (-256 Bank-B slots)
   SQUID_CPU_MOE=1                Enable 8-thread AVX-512 VNNI i16 CPU MoE on CPUs 0–7
+  SQUID_CPU_MWAITX=1             Zen 4 MONITORX/MWAITX hardware C1 wait in CPU MoE worker pool (1=on default, 0=spin/futex)
   SQUID_CPU_MOE_KEEPALIVE=20     Hold AMD FCLK awake for 20 ms between bursts (CPU 15)
   SQUID_QWEN4_VRAM_LAYERS=0      0 = Global Top-K Bank-B across all 40 layers (BEST with --prior!)
                                  1..12 = pin first N full MoE layers in VRAM (best without --prior)
-  SQUID_DECODE_CACHE_N2=<N>      Override persistent Bank-B expert slot count (auto leaves ~128 MiB free)
+  SQUID_DCACHE_PIPELINE=1        1-step pipelined draft-window Bank-A/B cache warming (1=on default, 0=off)
+  SQUID_DECODE_CACHE_KEEP_MB=94  VRAM headroom reserved for CUDA Graphs (auto: 94 MiB for 6-graph {2,4,7} DFlash 2, 68 otherwise; min 48)
+  SQUID_DECODE_CACHE_N2=<N>      Override persistent Bank-B expert slot count (auto leaves SQUID_DECODE_CACHE_KEEP_MB free)
   SQUID_VISION=1                 Enable native multimodal vision (1=on default, 0=disable; 0 VRAM cost until used)
   SQUID_IMAGE_MAX_TOKENS=1600    Per-image visual token cap via Qwen3-VL smart_resize (32x32 px/tok; scratch fits up to ~3,098 @ 128K)
   SQUID_VISION_DUMP=<PREFIX>     Optional debug dump of ViT stage tensors (.embed/.l0/.enc/.emb) for parity checks
@@ -222,19 +236,24 @@ Environment variables:
 3. HARDWARE & OPERATING RECOMMENDATIONS
 --------------------------------------------------------------------------------
 
-1. ALWAYS use DFlash 2 (`--dflash2`, recommended) or Host-MoE MTP (`--mtp 1`) + Prompt Lookup (`--lookup`):
+1. ALWAYS use DFlash 2 (`--dflash2`, recommended) or Host-MoE MTP (`--mtp 1`) + 128K Suffix Automaton (`--lookup`):
    - **DFlash 2 (`RadixArk/Qwen4-35B-A3B-Dflash2`, `--dflash2-mode nvfp4 --dflash2-vocab 98304`)** lifts
-     math & code decode to **`147–196 tok/s`** (`+58–96%` vs MTP 1, peak `206 tok/s` w/ opt-in MoE-Spec) and **`8K–64K` long-context decode to `141.7–153.0 tok/s`**
-     (`+75–93%` vs MTP 1), while costing only **`159 MiB` VRAM** (`3,095` cached experts) and using `242 MiB` LESS
-     host RAM than host-MoE MTP. Confidence-gated adaptive `{2, 7}` verification automatically protects open-ended
-     prose (`84.8+ tok/s`, `+68%` over fixed `K=7`) and stochastic sampling (`101.4–112+ tok/s` on OBLITERATED).
+     greedy math & HumanEval code decode to **`188–196 tok/s`** (`+90–96%` vs MTP 1, peak `206 tok/s` w/ opt-in MoE-Spec),
+     code-edit to **`164–189 tok/s`** (`+34%` via 128K Suffix Automaton), repetitive JSONL to **`149–159 tok/s`** (`+50%`),
+     and **`8K–64K` long-context decode to `170–196.7 tok/s`** (`64K` `+38.8%` vs `141.7`, flat to 64K!), while costing only
+     **`159 MiB` VRAM** (`3,115` cached experts, `92 MiB` init / `15 MiB` steady free VRAM across `6` verify graphs `{2, 4, 7}`)
+     and using `242 MiB` LESS host RAM than host-MoE MTP. `B<=8` 1-fork lossless diffusion trees (`+13%` medium-entropy) and
+     TVD=0 `alpha=0.90` draft calibration + Traversal Verification (`+16.7%` stochastic, `122.4 tok/s` mean / `115–126 tok/s` at `T=0.70, min_p=0.08`)
+     work automatically with 0% precision loss.
    - **Host-MoE MTP (`--mtp 1 --mtp-vocab 98304`)** requires no extra download and still lifts unseen decode from
      `71.45` to `99.7–100.1 tok/s` (`+40%`) and `64K` decode to `78–81 tok/s`, with exact mathematically lossless output.
    - Both drafters work identically on BOTH `Qwen4-35B-A3B` and `Qwen4-35B-A3B OBLITERATED`.
 2. ALWAYS use Global Top-K (`SQUID_QWEN4_VRAM_LAYERS=0`) with the routing prior:
-   With a multi-domain prior + online Bank-A EWMA adaptation, global top-3,129 experts
-   across all 40 layers cover ~80–94% of active routing vs ~62% for pinning 10–12 whole
-   layers (+10–15 tok/s faster decode). Both stock and OBLITERATED share the same
+   With a multi-domain prior + online Bank-A/Bank-B session-adaptive unique-step EWMA/Least-Stale
+   warming (`1,024` pinned + `1,764` dynamic Bank-B + `327` Bank-A = `3,115` cached experts w/ DFlash 2),
+   global top-K experts across all 40 layers cover ~80–94% of active routing vs ~62% for pinning 10–12 whole
+   layers (+10–15 tok/s faster decode), while post-init async Bank-B H2D cuts first-request TTFT by -65%
+   (`559 ms -> 188–196 ms`). Both stock and OBLITERATED share the same
    `qwen4-35b-a3b-routing-prior.bin` because OBLITERATED leaves all MoE routers untouched.
 3. Use `min_p=0.08` with `Qwen4-35B-A3B OBLITERATED`:
    - Thinking mode: `T=0.70, top_p=0.95, min_p=0.08, top_k=0` (prunes the suppressed refusal tail
@@ -244,10 +263,11 @@ Environment variables:
      the Fast Instant Reply preset in SquidCtl).
    - Deterministic code generation: `T=0.0` (Greedy chip in SquidCtl).
 4. PrefixStore for coding agents & multi-turn chat (`SQUID_PREFIX_RAM_MB=2048`):
-   - Enabled by default in RAM (0 extra VRAM, up to 16 LRU slots): repeated system prompts
-     and tool schemas drop from `~4.7 s` prefill to `~170 ms` (**27× faster**).
+   - Enabled by default in RAM (0 extra VRAM, up to 16 LRU slots, 16 MiB ping-pong pinned bounce D2H/H2D):
+     repeated system prompts and tool schemas drop from `~4.7 s` prefill to `~170 ms` (**27× faster**).
    - Pass `--cache-dir ~/.cache/squid-qwen4/prefix` (or set `QWEN4_PREFIX_DIR` in SquidCtl)
-     if you also want `.q4kv` snapshots to survive server restarts (`7.1×` warm restore).
+     if you also want `.q4kv` snapshots to survive server restarts via the refcounted background disk
+     writer (`-123 to -577 ms` Turn-1 wall, `7.0×–7.1×` warm restore, bit-exact `RAM==disk`).
 5. Keep `QWEN4_BASIN=0` up to 128K (`--kv q4`):
    Because 30 of Qwen4's 40 layers are O(1) Gated DeltaNet (61.5 MiB total for ANY context),
    only 10 GQA-8 QSA layers store KV. At 128K in Q4, all 10 layers take just 680 MiB VRAM.
