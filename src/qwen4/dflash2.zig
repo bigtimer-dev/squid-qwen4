@@ -44,6 +44,7 @@ pub const DFlash2Config = struct {
     lm_vocab: u32 = 98304,
     max_draft_k: u32 = gamma, // 1..7 upper bound on verify width
     adaptive_k: bool = true,  // confidence-gated dynamic verify width (2 or max_draft_k)
+    draft_temp_alpha: f32 = 0.85, // post-hoc draft calibration temperature multiplier (arXiv:2611.33111)
 
     pub inline fn is_active(self: DFlash2Config) bool {
         return self.dir.len > 0;
@@ -203,6 +204,7 @@ pub const DFlash2 = struct {
     enabled: bool = false,
     mode: constants.QuantMode = .nvfp4,
     lm_vocab: u32 = constants.vocab_size,
+    draft_temp_alpha: f32 = 0.85,
     ckpt_hash: u64 = 0,
 
     weights_arena: vram_arena.VRAMArena = .{},
@@ -307,6 +309,12 @@ pub const DFlash2 = struct {
         else
             (cfg.lm_vocab & ~@as(u32, 15));
         self.lm_vocab = @max(eff_v, 1024);
+        self.draft_temp_alpha = cfg.draft_temp_alpha;
+        if (std.c.getenv("SQUID_DFLASH2_DRAFT_ALPHA")) |env_p| {
+            if (std.fmt.parseFloat(f32, std.mem.span(env_p))) |v| {
+                if (v >= 0.25 and v <= 2.0) self.draft_temp_alpha = v;
+            } else |_| {}
+        }
         self.ckpt_hash = sf.header_hash();
 
         const dk = dense_kind_for(cfg.mode);
@@ -641,6 +649,7 @@ pub const DFlash2 = struct {
             self.succ_cb_dev.?,
             self.sel_scores.?,
             cfg_dev,
+            self.draft_temp_alpha,
             self.draft_toks_dev.?,
             self.verify_toks_dev.?,
             self.q_rows.?,

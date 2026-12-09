@@ -500,6 +500,7 @@ pub extern "c" fn q4_dflash2_select_path(
     succ_cb_bf16: *const anyopaque,
     scores_scratch: [*]f32,
     cfg_dev: ?*const CSampleConfig,
+    draft_temp_alpha: f32,
     out_draft_toks: [*]i32,
     out_verify_toks: [*]i32,
     out_q_rows: [*]f32,
