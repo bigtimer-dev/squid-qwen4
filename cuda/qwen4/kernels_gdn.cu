@@ -122,85 +122,80 @@ gdn_register_recurrent_k(
         s_reg[r] = S_in_head[(size_t)(k_base + r) * GDN_HEAD_DIM + v_col];
     }
 
-    __shared__ float sq[GDN_HEAD_DIM];
-    __shared__ float sk[GDN_HEAD_DIM];
-    __shared__ float sv[32];
-    __shared__ float red[4][32];
-    __shared__ float s_decay;
-    __shared__ float s_beta;
-    __shared__ float s_q_inv;
-    __shared__ float s_k_inv;
+    // Double-buffered SMEM cuts barriers from 7 -> 4 per token (bit-exact arithmetic order!)
+    __shared__ float sq[2][GDN_HEAD_DIM];
+    __shared__ float sk[2][GDN_HEAD_DIM];
+    __shared__ float sv[2][32];
+    __shared__ float red_norm[2][4][2];
+    __shared__ float red_kv[2][4][32];
+    __shared__ float red_o[2][4][32];
+    __shared__ float s_decay[2];
+    __shared__ float s_beta[2];
 
     for (int t = 0; t < B; ++t) {
+        const int buf = t & 1;
         const float* row = qkv_conv + (size_t)t * GDN_CONV_DIM;
         const float* q_ptr = row + (size_t)kh * GDN_HEAD_DIM;
         const float* k_ptr = row + GDN_KEY_DIM + (size_t)kh * GDN_HEAD_DIM;
         const float* v_ptr = row + 2 * GDN_KEY_DIM + (size_t)vh * GDN_HEAD_DIM;
 
-        // Cooperatively load Q[128], K[128] and compute their L2 norms
         float qv = q_ptr[threadIdx.x];
         float kv = k_ptr[threadIdx.x];
-        sq[threadIdx.x] = qv;
-        sk[threadIdx.x] = kv;
-        if (threadIdx.x < 32) sv[threadIdx.x] = v_ptr[vtile * 32 + threadIdx.x];
+        if (threadIdx.x < 32) sv[buf][threadIdx.x] = v_ptr[vtile * 32 + threadIdx.x];
         if (threadIdx.x == 0) {
-            s_decay = __expf(g_in[(size_t)t * GDN_NUM_V_HEADS + vh]);
-            s_beta  = beta_in[(size_t)t * GDN_NUM_V_HEADS + vh];
+            s_decay[buf] = __expf(g_in[(size_t)t * GDN_NUM_V_HEADS + vh]);
+            s_beta[buf]  = beta_in[(size_t)t * GDN_NUM_V_HEADS + vh];
         }
 
         // L2 norm reduction for Q and K across 128 threads
         float qsq = warp_sum(qv * qv);
         float ksq = warp_sum(kv * kv);
         if (lane == 0) {
-            red[warp][0] = qsq;
-            red[warp][1] = ksq;
+            red_norm[buf][warp][0] = qsq;
+            red_norm[buf][warp][1] = ksq;
         }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            float qt = red[0][0] + red[1][0] + red[2][0] + red[3][0];
-            float kt = red[0][1] + red[1][1] + red[2][1] + red[3][1];
-            s_q_inv = rsqrtf(qt + RMS_EPS) * INV_SQRT_GDN_HD; // L2 norm * 1/sqrt(128)
-            s_k_inv = rsqrtf(kt + RMS_EPS);
-        }
-        __syncthreads();
+        __syncthreads(); // Barrier 1
 
-        sq[threadIdx.x] = qv * s_q_inv;
-        sk[threadIdx.x] = kv * s_k_inv;
-        __syncthreads();
+        // Every thread computes q_inv/k_inv directly (eliminates thread-0 broadcast barrier!)
+        const float qt = red_norm[buf][0][0] + red_norm[buf][1][0] + red_norm[buf][2][0] + red_norm[buf][3][0];
+        const float kt = red_norm[buf][0][1] + red_norm[buf][1][1] + red_norm[buf][2][1] + red_norm[buf][3][1];
+        const float q_inv = rsqrtf(qt + RMS_EPS) * INV_SQRT_GDN_HD;
+        const float k_inv = rsqrtf(kt + RMS_EPS);
+        sq[buf][threadIdx.x] = qv * q_inv;
+        sk[buf][threadIdx.x] = kv * k_inv;
+        __syncthreads(); // Barrier 2
 
-        const float dec = s_decay;
-        const float bet = s_beta;
+        const float dec = s_decay[buf];
+        const float bet = s_beta[buf];
 
         // 1. Decay state & compute partial kv_mem = sum_{r=0..31} S[k_base+r, v_col] * k[k_base+r]
         float kv_part = 0.0f;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
             s_reg[r] *= dec;
-            kv_part = fmaf(s_reg[r], sk[k_base + r], kv_part);
+            kv_part = fmaf(s_reg[r], sk[buf][k_base + r], kv_part);
         }
-        red[warp][lane] = kv_part;
-        __syncthreads();
+        red_kv[buf][warp][lane] = kv_part;
+        __syncthreads(); // Barrier 3
 
-        const float kv_mem = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
-        const float delta = (sv[lane] - kv_mem) * bet;
-        __syncthreads();
+        const float kv_mem = red_kv[buf][0][lane] + red_kv[buf][1][lane] + red_kv[buf][2][lane] + red_kv[buf][3][lane];
+        const float delta = (sv[buf][lane] - kv_mem) * bet;
 
         // 2. Rank-1 state update S += k * delta & compute partial output o = S^T @ q
         float o_part = 0.0f;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
-            float ns = fmaf(sk[k_base + r], delta, s_reg[r]);
+            float ns = fmaf(sk[buf][k_base + r], delta, s_reg[r]);
             s_reg[r] = ns;
-            o_part = fmaf(ns, sq[k_base + r], o_part);
+            o_part = fmaf(ns, sq[buf][k_base + r], o_part);
         }
-        red[warp][lane] = o_part;
-        __syncthreads();
+        red_o[buf][warp][lane] = o_part;
+        __syncthreads(); // Barrier 4
 
         if (warp == 0 && core_out != nullptr) {
-            float o_val = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
+            float o_val = red_o[buf][0][lane] + red_o[buf][1][lane] + red_o[buf][2][lane] + red_o[buf][3][lane];
             core_out[(size_t)t * GDN_VALUE_DIM + (size_t)vh * GDN_HEAD_DIM + v_col] = o_val;
         }
-        __syncthreads();
     }
 
     // Write final updated state back to VRAM

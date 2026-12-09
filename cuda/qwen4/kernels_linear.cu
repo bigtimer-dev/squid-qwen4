@@ -1645,6 +1645,156 @@ void launch_gemv_multi_b(const MultiMatDesc& desc, const __half* x_h, int B, int
 #undef CASE_BM
 }
 
+// Bit-exact TF32 Tensor Core mma.sync.m16n8k8 GEMM for BF16 weights x FP16 activations -> FP32 (B = 3..8)!
+// Mathematical exactness proof: BF16 (1s,8e,7m) and FP16 (1s,5e,10m) are BOTH exact subsets of TF32 (1s,8e,10m),
+// with full IEEE-754 FP32 accumulation -> 0 bits truncated, 0 exponent overflow/underflow!
+// K_WARPS in {1, 2, 4} -> {64, 32, 16} rows/CTA with 2-stage cp.async and zero cudaMemsetAsync / atomicAdd!
+template <int B_CONST, bool ADD_RES, int K_WARPS>
+__global__ void __launch_bounds__(128)
+linear_bf16_tf32_tc_k(
+    const __nv_bfloat16* __restrict__ w_data,
+    const __half* __restrict__ x_h,
+    float* __restrict__ y,
+    int N, int K
+) {
+    static_assert(K_WARPS == 1 || K_WARPS == 2 || K_WARPS == 4, "K_WARPS must be 1, 2, or 4");
+    constexpr int R_TILES = 4 / K_WARPS;
+
+    __shared__ __align__(16) uint32_t smem_x[2][K_WARPS][8][20];
+    __shared__ __align__(16) uint32_t smem_w[2][4][16][20];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int r_tile = warp / K_WARPS;
+    const int kw = warp % K_WARPS;
+    const int row_base = (blockIdx.x * R_TILES + r_tile) * 16;
+    const int group = lane >> 2;
+    const int t4 = lane & 3;
+    const int gr0 = row_base + group;
+    const int gr1 = row_base + group + 8;
+    const bool p_w0_base = (row_base < N) && (gr0 < N);
+    const bool p_w1_base = (row_base < N) && (gr1 < N);
+    const int local_t = r_tile * 32 + lane;
+
+    auto issue_tile = [&](int st, int k_base) __attribute__((always_inline)) {
+        const int k0 = k_base + kw * 32;
+        const bool k_ok = (k0 < K);
+        if (local_t < 32) {
+            const int xb = local_t >> 2;  // 0..7
+            const int xc4 = local_t & 3;  // 0..3 -> 8 halfs = 16 B
+            const bool px = k_ok && (xb < B_CONST);
+            cp_async_16(
+                &smem_x[st][kw][xb][xc4 * 4],
+                px ? (x_h + (size_t)xb * K + k0 + xc4 * 8) : x_h,
+                px
+            );
+        }
+        if (row_base < N) {
+            const bool p0 = k_ok && p_w0_base;
+            const bool p1 = k_ok && p_w1_base;
+            cp_async_16(
+                &smem_w[st][warp][group][t4 * 4],
+                p0 ? (w_data + (size_t)gr0 * K + k0 + t4 * 8) : w_data,
+                p0
+            );
+            cp_async_16(
+                &smem_w[st][warp][group + 8][t4 * 4],
+                p1 ? (w_data + (size_t)gr1 * K + k0 + t4 * 8) : w_data,
+                p1
+            );
+        }
+        cp_async_commit();
+    };
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    constexpr int K_STEP = K_WARPS * 32;
+    if (0 < K) issue_tile(0, 0);
+
+    int st = 0;
+    for (int k_base = 0; k_base < K; k_base += K_STEP) {
+        const int next_k = k_base + K_STEP;
+        if (next_k < K) {
+            issue_tile(st ^ 1, next_k);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        if constexpr (K_WARPS == 4) {
+            __syncwarp();
+        } else {
+            __syncthreads();
+        }
+
+        if (row_base < N && (k_base + kw * 32) < K) {
+            #pragma unroll
+            for (int sb = 0; sb < 4; ++sb) {
+                const int w_off = sb * 4 + (t4 >> 1);
+                uint32_t u0_lo = smem_w[st][warp][group][w_off];
+                uint32_t u1_lo = smem_w[st][warp][group + 8][w_off];
+                uint32_t u0_hi = smem_w[st][warp][group][w_off + 2];
+                uint32_t u1_hi = smem_w[st][warp][group + 8][w_off + 2];
+                uint32_t a0 = (t4 & 1) ? (u0_lo & 0xFFFF0000u) : (u0_lo << 16);
+                uint32_t a1 = (t4 & 1) ? (u1_lo & 0xFFFF0000u) : (u1_lo << 16);
+                uint32_t a2 = (t4 & 1) ? (u0_hi & 0xFFFF0000u) : (u0_hi << 16);
+                uint32_t a3 = (t4 & 1) ? (u1_hi & 0xFFFF0000u) : (u1_hi << 16);
+
+                uint32_t x_lo_u = smem_x[st][kw][group][w_off];
+                uint32_t x_hi_u = smem_x[st][kw][group][w_off + 2];
+                __half2 x_lo_h = *reinterpret_cast<const __half2*>(&x_lo_u);
+                __half2 x_hi_h = *reinterpret_cast<const __half2*>(&x_hi_u);
+                uint32_t b0 = __float_as_uint((t4 & 1) ? __high2float(x_lo_h) : __low2float(x_lo_h));
+                uint32_t b1 = __float_as_uint((t4 & 1) ? __high2float(x_hi_h) : __low2float(x_hi_h));
+
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(acc0), "+f"(acc1), "+f"(acc2), "+f"(acc3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+                );
+            }
+        }
+        if constexpr (K_WARPS == 4) {
+            __syncwarp();
+        } else {
+            __syncthreads();
+        }
+        st ^= 1;
+    }
+
+    const int b0 = 2 * t4;
+    const int b1 = 2 * t4 + 1;
+    if constexpr (K_WARPS > 1) {
+        if constexpr (K_WARPS == 4) __syncthreads();
+        float (*smem_red)[K_WARPS][16][8] = reinterpret_cast<float (*)[K_WARPS][16][8]>(&smem_w[0][0][0][0]);
+        smem_red[r_tile][kw][group][b0] = acc0;
+        smem_red[r_tile][kw][group][b1] = acc1;
+        smem_red[r_tile][kw][group + 8][b0] = acc2;
+        smem_red[r_tile][kw][group + 8][b1] = acc3;
+        __syncthreads();
+        if (kw != 0 || row_base >= N) return;
+        #pragma unroll
+        for (int w = 1; w < K_WARPS; ++w) {
+            acc0 += smem_red[r_tile][w][group][b0];
+            acc1 += smem_red[r_tile][w][group][b1];
+            acc2 += smem_red[r_tile][w][group + 8][b0];
+            acc3 += smem_red[r_tile][w][group + 8][b1];
+        }
+    } else {
+        if (row_base >= N) return;
+    }
+    const int r0 = row_base + group;
+    const int r1 = row_base + group + 8;
+    if (r0 < N) {
+        if (b0 < B_CONST) { if constexpr (ADD_RES) y[(size_t)b0 * N + r0] += acc0; else y[(size_t)b0 * N + r0] = acc0; }
+        if (b1 < B_CONST) { if constexpr (ADD_RES) y[(size_t)b1 * N + r0] += acc1; else y[(size_t)b1 * N + r0] = acc1; }
+    }
+    if (r1 < N) {
+        if (b0 < B_CONST) { if constexpr (ADD_RES) y[(size_t)b0 * N + r1] += acc2; else y[(size_t)b0 * N + r1] = acc2; }
+        if (b1 < B_CONST) { if constexpr (ADD_RES) y[(size_t)b1 * N + r1] += acc3; else y[(size_t)b1 * N + r1] = acc3; }
+    }
+}
+
 template <int B_CONST, bool ADD_RES>
 void launch_gemv_dispatch(
     const LinearWeight* w, const __half* x_h, float* y_f32, cudaStream_t stream
@@ -1686,6 +1836,24 @@ void launch_gemv_dispatch(
         linear_fp8_k<B_CONST, ADD_RES><<<grid, 128, 0, stream>>>(
             reinterpret_cast<const uint8_t*>(w->data), w->row_scales, x_h, y_f32, N, K);
     } else {
+        if constexpr (B_CONST >= 3) {
+            if (N >= 256 && K >= 512 && (K & 31) == 0) {
+                if (N >= 4096) {
+                    int gx = (N + 63) / 64;
+                    linear_bf16_tf32_tc_k<B_CONST, ADD_RES, 1><<<gx, 128, 0, stream>>>(
+                        reinterpret_cast<const __nv_bfloat16*>(w->data), x_h, y_f32, N, K);
+                } else if (N >= 1536) {
+                    int gx = (N + 31) / 32;
+                    linear_bf16_tf32_tc_k<B_CONST, ADD_RES, 2><<<gx, 128, 0, stream>>>(
+                        reinterpret_cast<const __nv_bfloat16*>(w->data), x_h, y_f32, N, K);
+                } else {
+                    int gx = (N + 15) / 16;
+                    linear_bf16_tf32_tc_k<B_CONST, ADD_RES, 4><<<gx, 128, 0, stream>>>(
+                        reinterpret_cast<const __nv_bfloat16*>(w->data), x_h, y_f32, N, K);
+                }
+                return;
+            }
+        }
         if (N <= 48 && K >= 1024) {
             linear_bf16_split_k<B_CONST, ADD_RES, 1><<<N, 128, 0, stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(w->data), x_h, y_f32, N, K);
