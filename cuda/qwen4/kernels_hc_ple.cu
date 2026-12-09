@@ -661,7 +661,8 @@ __global__ void ple_gate_value_k(
 // Dilated causal depthwise conv1d (kernel=4, dilation=3, state_len=9) + SiLU + add to H:
 //   conv_out[t, c] = silu(sum_{k=0..3} w[c, k] * x_padded[t + 9 - (3 - k) * 3, c])
 //   H[t, c] += gated[t, c] + conv_out[t, c]
-// Updates conv_state[0..8, c] with the last 9 tokens of x_padded!
+// Tree-aware: when tree_meta != nullptr && tree_meta->fork_pos >= 0, checkpoints h[0..8] after fork_pos
+// and restores before b0 = trunk_len + 1! (0.00 ms overhead when fork_pos < 0.)
 __global__ void ple_dilated_conv_add_k(
     const float* __restrict__ norm_gated,    // [B, 8192]
     const float* __restrict__ gated,         // [B, 8192]
@@ -669,6 +670,7 @@ __global__ void ple_dilated_conv_add_k(
     const float* conv_state_in,              // [9, 8192]
     float* conv_state_out,                   // [9, 8192] (may alias conv_state_in)
     float* __restrict__ H_inout,             // [B, 8192]
+    const TreeMeta* __restrict__ tree_meta,  // nullable
     int B
 ) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -681,12 +683,21 @@ __global__ void ple_dilated_conv_add_k(
 
     // Load 9-element history into registers
     float h[PLE_CONV_STATE_LEN];
+    float h_fork[PLE_CONV_STATE_LEN];
     #pragma unroll
     for (int i = 0; i < PLE_CONV_STATE_LEN; ++i) {
         h[i] = conv_state_in[(size_t)i * HC_DIM + c];
+        h_fork[i] = h[i];
     }
 
+    const int fork_pos = (tree_meta != nullptr) ? tree_meta->fork_pos : -1;
+    const int b0 = (fork_pos >= 0) ? (tree_meta->trunk_len + 1) : B;
+
     for (int t = 0; t < B; ++t) {
+        if (fork_pos >= 0 && t == b0) {
+            #pragma unroll
+            for (int i = 0; i < PLE_CONV_STATE_LEN; ++i) h[i] = h_fork[i];
+        }
         float xt = norm_gated[(size_t)t * HC_DIM + c];
         // Taps at t-9 (h[0]), t-6 (h[3]), t-3 (h[6]), t (xt)
         float acc = w0 * h[0] + w1 * h[3] + w2 * h[6] + w3 * xt;
@@ -697,6 +708,11 @@ __global__ void ple_dilated_conv_add_k(
         #pragma unroll
         for (int i = 0; i < PLE_CONV_STATE_LEN - 1; ++i) h[i] = h[i + 1];
         h[PLE_CONV_STATE_LEN - 1] = xt;
+
+        if (t == fork_pos) {
+            #pragma unroll
+            for (int i = 0; i < PLE_CONV_STATE_LEN; ++i) h_fork[i] = h[i];
+        }
     }
 
     #pragma unroll
@@ -708,7 +724,9 @@ __global__ void ple_dilated_conv_add_k(
 __global__ void ple_conv_advance_k(
     const float* __restrict__ saved_norm_gated, // [B, 8192]
     float* __restrict__ conv_state,             // [9, 8192]
-    int n_commit
+    int n_prefix,
+    int b0,
+    int m_branch
 ) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= HC_DIM) return;
@@ -717,8 +735,14 @@ __global__ void ple_conv_advance_k(
     for (int i = 0; i < PLE_CONV_STATE_LEN; ++i) {
         h[i] = conv_state[(size_t)i * HC_DIM + c];
     }
-    for (int t = 0; t < n_commit; ++t) {
+    for (int t = 0; t < n_prefix; ++t) {
         float xt = saved_norm_gated[(size_t)t * HC_DIM + c];
+        #pragma unroll
+        for (int i = 0; i < PLE_CONV_STATE_LEN - 1; ++i) h[i] = h[i + 1];
+        h[PLE_CONV_STATE_LEN - 1] = xt;
+    }
+    for (int j = 0; j < m_branch; ++j) {
+        float xt = saved_norm_gated[(size_t)(b0 + j) * HC_DIM + c];
         #pragma unroll
         for (int i = 0; i < PLE_CONV_STATE_LEN - 1; ++i) h[i] = h[i + 1];
         h[PLE_CONV_STATE_LEN - 1] = xt;
@@ -898,7 +922,7 @@ void q4_ple_layer_forward(
     int B,
     void* stream
 ) {
-    q4_ple_layer_forward_oop(ple, ple_emb_f16, H_inout, conv_state_f32, conv_state_f32, nullptr, scratch_f32, B, stream);
+    q4_ple_layer_forward_oop(ple, ple_emb_f16, H_inout, conv_state_f32, conv_state_f32, nullptr, nullptr, scratch_f32, B, stream);
 }
 
 void q4_ple_layer_forward_oop(
@@ -908,6 +932,7 @@ void q4_ple_layer_forward_oop(
     const float* conv_state_in,
     float* conv_state_out,
     float* saved_norm_gated,
+    const qwen4::TreeMeta* tree_meta,
     float* scratch_f32,
     int B,
     void* stream
@@ -941,14 +966,21 @@ void q4_ple_layer_forward_oop(
     }
 
     qwen4::ple_dilated_conv_add_k<<<(qwen4::HC_DIM + 255) / 256, 256, 0, s>>>(
-        norm_gated, gated, reinterpret_cast<const __nv_bfloat16*>(ple->conv1d), conv_state_in, conv_state_out, H_inout, B);
+        norm_gated, gated, reinterpret_cast<const __nv_bfloat16*>(ple->conv1d), conv_state_in, conv_state_out, H_inout, tree_meta, B);
 }
 
 void q4_ple_conv_advance(
     const float* saved_norm_gated, float* conv_state_f32, int n_commit, void* stream
 ) {
     qwen4::ple_conv_advance_k<<<(qwen4::HC_DIM + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
-        saved_norm_gated, conv_state_f32, n_commit);
+        saved_norm_gated, conv_state_f32, n_commit, 0, 0);
+}
+
+void q4_ple_conv_advance_tree(
+    const float* saved_norm_gated, float* conv_state_f32, int n_prefix, int b0, int m_branch, void* stream
+) {
+    qwen4::ple_conv_advance_k<<<(qwen4::HC_DIM + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        saved_norm_gated, conv_state_f32, n_prefix, b0, m_branch);
 }
 
 void q4_mtp_fuse_inputs(

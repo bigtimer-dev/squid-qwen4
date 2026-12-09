@@ -51,6 +51,106 @@ pub const DFlash2Config = struct {
     }
 };
 
+pub const GreedyVerifyResult = struct {
+    n_accept: u32 = 0,
+    bonus_tok: i32 = 0,
+    accepted_branch: bool = false,
+    branch_accept: u32 = 0,
+    committed_drafts: [gamma]i32 = @splat(0),
+};
+
+inline fn is_stop_tok(tok: i32, stop_token_id: i32) bool {
+    return tok == stop_token_id or tok == constants.eos_token_id or tok == constants.im_end_token_id;
+}
+
+/// Exact 100% lossless greedy verification over either a straight chain or a B<=8 1-fork tree.
+/// `verify_toks[0..B_ver]` = `[anchor, draft_0..draft_{B_ver-2}]`; `sampled[s]` = target argmax after slot `s`.
+pub fn verify_greedy_tree(
+    verify_toks: []const i32,
+    sampled: []const i32,
+    tree: *const cuda.CTreeMeta,
+    stop_token_id: i32,
+) GreedyVerifyResult {
+    const B_ver: u32 = @intCast(verify_toks.len);
+    const n_draft: u32 = B_ver - 1;
+    var res: GreedyVerifyResult = .{};
+
+    const forked = tree.is_forked() and B_ver == block_size;
+    const trunk_n: u32 = if (forked) @intCast(tree.trunk_len) else n_draft;
+    const f_u: u32 = if (forked) @intCast(tree.fork_pos) else 0;
+    const b0: u32 = trunk_n + 1;
+
+    var t: u32 = 0;
+    var hit_stop = false;
+    while (t < trunk_n) : (t += 1) {
+        if (sampled[t] == verify_toks[t + 1]) {
+            const d = verify_toks[t + 1];
+            res.committed_drafts[res.n_accept] = d;
+            res.n_accept += 1;
+            if (is_stop_tok(d, stop_token_id)) {
+                res.bonus_tok = d;
+                hit_stop = true;
+                break;
+            }
+            continue;
+        }
+        // Trunk rejected at slot t; if t == fork_pos, check exact greedy match on branch root b0!
+        if (forked and t == f_u and sampled[t] == verify_toks[b0]) {
+            res.accepted_branch = true;
+            const d0 = verify_toks[b0];
+            res.committed_drafts[res.n_accept] = d0;
+            res.n_accept += 1;
+            res.branch_accept = 1;
+            if (is_stop_tok(d0, stop_token_id)) {
+                res.bonus_tok = d0;
+                hit_stop = true;
+                break;
+            }
+            var j: u32 = 0;
+            while (b0 + j + 1 < B_ver) : (j += 1) {
+                if (sampled[b0 + j] != verify_toks[b0 + j + 1]) break;
+                const db = verify_toks[b0 + j + 1];
+                res.committed_drafts[res.n_accept] = db;
+                res.n_accept += 1;
+                res.branch_accept += 1;
+                if (is_stop_tok(db, stop_token_id)) {
+                    res.bonus_tok = db;
+                    hit_stop = true;
+                    break;
+                }
+            }
+            if (!hit_stop) {
+                res.bonus_tok = sampled[b0 + res.branch_accept - 1];
+            }
+        } else {
+            res.bonus_tok = sampled[t];
+        }
+        return res;
+    }
+
+    if (!hit_stop) {
+        res.bonus_tok = sampled[trunk_n];
+    }
+    return res;
+}
+
+/// Compute exact 2-token PLE predecessor context `[t-2, t-1]` immediately before branch slot `b0`
+/// whose parent is trunk slot `fork_pos` (`0..5`). Preserves exact EOS cut semantics of `qwen4_ple_hash_tokens`.
+pub fn branch_ple_prev_ctx(prev_ctx: [2]i32, verify_toks: []const i32, fork_pos: u32) [2]i32 {
+    return .{
+        if (fork_pos == 0) prev_ctx[1] else verify_toks[fork_pos - 1],
+        verify_toks[fork_pos],
+    };
+}
+
+/// Map a logical token position `gpos` along the alternate branch path to its physical KV cache index.
+/// Must stay bit-identical to `tree_phys_pos()` in `cuda/qwen4/kernels_qsa.cu`.
+pub inline fn tree_phys_pos(gpos: i32, base_kv: i32, fork_pos: i32, b0: i32) i32 {
+    const rel = gpos - base_kv;
+    if (rel <= fork_pos) return gpos;
+    return base_kv + b0 + (rel - fork_pos - 1);
+}
+
 const df2_cache_magic: [8]u8 = "Q4DF2C01".*;
 const df2_cache_version: u32 = 1;
 const df2_cache_header_page: usize = 4096;
@@ -205,6 +305,9 @@ pub const DFlash2 = struct {
     mode: constants.QuantMode = .nvfp4,
     lm_vocab: u32 = constants.vocab_size,
     draft_temp_alpha: f32 = 0.90,
+    tree_enable: bool = true,
+    tree_margin_greedy: f32 = 0.08,
+    tree_margin_stoch: f32 = 0.06,
     ckpt_hash: u64 = 0,
 
     weights_arena: vram_arena.VRAMArena = .{},
@@ -256,6 +359,7 @@ pub const DFlash2 = struct {
     anchor_tok_dev: ?[*]i32 = null,
     ctx_len_dev: ?[*]i32 = null,
     ver_result_dev: ?[*]i32 = null,
+    tree_meta_dev: ?*cuda.CTreeMeta = null,
 
     // Captured draft CUDA Graphs: [0] = greedy (cfg=null), [1] = stochastic (cfg=sample_cfg_dev)
     draft_graph: [2]?*anyopaque = @splat(null),
@@ -338,6 +442,19 @@ pub const DFlash2 = struct {
         if (std.c.getenv("SQUID_DFLASH2_DRAFT_ALPHA")) |env_p| {
             if (std.fmt.parseFloat(f32, std.mem.span(env_p))) |v| {
                 if (v >= 0.25 and v <= 2.0) self.draft_temp_alpha = v;
+            } else |_| {}
+        }
+        self.tree_enable = true;
+        if (std.c.getenv("SQUID_DFLASH2_TREE")) |env_t| {
+            const sv = std.mem.span(env_t);
+            if (sv.len > 0 and sv[0] == '0') self.tree_enable = false;
+        }
+        if (std.c.getenv("SQUID_DFLASH2_TREE_MARGIN")) |env_m| {
+            if (std.fmt.parseFloat(f32, std.mem.span(env_m))) |v| {
+                if (v >= 0.0 and v <= 2.0) {
+                    self.tree_margin_greedy = v;
+                    self.tree_margin_stoch = v;
+                }
             } else |_| {}
         }
         self.ckpt_hash = sf.header_hash();
@@ -511,7 +628,10 @@ pub const DFlash2 = struct {
         self.verify_toks_dev = self.runtime_arena.alloc_many(i32, block_size);
         self.anchor_tok_dev = self.runtime_arena.alloc_many(i32, 1);
         self.ctx_len_dev = self.runtime_arena.alloc_many(i32, 1);
-        self.ver_result_dev = self.runtime_arena.alloc_many(i32, 2);
+        // Pack ver_result_dev [4]i32 (+0) and tree_meta_dev CTreeMeta (+64) into the same 256B aligned slot (0 extra VRAM!)
+        const ver_slot: [*]u8 = @ptrCast(self.runtime_arena.alloc_raw(128));
+        self.ver_result_dev = @ptrCast(@alignCast(ver_slot));
+        self.tree_meta_dev = @ptrCast(@alignCast(ver_slot + 64));
 
         self.runtime_arena.assert_exact_fill();
         self.w.loaded = 1;
@@ -521,8 +641,8 @@ pub const DFlash2 = struct {
         const w_mib = @as(f64, @floatFromInt(w_bytes)) / (1024.0 * 1024.0);
         const r_mib = @as(f64, @floatFromInt(r_bytes)) / (1024.0 * 1024.0);
         tiger.print_stdout(
-            "[dflash2] Loaded block-8 draft mode={s} in {d:.2}s (cache={s}) | VRAM={d:.1} MiB (weights={d:.1} MiB + KV/scratch={d:.1} MiB) | pinned codebooks=242.5 MiB | lm_vocab={d}\n",
-            .{ cfg.mode.name(), dt_s, if (cache_hit) "hit" else if (use_cache) "miss+saved" else "off", w_mib + r_mib, w_mib, r_mib, self.lm_vocab },
+            "[dflash2] Loaded block-8 draft mode={s} in {d:.2}s (cache={s}) | VRAM={d:.1} MiB (weights={d:.1} MiB + KV/scratch={d:.1} MiB) | pinned codebooks=242.5 MiB | lm_vocab={d} | 1-fork-tree={s}\n",
+            .{ cfg.mode.name(), dt_s, if (cache_hit) "hit" else if (use_cache) "miss+saved" else "off", w_mib + r_mib, w_mib, r_mib, self.lm_vocab, if (self.tree_enable) "on" else "off" },
         );
         return true;
     }
@@ -665,6 +785,8 @@ pub const DFlash2 = struct {
             stream,
         );
         cuda.q4_linear_forward(&self.w.sel_hidden_proj, pred_hidden_f16, self.h_proj_f32.?, null, Gi, 0, stream);
+        const t_en: i32 = if (self.tree_enable) 1 else 0;
+        const t_margin: f32 = if (cfg_dev == null) self.tree_margin_greedy else self.tree_margin_stoch;
         cuda.q4_dflash2_select_path(
             self.h_proj_f32.?,
             self.cand_ids.?,
@@ -675,11 +797,14 @@ pub const DFlash2 = struct {
             self.sel_scores.?,
             cfg_dev,
             self.draft_temp_alpha,
+            t_en,
+            t_margin,
             self.draft_toks_dev.?,
             self.verify_toks_dev.?,
             self.q_rows.?,
             self.chosen_idx.?,
             self.draft_conf_dev.?,
+            self.tree_meta_dev,
             stream,
         );
     }
@@ -696,6 +821,7 @@ pub const DFlash2 = struct {
         stream: ?*anyopaque,
         out_drafts: *[gamma]i32,
         out_conf: *[gamma]f32,
+        out_tree_meta: *cuda.CTreeMeta,
     ) void {
         const ctx_i32: i32 = @intCast(ctx_len);
         tiger.assert_cuda(cuda.q4_cuda_memcpy_h2d_async(@ptrCast(self.anchor_tok_dev.?), @ptrCast(&anchor_tok), 4, stream));
@@ -718,13 +844,23 @@ pub const DFlash2 = struct {
 
         tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(out_drafts), @ptrCast(self.draft_toks_dev.?), @as(usize, gamma) * 4, stream));
         tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(out_conf), @ptrCast(self.draft_conf_dev.?), @as(usize, gamma) * 4, stream));
+        tiger.assert_cuda(cuda.q4_cuda_memcpy_d2h_async(@ptrCast(out_tree_meta), @ptrCast(self.tree_meta_dev.?), @sizeOf(cuda.CTreeMeta), stream));
         tiger.assert_cuda(cuda.q4_cuda_stream_sync(stream.?));
     }
 
     /// Pick optimal verify draft width K from discrete 3-tier graph-friendly set {2, 4, max_k}
-    /// (B in {3, 5, 8} x 2 parities = 6 verify graphs) maximizing E[commit(K)] / T_hat[1 + K]
-    /// using online EWMA step latencies T_hat[B] and per-slot conditional acceptance calibration p_hat[e].
+    /// (B in {3, 5, 8} x 2 parities = 6 verify graphs) maximizing E[commit(K)] / T_hat[1 + K].
     pub fn choose_adaptive_k(self: *const DFlash2, conf: *const [gamma]f32, max_k: u32, stochastic: bool) u32 {
+        return self.choose_adaptive_k_tree(conf, max_k, stochastic, null);
+    }
+
+    pub fn choose_adaptive_k_tree(
+        self: *const DFlash2,
+        conf: *const [gamma]f32,
+        max_k: u32,
+        stochastic: bool,
+        tree_meta: ?*const cuda.CTreeMeta,
+    ) u32 {
         if (max_k <= 2) return max_k;
         var cand_buf: [3]u32 = .{ 2, 0, 0 };
         var n_cand: usize = 1;
@@ -737,13 +873,16 @@ pub const DFlash2 = struct {
 
         const m: usize = if (stochastic) 1 else 0;
         const beta: f32 = if (stochastic) 0.35 else 0.75;
+        const forked_b8 = (max_k == gamma) and (tree_meta != null) and tree_meta.?.is_forked();
         var best_k: u32 = cand_buf[0];
         var best_rate: f32 = 0.0;
         for (cand_buf[0..n_cand]) |k| {
+            const is_tree_k = forked_b8 and (k == gamma);
+            const trunk_steps: u32 = if (is_tree_k) @intCast(tree_meta.?.trunk_len) else k;
             var prod: f32 = 1.0;
             var exp_commit: f32 = 1.0;
             var i: u32 = 0;
-            while (i < k) : (i += 1) {
+            while (i < trunk_steps) : (i += 1) {
                 const p_emp = self.slot_acc_ema[m][i];
                 const c_ref = @max(self.slot_conf_ema[m][i], 0.10);
                 const c_cur = @min(@max(conf[i], 0.0), 1.0);
@@ -752,8 +891,13 @@ pub const DFlash2 = struct {
                 prod *= p;
                 exp_commit += prod;
             }
+            if (is_tree_k) {
+                exp_commit += @max(tree_meta.?.tree_gain, 0.0);
+            }
             const b: usize = @intCast(1 + k);
-            const cost = @max(self.t_hat_ms[b], 0.5);
+            // Price ~0.45 ms GDN single-fork checkpoint cost accurately so B=8 forks only when net tok/s wins
+            const fork_cost_ms: f32 = if (is_tree_k) 0.45 else 0.0;
+            const cost = @max(self.t_hat_ms[b] + fork_cost_ms, 0.5);
             const rate = exp_commit / cost;
             if (rate > best_rate) {
                 best_rate = rate;

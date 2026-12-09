@@ -2,6 +2,7 @@
 // VRAM byte sizing, and Qwen4 chat encoder anti-injection).
 const std = @import("std");
 const constants = @import("constants.zig");
+const cuda = @import("cuda.zig");
 const dflash2_mod = @import("dflash2.zig");
 const engine_mod = @import("engine.zig");
 const lora_mod = @import("lora.zig");
@@ -710,4 +711,472 @@ test "M4 online adaptive verify width {2,4,7} and T_hat/p_hat calibration" {
     try std.testing.expectApproxEqAbs(@as(f32, 18.75), df2.t_hat_ms[8], 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 11.5), df2.t_hat_ms[3], 0.05);
     try std.testing.expectApproxEqAbs(@as(f32, 14.75), df2.t_hat_ms[5], 0.05);
+}
+
+test "R1 1-fork tree topology, causal masks, QSA phys mapping, and exact PLE ancestor hashing" {
+    // 1. Check all 11 optimal (fork_pos, trunk_len) 1-fork tree configurations (T >= 4, T - f >= 7 - T)
+    const configs = [_][2]u32{
+        .{ 0, 4 }, .{ 0, 5 }, .{ 0, 6 },
+        .{ 1, 4 }, .{ 1, 5 }, .{ 1, 6 },
+        .{ 2, 5 }, .{ 2, 6 },
+        .{ 3, 5 }, .{ 3, 6 },
+        .{ 4, 6 }, .{ 5, 6 },
+    };
+    for (configs) |pair| {
+        const f = pair[0];
+        const T = pair[1];
+        const b0 = T + 1;
+        const m = cuda.CTreeMeta.init_fork(f, T, 0.25);
+        try std.testing.expect(m.is_forked());
+        try std.testing.expectEqual(@as(i32, @intCast(f)), m.fork_pos);
+        try std.testing.expectEqual(@as(i32, @intCast(T)), m.trunk_len);
+        try std.testing.expectEqual(@as(i32, @intCast(7 - T)), m.branch_len);
+
+        // Trunk invariants: slots 0..T
+        for (0..T + 1) |t| {
+            try std.testing.expectEqual(@as(i8, if (t == 0) -1 else @intCast(t - 1)), m.parent[t]);
+            try std.testing.expectEqual(@as(i8, @intCast(t)), m.pos_off[t]);
+            try std.testing.expectEqual(@as(i8, if (t == 0) -1 else @intCast(t - 1)), m.lat_step[t]);
+            const exp_mask: u8 = @intCast((@as(u16, 1) << @intCast(t + 1)) - 1);
+            try std.testing.expectEqual(exp_mask, m.attn_mask[t]);
+        }
+        // Branch invariants: slots b0..7 NEVER attend to non-ancestor trunk slots [f+1..T]
+        for (b0..8) |s| {
+            const j = s - b0;
+            try std.testing.expectEqual(@as(i8, if (j == 0) @intCast(f) else @intCast(s - 1)), m.parent[s]);
+            try std.testing.expectEqual(@as(i8, @intCast(f + 1 + j)), m.pos_off[s]);
+            try std.testing.expectEqual(@as(i8, @intCast(f + j)), m.lat_step[s]);
+            // Must attend to 0..f
+            for (0..f + 1) |anc| {
+                try std.testing.expect(((m.attn_mask[s] >> @intCast(anc)) & 1) == 1);
+            }
+            // Must NEVER attend to trunk f+1..T
+            for (f + 1..T + 1) |non_anc| {
+                try std.testing.expect(((m.attn_mask[s] >> @intCast(non_anc)) & 1) == 0);
+            }
+            // Must attend to branch ancestors b0..s, never future s+1..7
+            for (b0..8) |bs| {
+                const bit = (m.attn_mask[s] >> @intCast(bs)) & 1;
+                try std.testing.expectEqual(@as(u8, if (bs <= s) 1 else 0), bit);
+            }
+        }
+        // Check QSA tree_phys_pos across all 4 base_kv % 4 alignments
+        for ([_]i32{ 4096, 4097, 4098, 4099 }) |base_kv| {
+            // Committed tokens < base_kv stay unchanged
+            try std.testing.expectEqual(base_kv - 1, dflash2_mod.tree_phys_pos(base_kv - 1, base_kv, @intCast(f), @intCast(b0)));
+            // Shared prefix 0..f stays at base_kv + 0..f
+            for (0..f + 1) |k| {
+                const ki: i32 = @intCast(k);
+                try std.testing.expectEqual(base_kv + ki, dflash2_mod.tree_phys_pos(base_kv + ki, base_kv, @intCast(f), @intCast(b0)));
+            }
+            // Branch depth f+1+j maps to base_kv + b0 + j (disjoint from f+1..T!)
+            for (0..(7 - T)) |j| {
+                const ji: i32 = @intCast(j);
+                const gpos = base_kv + @as(i32, @intCast(f)) + 1 + ji;
+                const phys = dflash2_mod.tree_phys_pos(gpos, base_kv, @intCast(f), @intCast(b0));
+                try std.testing.expectEqual(base_kv + @as(i32, @intCast(b0)) + ji, phys);
+            }
+        }
+    }
+
+    // 2. Exact PLE n-gram hashing parity on branch slots (including EOS boundary right at fork!)
+    var cfg: Qwen4PleConfig = .{
+        .layer_multipliers = .{ 10007, 20011, 30013 },
+        .head_vocab_sizes = .{ 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179 },
+        .head_offsets = undefined,
+        .total_rows = 0,
+        .weight_scale = 1.0,
+        .eos_token_id = 248044,
+    };
+    var acc: i64 = 0;
+    for (0..16) |h| {
+        cfg.head_offsets[h] = acc;
+        acc += cfg.head_vocab_sizes[h];
+    }
+    cfg.total_rows = acc;
+
+    const test_cases = [_]struct { prev: [2]i32, toks: [8]i32, f: u32, T: u32 }{
+        .{ .prev = .{ 11, 22 }, .toks = .{ 100, 101, 102, 103, 104, 201, 202, 203 }, .f = 0, .T = 4 },
+        .{ .prev = .{ 11, 22 }, .toks = .{ 100, 101, 102, 103, 104, 201, 202, 203 }, .f = 1, .T = 4 },
+        .{ .prev = .{ 11, 248044 }, .toks = .{ 100, 101, 102, 103, 104, 105, 201, 202 }, .f = 0, .T = 5 },
+        .{ .prev = .{ 11, 22 }, .toks = .{ 100, 248044, 102, 103, 104, 105, 201, 202 }, .f = 1, .T = 5 },
+        .{ .prev = .{ 11, 22 }, .toks = .{ 100, 101, 102, 103, 104, 105, 106, 201 }, .f = 4, .T = 6 },
+    };
+    for (test_cases) |tc| {
+        const b0 = tc.T + 1;
+        const b_len = 8 - b0;
+        // Reference: hash true sequential path [toks[0..f+1], toks[b0..8]]
+        var seq_toks: [8]i32 = undefined;
+        var seq_len: usize = 0;
+        for (0..tc.f + 1) |i| {
+            seq_toks[seq_len] = tc.toks[i];
+            seq_len += 1;
+        }
+        for (b0..8) |i| {
+            seq_toks[seq_len] = tc.toks[i];
+            seq_len += 1;
+        }
+        var p_ref = tc.prev;
+        var rows_ref: [8 * 16]i64 = undefined;
+        qwen4_ple_hash_tokens(&cfg, &seq_toks, @intCast(seq_len), &p_ref, 0, &rows_ref);
+
+        // Tree helper: hash branch [b0..8] starting from branch_ple_prev_ctx
+        var p_br = dflash2_mod.branch_ple_prev_ctx(tc.prev, &tc.toks, tc.f);
+        var rows_br: [8 * 16]i64 = undefined;
+        qwen4_ple_hash_tokens(&cfg, tc.toks[b0..].ptr, @intCast(b_len), &p_br, 0, &rows_br);
+
+        const ref_branch_off = (tc.f + 1) * 16;
+        try std.testing.expectEqualSlices(i64, rows_ref[ref_branch_off .. ref_branch_off + b_len * 16], rows_br[0 .. b_len * 16]);
+    }
+}
+
+test "R1 exact greedy 1-fork tree verification matches non-tree autoregressive parity" {
+    const stop_id: i32 = 99999;
+    // Tree: fork_pos=1, T=4 (trunk slots 0..4, branch slots 5,6,7 with parent(5)=1)
+    // Trunk tokens:  [10, 11, 12, 13, 14]
+    // Branch tokens: [10, 11] -> [22, 23, 24]
+    const tree = cuda.CTreeMeta.init_fork(1, 4, 0.30);
+    const vtoks = [_]i32{ 10, 11, 12, 13, 14, 22, 23, 24 };
+
+    // Case 1: Full trunk accept (sampled[0..4] = 11, 12, 13, 14, bonus=15)
+    const s_trunk = [_]i32{ 11, 12, 13, 14, 15, 99, 99, 99 };
+    const r1 = dflash2_mod.verify_greedy_tree(&vtoks, &s_trunk, &tree, stop_id);
+    try std.testing.expect(!r1.accepted_branch);
+    try std.testing.expectEqual(@as(u32, 4), r1.n_accept);
+    try std.testing.expectEqual(@as(i32, 15), r1.bonus_tok);
+    try std.testing.expectEqualSlices(i32, &[_]i32{ 11, 12, 13, 14 }, r1.committed_drafts[0..r1.n_accept]);
+
+    // Case 2: Trunk rejects at fork_pos=1 (sampled[1]=22 != 12), matches branch root 22 + full branch (23, 24) + bonus=25!
+    const s_br_full = [_]i32{ 11, 22, 99, 99, 99, 23, 24, 25 };
+    const r2 = dflash2_mod.verify_greedy_tree(&vtoks, &s_br_full, &tree, stop_id);
+    try std.testing.expect(r2.accepted_branch);
+    try std.testing.expectEqual(@as(u32, 4), r2.n_accept); // 11 + 22, 23, 24
+    try std.testing.expectEqual(@as(u32, 3), r2.branch_accept);
+    try std.testing.expectEqual(@as(i32, 25), r2.bonus_tok);
+    try std.testing.expectEqualSlices(i32, &[_]i32{ 11, 22, 23, 24 }, r2.committed_drafts[0..r2.n_accept]);
+
+    // Case 3: Branch partial accept (22, 23 accepted, sampled[6]=77 != 24 -> bonus=77)
+    const s_br_part = [_]i32{ 11, 22, 99, 99, 99, 23, 77, 88 };
+    const r3 = dflash2_mod.verify_greedy_tree(&vtoks, &s_br_part, &tree, stop_id);
+    try std.testing.expect(r3.accepted_branch);
+    try std.testing.expectEqual(@as(u32, 3), r3.n_accept); // 11 + 22, 23
+    try std.testing.expectEqual(@as(u32, 2), r3.branch_accept);
+    try std.testing.expectEqual(@as(i32, 77), r3.bonus_tok);
+    try std.testing.expectEqualSlices(i32, &[_]i32{ 11, 22, 23 }, r3.committed_drafts[0..r3.n_accept]);
+
+    // Case 4: Trunk rejects at fork_pos=1 with token 55 (neither 12 nor 22) -> no branch, bonus=55
+    const s_miss = [_]i32{ 11, 55, 99, 99, 99, 23, 24, 25 };
+    const r4 = dflash2_mod.verify_greedy_tree(&vtoks, &s_miss, &tree, stop_id);
+    try std.testing.expect(!r4.accepted_branch);
+    try std.testing.expectEqual(@as(u32, 1), r4.n_accept);
+    try std.testing.expectEqual(@as(i32, 55), r4.bonus_tok);
+
+    // Case 5: Stop token inside branch halts cleanly at stop token
+    const vtoks_eos = [_]i32{ 10, 11, 12, 13, 14, 22, stop_id, 24 };
+    const s_br_eos = [_]i32{ 11, 22, 99, 99, 99, stop_id, 24, 25 };
+    const r5 = dflash2_mod.verify_greedy_tree(&vtoks_eos, &s_br_eos, &tree, stop_id);
+    try std.testing.expect(r5.accepted_branch);
+    try std.testing.expectEqual(@as(u32, 3), r5.n_accept); // 11, 22, stop_id
+    try std.testing.expectEqual(@as(u32, 2), r5.branch_accept);
+    try std.testing.expectEqual(stop_id, r5.bonus_tok);
+}
+
+test "R1 Traversal Verification (arXiv:2505.12398) has exact analytical TVD < 1e-12 (1-step and 2-step Block+Traversal)" {
+    // Part A: Exact 1-step 2-draft Traversal Verification with sampling without replacement (y1 ~ q1, y2 ~ q2(.|y1))
+    const V = 6;
+    const cases = [_]struct { p: [V]f64, q1: [V]f64 }{
+        // Bimodal target, skewed draft
+        .{ .p = .{ 0.40, 0.35, 0.15, 0.06, 0.03, 0.01 }, .q1 = .{ 0.30, 0.45, 0.10, 0.10, 0.05, 0.00 } },
+        // Heavily mismatched support (zeros in both p and q1)
+        .{ .p = .{ 0.00, 0.50, 0.30, 0.00, 0.15, 0.05 }, .q1 = .{ 0.40, 0.20, 0.00, 0.30, 0.10, 0.00 } },
+        // Near-deterministic q1 with mass 0.99 on one token
+        .{ .p = .{ 0.25, 0.25, 0.25, 0.15, 0.05, 0.05 }, .q1 = .{ 0.99, 0.004, 0.003, 0.002, 0.001, 0.00 } },
+        // Identical p == q1
+        .{ .p = .{ 0.30, 0.25, 0.20, 0.15, 0.07, 0.03 }, .q1 = .{ 0.30, 0.25, 0.20, 0.15, 0.07, 0.03 } },
+        // Flat uniform target, peaked draft
+        .{ .p = .{ 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0 }, .q1 = .{ 0.55, 0.35, 0.05, 0.03, 0.02, 0.00 } },
+    };
+
+    for (cases) |tc| {
+        var r1: [V]f64 = undefined;
+        var z1: f64 = 0.0;
+        for (0..V) |x| {
+            r1[x] = @max(0.0, tc.p[x] - tc.q1[x]);
+            z1 += r1[x];
+        }
+        var p_res: [V]f64 = @splat(0.0);
+        if (z1 > 0.0) {
+            for (0..V) |x| p_res[x] = r1[x] / z1;
+        }
+
+        var out_p: [V]f64 = @splat(0.0);
+        for (0..V) |y1| {
+            const py1 = tc.q1[y1];
+            if (py1 <= 0.0) continue;
+            const alpha1 = @min(1.0, tc.p[y1] / py1);
+            // Stage 1 accept
+            out_p[y1] += py1 * alpha1;
+            // Stage 1 reject -> Stage 2 verify y2 ~ q2(. | y1) against p_res
+            const rej1 = py1 * (1.0 - alpha1);
+            if (rej1 <= 0.0) continue;
+
+            const rem = 1.0 - py1;
+            var q2: [V]f64 = @splat(0.0);
+            if (rem > 1e-12) {
+                for (0..V) |x| {
+                    if (x != y1) q2[x] = tc.q1[x] / rem;
+                }
+            }
+            var r2: [V]f64 = undefined;
+            var z2: f64 = 0.0;
+            for (0..V) |x| {
+                r2[x] = @max(0.0, p_res[x] - q2[x]);
+                z2 += r2[x];
+            }
+            for (0..V) |y2| {
+                const py2 = q2[y2];
+                if (py2 <= 0.0) continue;
+                const alpha2 = @min(1.0, p_res[y2] / py2);
+                // Stage 2 accept
+                out_p[y2] += rej1 * py2 * alpha2;
+                // Stage 2 reject -> sample from norm(r2)
+                const rej2 = rej1 * py2 * (1.0 - alpha2);
+                if (rej2 > 0.0 and z2 > 0.0) {
+                    for (0..V) |x| out_p[x] += rej2 * (r2[x] / z2);
+                }
+            }
+        }
+        var tvd: f64 = 0.0;
+        for (0..V) |x| tvd += @abs(out_p[x] - tc.p[x]);
+        tvd *= 0.5;
+        try std.testing.expect(tvd < 1e-12);
+    }
+
+    // Part B: Exact 2-step 1-fork Block Verification + Traversal Verification composition!
+    // Tree at fork_pos=0: trunk (y1, z1) of length 2, branch (y2, z2) of length 2 with y2 ~ q2(. | y1).
+    // Check FULL JOINT DISTRIBUTION P(X1=a, X2=b) against exact target p1(a) * p2(b | a) -> TVD < 1e-12!
+    const W = 4;
+    const p1 = [W]f64{ 0.42, 0.33, 0.18, 0.07 };
+    const q1 = [W]f64{ 0.30, 0.48, 0.14, 0.08 };
+    // Non-Markovian / context-dependent step-2 target p2[a][b] and draft q2_step[a][b]
+    const p2 = [W][W]f64{
+        .{ 0.50, 0.25, 0.15, 0.10 },
+        .{ 0.10, 0.55, 0.25, 0.10 },
+        .{ 0.20, 0.20, 0.40, 0.20 },
+        .{ 0.05, 0.15, 0.30, 0.50 },
+    };
+    const q2_step = [W][W]f64{
+        .{ 0.35, 0.40, 0.15, 0.10 },
+        .{ 0.25, 0.35, 0.30, 0.10 },
+        .{ 0.10, 0.30, 0.50, 0.10 },
+        .{ 0.20, 0.20, 0.20, 0.40 },
+    };
+
+    // Helper: 2-step Block Verification joint output distribution P_bv(X1, X2) for initial target t1 and draft d1
+    const run_bv2 = struct {
+        fn eval(
+            t1: *const [W]f64,
+            d1: *const [W]f64,
+            t2: *const [W][W]f64,
+            d2: *const [W][W]f64,
+            out_joint: *[W][W]f64,
+            out_stop0_prob: *f64,
+            out_stop0_by_y1: *[W]f64,
+        ) void {
+            out_stop0_prob.* = 0.0;
+            for (0..W) |i| {
+                out_stop0_by_y1[i] = 0.0;
+                for (0..W) |j| out_joint[i][j] = 0.0;
+            }
+            for (0..W) |y1| {
+                if (d1[y1] <= 0.0) continue;
+                const p_cur1 = @min(1.0, t1[y1] / d1[y1]);
+                // Z_1 = sum_x max(p_cur1 * t2[y1][x] - d2[y1][x], 0)
+                var r_step2: [W]f64 = undefined;
+                var z_1: f64 = 0.0;
+                for (0..W) |x| {
+                    r_step2[x] = @max(0.0, p_cur1 * t2[y1][x] - d2[y1][x]);
+                    z_1 += r_step2[x];
+                }
+                const denom1 = z_1 + (1.0 - p_cur1);
+                const h1: f64 = if (p_cur1 <= 0.0) 0.0 else if (denom1 > 0.0) (z_1 / denom1) else 0.0;
+
+                for (0..W) |z1| {
+                    const prob_yz = d1[y1] * d2[y1][z1];
+                    if (prob_yz <= 0.0) continue;
+                    const p_cur2 = if (p_cur1 <= 0.0 or d2[y1][z1] <= 0.0) 0.0 else @min(1.0, p_cur1 * (t2[y1][z1] / d2[y1][z1]));
+                    const h2 = p_cur2; // final slot i == 2
+
+                    // Block Verification Algorithm 2:
+                    // tau = 2 with prob h2
+                    // tau = 1 with prob (1 - h2) * h1
+                    // tau = 0 with prob (1 - h2) * (1 - h1)
+                    const w_tau2 = prob_yz * h2;
+                    const w_tau1 = prob_yz * (1.0 - h2) * h1;
+                    const w_tau0 = prob_yz * (1.0 - h2) * (1.0 - h1);
+
+                    // tau == 2: accept (y1, z1)
+                    out_joint[y1][z1] += w_tau2;
+                    // tau == 1: accept y1, sample X2 ~ norm(r_step2)
+                    if (w_tau1 > 0.0 and z_1 > 0.0) {
+                        for (0..W) |x2| out_joint[y1][x2] += w_tau1 * (r_step2[x2] / z_1);
+                    }
+                    // tau == 0: rejected at root (record prob by y1 for branch traversal!)
+                    out_stop0_prob.* += w_tau0;
+                    out_stop0_by_y1[y1] += w_tau0;
+                }
+            }
+        }
+    }.eval;
+
+    // 1. Run trunk 2-step Block Verification
+    var joint_total: [W][W]f64 = undefined;
+    var stop0_total: f64 = 0.0;
+    var stop0_by_y1: [W]f64 = undefined;
+    run_bv2(&p1, &q1, &p2, &q2_step, &joint_total, &stop0_total, &stop0_by_y1);
+
+    // 2. When trunk stops at fork_pos=0 (tau == 0), compute exact residual target p_res = norm(max(0, p1 - q1))
+    var r1: [W]f64 = undefined;
+    var z1: f64 = 0.0;
+    for (0..W) |x| {
+        r1[x] = @max(0.0, p1[x] - q1[x]);
+        z1 += r1[x];
+    }
+    var p_res: [W]f64 = @splat(0.0);
+    for (0..W) |x| p_res[x] = r1[x] / z1;
+
+    // 3. Conditioned on each rejected y1, traverse branch (y2 ~ q2(. | y1), z2 ~ q2_step(. | y2)) with 2-step Block Verification!
+    for (0..W) |y1| {
+        const w0 = stop0_by_y1[y1];
+        if (w0 <= 0.0) continue;
+        const rem = 1.0 - q1[y1];
+        var q_br1: [W]f64 = @splat(0.0);
+        for (0..W) |x| {
+            if (x != y1) q_br1[x] = q1[x] / rem;
+        }
+        var br_joint: [W][W]f64 = undefined;
+        var br_stop0: f64 = 0.0;
+        var br_stop0_y2: [W]f64 = undefined;
+        run_bv2(&p_res, &q_br1, &p2, &q2_step, &br_joint, &br_stop0, &br_stop0_y2);
+
+        // Add accepted branch (tau_b >= 1) joint probabilities
+        for (0..W) |a| {
+            for (0..W) |b| joint_total[a][b] += w0 * br_joint[a][b];
+        }
+        // When branch also stops at root (tau_b == 0): sample X1 ~ norm(max(0, p_res - q_br1)), then X2 ~ p2(. | X1)
+        var r2: [W]f64 = undefined;
+        var z2: f64 = 0.0;
+        for (0..W) |x| {
+            r2[x] = @max(0.0, p_res[x] - q_br1[x]);
+            z2 += r2[x];
+        }
+        if (br_stop0 > 0.0 and z2 > 0.0) {
+            for (0..W) |a| {
+                const pa = r2[a] / z2;
+                for (0..W) |b| joint_total[a][b] += w0 * br_stop0 * pa * p2[a][b];
+            }
+        }
+    }
+
+    // Verify full 4x4 joint distribution matches exact p1[a] * p2[a][b] to TVD < 1e-12!
+    var joint_tvd: f64 = 0.0;
+    for (0..W) |a| {
+        for (0..W) |b| {
+            const exact = p1[a] * p2[a][b];
+            joint_tvd += @abs(joint_total[a][b] - exact);
+        }
+    }
+    joint_tvd *= 0.5;
+    try std.testing.expect(joint_tvd < 1e-12);
+
+    // Part C: Non-root fork (fork_pos = 1) with Block Verification p_tau < 1!
+    // Trunk accepts y0 (with p_tau = min(1, p0(y0)/q0(y0))), rejects at fork_pos=1, traverses branch y2 ~ q2(.|y1)
+    // against p_res = norm(max(0, p_tau * p2(.|y0) - q2_step(.|y0))) -> check exact full joint P(X0, X1) TVD < 1e-12!
+    var nonroot_joint: [W][W]f64 = @splat(@splat(0.0));
+    for (0..W) |y0| {
+        if (q1[y0] <= 0.0) continue;
+        const p_cur1 = @min(1.0, p1[y0] / q1[y0]);
+        var r_step1: [W]f64 = undefined;
+        var z_1: f64 = 0.0;
+        for (0..W) |x| {
+            r_step1[x] = @max(0.0, p_cur1 * p2[y0][x] - q2_step[y0][x]);
+            z_1 += r_step1[x];
+        }
+        const denom1 = z_1 + (1.0 - p_cur1);
+        const h1: f64 = if (p_cur1 <= 0.0) 0.0 else if (denom1 > 0.0) (z_1 / denom1) else 0.0;
+
+        for (0..W) |y1| {
+            const prob_y01 = q1[y0] * q2_step[y0][y1];
+            const p_cur2 = if (p_cur1 <= 0.0 or q2_step[y0][y1] <= 0.0) 0.0 else @min(1.0, p_cur1 * (p2[y0][y1] / q2_step[y0][y1]));
+            const h2 = p_cur2;
+
+            // tau == 2: accept (y0, y1)
+            nonroot_joint[y0][y1] += prob_y01 * h2;
+
+            // tau == 1 (fork_pos == 1!): accept y0, traverse branch y2 ~ q2(. | y1) against p_res = norm(r_step1)!
+            const w_tau1 = prob_y01 * (1.0 - h2) * h1;
+            if (w_tau1 > 0.0 and z_1 > 0.0) {
+                var p_res1: [W]f64 = undefined;
+                for (0..W) |x| p_res1[x] = r_step1[x] / z_1;
+                const rem1 = 1.0 - q2_step[y0][y1];
+                var q_br: [W]f64 = @splat(0.0);
+                for (0..W) |x| {
+                    if (x != y1) q_br[x] = q2_step[y0][x] / rem1;
+                }
+                var acc_sum: f64 = 0.0;
+                for (0..W) |y2| {
+                    if (q_br[y2] <= 0.0) continue;
+                    const a2 = @min(1.0, p_res1[y2] / q_br[y2]);
+                    nonroot_joint[y0][y2] += w_tau1 * q_br[y2] * a2;
+                    acc_sum += q_br[y2] * a2;
+                }
+                var r_b: [W]f64 = undefined;
+                var z_b: f64 = 0.0;
+                for (0..W) |x| {
+                    r_b[x] = @max(0.0, p_res1[x] - q_br[x]);
+                    z_b += r_b[x];
+                }
+                if (z_b > 0.0) {
+                    for (0..W) |x| nonroot_joint[y0][x] += w_tau1 * (1.0 - acc_sum) * (r_b[x] / z_b);
+                }
+            }
+
+            // tau == 0: reject at root -> sample X0 ~ norm(max(0, p1 - q1)), X1 ~ p2(. | X0)
+            const w_tau0 = prob_y01 * (1.0 - h2) * (1.0 - h1);
+            if (w_tau0 > 0.0) {
+                for (0..W) |a| {
+                    for (0..W) |b| nonroot_joint[a][b] += w_tau0 * p_res[a] * p2[a][b];
+                }
+            }
+        }
+    }
+    var nonroot_tvd: f64 = 0.0;
+    for (0..W) |a| {
+        for (0..W) |b| {
+            nonroot_tvd += @abs(nonroot_joint[a][b] - p1[a] * p2[a][b]);
+        }
+    }
+    nonroot_tvd *= 0.5;
+    try std.testing.expect(nonroot_tvd < 1e-12);
+}
+
+test "R1 DFlash2 adaptive width selector with 1-fork tree gain pricing" {
+    var df2: dflash2_mod.DFlash2 = .{};
+    // Case 1: Uncertain slot 1 (0.50) with strong 1-fork tree_gain = +0.90 -> selects full B=8 (K=7) tree!
+    const fork_high = cuda.CTreeMeta.init_fork(1, 5, 0.90);
+    const conf_uncertain = [dflash2_mod.gamma]f32{ 0.92, 0.50, 0.70, 0.70, 0.70, 0.70, 0.70 };
+    const k_high = df2.choose_adaptive_k_tree(&conf_uncertain, 7, false, &fork_high);
+    try std.testing.expectEqual(@as(u32, 7), k_high);
+
+    // Case 2: Low confidence across all slots + tiny tree_gain -> skips B=8 fork, drops to K=2!
+    const fork_tiny = cuda.CTreeMeta.init_fork(0, 5, 0.02);
+    const conf_low = [dflash2_mod.gamma]f32{ 0.30, 0.25, 0.20, 0.20, 0.20, 0.20, 0.20 };
+    const k_low = df2.choose_adaptive_k_tree(&conf_low, 7, false, &fork_tiny);
+    try std.testing.expectEqual(@as(u32, 2), k_low);
+
+    // Case 3: Straight chain (no fork) with high confidence -> selects K=7!
+    const straight = cuda.CTreeMeta.straight();
+    const conf_high = [dflash2_mod.gamma]f32{ 0.95, 0.94, 0.93, 0.92, 0.91, 0.90, 0.89 };
+    const k_str = df2.choose_adaptive_k_tree(&conf_high, 7, false, &straight);
+    try std.testing.expectEqual(@as(u32, 7), k_str);
 }

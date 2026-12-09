@@ -111,6 +111,22 @@ struct SampleConfig {
 };
 static_assert(sizeof(SampleConfig) == 72, "SampleConfig ABI mismatch with Zig CSampleConfig");
 
+// Compact 64-byte 1-fork diffusion tree metadata (fits inside existing 256B aligned scalar slots -> 0 extra VRAM!)
+// - Straight chain: fork_pos = -1, trunk_len = 7, branch_len = 0, parent={-1,0..6}, pos_off={0..7}, attn_mask={0x01..0xFF}
+// - 1-Fork tree:    fork_pos = f in [0..5], trunk_len = T in [4..6], branch_len = 7 - T (>= 1), b0 = T + 1
+struct TreeMeta {
+    int32_t fork_pos;      // -1 = straight chain; 0..5 = fork slot f
+    int32_t trunk_len;     // T in [4..6] when forked; 7 when straight chain (trunk slots 0..T)
+    int32_t branch_len;    // 7 - T (1..3) when forked; 0 when straight chain (branch slots T+1..7)
+    float   tree_gain;     // Expected extra accepted tokens over straight 7-token chain (for M4 adaptive_k)
+    int8_t  parent[8];     // Parent slot index (-1 for root 0; t-1 on trunk; f for b0; b0+j-1 on branch)
+    int8_t  pos_off[8];    // Position offset from base_pos (trunk t -> t; branch b0+j -> f+1+j)
+    uint8_t attn_mask[8];  // 8-bit causal ancestor mask within slots 0..7
+    int8_t  lat_step[8];   // DFlash2 lattice step 0..6 for draft slot s=1..7 (-1 for root 0)
+    int32_t _pad[4];       // Pad to 64 bytes (1 cache line)
+};
+static_assert(sizeof(TreeMeta) == 64, "TreeMeta ABI mismatch with Zig CTreeMeta");
+
 #define Q4_CUDA_CHECK(call)                                                               \
     do {                                                                                  \
         cudaError_t err__ = (call);                                                       \

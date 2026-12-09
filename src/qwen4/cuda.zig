@@ -167,6 +167,65 @@ comptime {
     if (@sizeOf(CSampleConfig) != 72) @compileError("CSampleConfig ABI mismatch with C++ SampleConfig");
 }
 
+pub const CTreeMeta = extern struct {
+    fork_pos: i32 = -1,
+    trunk_len: i32 = 7,
+    branch_len: i32 = 0,
+    tree_gain: f32 = 0.0,
+    parent: [8]i8 = .{ -1, 0, 1, 2, 3, 4, 5, 6 },
+    pos_off: [8]i8 = .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+    attn_mask: [8]u8 = .{ 0x01, 0x03, 0x07, 0x0F, 0x1F, 0x3F, 0x7F, 0xFF },
+    lat_step: [8]i8 = .{ -1, 0, 1, 2, 3, 4, 5, 6 },
+    _pad: [4]i32 = @splat(0),
+
+    pub fn straight() CTreeMeta {
+        return .{};
+    }
+
+    pub fn init_fork(fork_pos: u32, trunk_len: u32, tree_gain: f32) CTreeMeta {
+        var m = CTreeMeta{
+            .fork_pos = @intCast(fork_pos),
+            .trunk_len = @intCast(trunk_len),
+            .branch_len = @intCast(7 - trunk_len),
+            .tree_gain = tree_gain,
+            .parent = @splat(-1),
+            .pos_off = @splat(0),
+            .attn_mask = @splat(0),
+            .lat_step = @splat(-1),
+            ._pad = @splat(0),
+        };
+        const b0: usize = trunk_len + 1;
+        // Trunk slots 0..trunk_len
+        var t: usize = 0;
+        while (t <= trunk_len) : (t += 1) {
+            m.parent[t] = if (t == 0) -1 else @intCast(t - 1);
+            m.pos_off[t] = @intCast(t);
+            m.attn_mask[t] = @intCast((@as(u16, 1) << @intCast(t + 1)) - 1);
+            m.lat_step[t] = if (t == 0) -1 else @intCast(t - 1);
+        }
+        // Branch slots b0..7 (parent of b0 is fork_pos)
+        const prefix_mask: u8 = @intCast((@as(u16, 1) << @intCast(fork_pos + 1)) - 1);
+        var bmask: u8 = prefix_mask;
+        var s: usize = b0;
+        while (s < 8) : (s += 1) {
+            const j = s - b0;
+            m.parent[s] = if (j == 0) @intCast(fork_pos) else @intCast(s - 1);
+            m.pos_off[s] = @intCast(fork_pos + 1 + j);
+            bmask |= @as(u8, 1) << @intCast(s);
+            m.attn_mask[s] = bmask;
+            m.lat_step[s] = @intCast(fork_pos + j);
+        }
+        return m;
+    }
+
+    pub inline fn is_forked(self: *const CTreeMeta) bool {
+        return self.fork_pos >= 0 and self.branch_len > 0;
+    }
+};
+comptime {
+    if (@sizeOf(CTreeMeta) != 64) @compileError("CTreeMeta ABI mismatch with C++ TreeMeta");
+}
+
 pub const Qwen4PleConfig = extern struct {
     layer_multipliers: [3]i64 = .{ 0, 0, 0 },
     head_vocab_sizes: [16]i64 = @splat(0),
@@ -238,13 +297,15 @@ pub extern "c" fn q4_ple_layer_forward(
 pub extern "c" fn q4_ple_layer_forward_oop(
     ple: *const CPleLayerWeights, ple_emb_f16: *const anyopaque, H_inout: [*]f32,
     conv_state_in: [*]const f32, conv_state_out: [*]f32, saved_norm_gated: ?[*]f32,
-    scratch_f32: [*]f32, B: i32, stream: ?*anyopaque,
+    tree_meta: ?*const CTreeMeta, scratch_f32: [*]f32, B: i32, stream: ?*anyopaque,
 ) void;
 pub extern "c" fn q4_ple_conv_advance(saved_norm_gated: [*]const f32, conv_state_f32: [*]f32, n_commit: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_ple_conv_advance_tree(saved_norm_gated: [*]const f32, conv_state_f32: [*]f32, n_prefix: i32, b0: i32, m_branch: i32, stream: ?*anyopaque) void;
 
 pub extern "c" fn q4_gdn_conv1d_silu(qkv_in: [*]const f32, conv_w_bf16: *const anyopaque, conv_state_f32: [*]f32, qkv_out: [*]f32, B: i32, stream: ?*anyopaque) void;
-pub extern "c" fn q4_gdn_conv1d_silu_oop(qkv_in: [*]const f32, conv_w_bf16: *const anyopaque, conv_state_in: [*]const f32, conv_state_out: [*]f32, qkv_out: [*]f32, B: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_gdn_conv1d_silu_oop(qkv_in: [*]const f32, conv_w_bf16: *const anyopaque, conv_state_in: [*]const f32, conv_state_out: [*]f32, qkv_out: [*]f32, tree_meta: ?*const CTreeMeta, B: i32, stream: ?*anyopaque) void;
 pub extern "c" fn q4_gdn_conv1d_advance(qkv_in: [*]const f32, conv_state_f32: [*]f32, n_commit: i32, stream: ?*anyopaque) void;
+pub extern "c" fn q4_gdn_conv1d_advance_tree(qkv_in: [*]const f32, conv_state_f32: [*]f32, n_prefix: i32, b0: i32, m_branch: i32, stream: ?*anyopaque) void;
 pub extern "c" fn q4_gdn_compute_gates(a_in: [*]const f32, b_in: [*]const f32, a_log: [*]const f32, dt_bias: [*]const f32, g_out: [*]f32, beta_out: [*]f32, B: i32, stream: ?*anyopaque) void;
 pub extern "c" fn q4_gdn_step(
     qkv_conv: [*]const f32, g_in: [*]const f32, beta_in: [*]const f32, z_in: [*]const f32,
@@ -254,11 +315,15 @@ pub extern "c" fn q4_gdn_step(
 pub extern "c" fn q4_gdn_step_oop(
     qkv_conv: [*]const f32, g_in: [*]const f32, beta_in: [*]const f32, z_in: [*]const f32,
     norm_w_bf16: *const anyopaque, ssm_state_in: [*]const f32, ssm_state_out: [*]f32, out_f16: *anyopaque,
-    scratch_f32: [*]f32, B: i32, stream: ?*anyopaque,
+    scratch_f32: [*]f32, tree_meta: ?*const CTreeMeta, fork_ssm_tmp: ?[*]f32, B: i32, stream: ?*anyopaque,
 ) void;
 pub extern "c" fn q4_gdn_ssm_replay(
     qkv_conv: [*]const f32, g_in: [*]const f32, beta_in: [*]const f32,
     ssm_state_f32: [*]f32, n_commit: i32, stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_gdn_ssm_replay_tree(
+    qkv_conv: [*]const f32, g_in: [*]const f32, beta_in: [*]const f32,
+    ssm_state_f32: [*]f32, n_prefix: i32, b0: i32, m_branch: i32, stream: ?*anyopaque,
 ) void;
 
 pub extern "c" fn q4_qsa_prep_store_kv(
@@ -269,6 +334,14 @@ pub extern "c" fn q4_qsa_prep_store_kv(
     pos_dev: ?[*]const i32, pos_host: i32, rope_pos_host: i32, mrope_pos_dev: ?[*]const i32,
     B: i32, kv_format: i32, stream: ?*anyopaque,
 ) void;
+pub extern "c" fn q4_qsa_prep_store_kv_tree(
+    q_gate_in: [*]const f32, k_in: [*]const f32, v_in: [*]const f32,
+    q_norm_bf16: *const anyopaque, k_norm_bf16: *const anyopaque,
+    q_out: [*]f32, gate_out: [*]f32,
+    k_cache: *anyopaque, v_cache: *anyopaque, k_scales: ?*anyopaque, v_scales: ?*anyopaque,
+    pos_dev: ?[*]const i32, pos_host: i32, rope_pos_host: i32, mrope_pos_dev: ?[*]const i32,
+    tree_meta: ?*const CTreeMeta, B: i32, kv_format: i32, stream: ?*anyopaque,
+) void;
 pub extern "c" fn q4_qsa_indexer_and_select(
     idx_qk_in: [*]const f32, q_norm_bf16: *const anyopaque, k_norm_bf16: *const anyopaque,
     idx_tail_k: [*]f32, idx_tail_pos: [*]i32,
@@ -277,17 +350,44 @@ pub extern "c" fn q4_qsa_indexer_and_select(
     pos_dev: ?[*]const i32, pos_host: i32, rope_pos_host: i32, mrope_pos_dev: ?[*]const i32,
     B: i32, max_blocks: i32, stream: ?*anyopaque,
 ) void;
+pub extern "c" fn q4_qsa_indexer_and_select_tree(
+    idx_qk_in: [*]const f32, q_norm_bf16: *const anyopaque, k_norm_bf16: *const anyopaque,
+    idx_tail_k: [*]f32, idx_tail_pos: [*]i32,
+    idx_k_pool_fp8: *anyopaque, idx_k_pool_scales: [*]f32,
+    scores_scratch: [*]f32, topk_blocks_out: [*]i32,
+    pos_dev: ?[*]const i32, pos_host: i32, rope_pos_host: i32, mrope_pos_dev: ?[*]const i32,
+    tree_meta: ?*const CTreeMeta, branch_kpool_scratch: ?*anyopaque,
+    B: i32, max_blocks: i32, stream: ?*anyopaque,
+) void;
 pub extern "c" fn q4_qsa_indexer_update_kpool_only(
     idx_qk_in: [*]const f32, k_norm_bf16: *const anyopaque,
     idx_tail_k: [*]f32, idx_tail_pos: [*]i32,
     idx_k_pool_fp8: *anyopaque, idx_k_pool_scales: [*]f32,
     pos_host: i32, rope_pos_host: i32, B: i32, max_blocks: i32, stream: ?*anyopaque,
 ) void;
+pub extern "c" fn q4_qsa_indexer_update_kpool_tree(
+    idx_qk_in: [*]const f32, k_norm_bf16: *const anyopaque,
+    idx_tail_k: [*]f32, idx_tail_pos: [*]i32,
+    idx_k_pool_fp8: *anyopaque, idx_k_pool_scales: [*]f32,
+    pos_host: i32, rope_pos_host: i32, n_prefix: i32, b0: i32, m_branch: i32, max_blocks: i32, stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_qsa_compact_branch_kv(
+    k_cache: *anyopaque, v_cache: *anyopaque, k_scales: ?*anyopaque, v_scales: ?*anyopaque,
+    base_kv: i32, fork_pos: i32, b0: i32, m_branch: i32, kv_format: i32, stream: ?*anyopaque,
+) void;
 pub extern "c" fn q4_qsa_attention(
     q_in: [*]const f32, gate_in: [*]const f32,
     k_cache: *const anyopaque, v_cache: *const anyopaque,
     k_scales: ?*const anyopaque, v_scales: ?*const anyopaque,
     topk_blocks: [*]const i32, pos_dev: ?[*]const i32, pos_host: i32, B: i32, kv_format: i32,
+    o_gated_f16: *anyopaque, split_scratch: ?[*]f32, stream: ?*anyopaque,
+) void;
+pub extern "c" fn q4_qsa_attention_tree(
+    q_in: [*]const f32, gate_in: [*]const f32,
+    k_cache: *const anyopaque, v_cache: *const anyopaque,
+    k_scales: ?*const anyopaque, v_scales: ?*const anyopaque,
+    topk_blocks: [*]const i32, pos_dev: ?[*]const i32, pos_host: i32,
+    tree_meta: ?*const CTreeMeta, B: i32, kv_format: i32,
     o_gated_f16: *anyopaque, split_scratch: ?[*]f32, stream: ?*anyopaque,
 ) void;
 
@@ -512,11 +612,14 @@ pub extern "c" fn q4_dflash2_select_path(
     scores_scratch: [*]f32,
     cfg_dev: ?*const CSampleConfig,
     draft_temp_alpha: f32,
+    tree_enable: i32,
+    tree_margin: f32,
     out_draft_toks: [*]i32,
     out_verify_toks: [*]i32,
     out_q_rows: [*]f32,
     out_chosen_idx: [*]i32,
     out_conf: [*]f32,
+    out_tree_meta: ?*CTreeMeta,
     stream: ?*anyopaque,
 ) void;
 pub extern "c" fn q4_dflash2_verify_stochastic(
@@ -526,6 +629,7 @@ pub extern "c" fn q4_dflash2_verify_stochastic(
     q_rows: [*]const f32,
     chosen_idx: [*]const i32,
     cfg_dev: *const CSampleConfig,
+    tree_meta_dev: ?*const CTreeMeta,
     stop_token_id: i32,
     n_draft: i32,
     vocab_size: i32,
