@@ -318,6 +318,17 @@ pub extern "c" fn q4_moe_cpu_wait_add(
     sh_dev: *anyopaque, seq_ctr_dev: [*]const u32, y_inout_f32: [*]f32,
     err_dev: *i32, B: i32, stream: ?*anyopaque,
 ) void;
+pub extern "c" fn q4_moe_prefill_set_next_prefetch(
+    next_w13: ?*const CExpertBank,
+    next_w2: ?*const CExpertBank,
+    next_slot_map_host: ?[*]const i32,
+    next_prior: ?[*]const f32,
+    next_pf_vram: ?*anyopaque,
+    next_pf_bytes: usize,
+    next_max_experts: i32,
+    next_on_host: i32,
+) void;
+pub extern "c" fn q4_moe_prefill_prefetch_reset(copy_stream: ?*anyopaque) void;
 pub extern "c" fn q4_moe_prefill_staged(
     w13_bank: *const CExpertBank, w2_bank: *const CExpertBank,
     x_f16: *const anyopaque, topk_ids: [*]const i32, topk_wts: [*]const f32,

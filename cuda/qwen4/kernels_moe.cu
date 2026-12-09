@@ -1953,12 +1953,74 @@ void q4_moe_cpu_wait_add(
 
 // Persistent pinned host buffers & CUDA events for zero-malloc deep ring-buffered prefill staging
 static constexpr int PF_MAX_RING = 64;
+static constexpr int PF_XPF_CAP = 32;
 static int32_t* g_pf_h_ids = nullptr;
 static float*   g_pf_h_wts = nullptr;
 static int32_t* g_pf_flat_tok = nullptr;
 static float*   g_pf_flat_wt = nullptr;
 static cudaEvent_t g_pf_ev_copy[PF_MAX_RING] = {};
 static cudaEvent_t g_pf_ev_comp[PF_MAX_RING] = {};
+
+// Cross-layer L+1 PCIe prefetch state (stages a tight window-matched batch of 16-24 uncached experts
+// into unused upper phase_pool during Layer L+1 HC/GDN/QSA/Router/Shared with 0 extra VRAM!)
+static cudaEvent_t g_xpf_ev_done = nullptr;
+static cudaEvent_t g_xpf_ev_free = nullptr;
+static bool g_xpf_active = false;
+static const uint8_t* g_xpf_w13_key = nullptr;
+static uint8_t* g_xpf_vram = nullptr;
+static int16_t g_xpf_slot[qwen4::NUM_EXPERTS];
+
+static bool g_xpf_next_armed = false;
+static const qwen4::ExpertBank* g_xpf_next_w13 = nullptr;
+static const qwen4::ExpertBank* g_xpf_next_w2 = nullptr;
+static const int32_t* g_xpf_next_smap = nullptr;
+static const float* g_xpf_next_prior = nullptr;
+static uint8_t* g_xpf_next_vram = nullptr;
+static size_t g_xpf_next_bytes = 0;
+static int g_xpf_next_max = 0;
+static int g_xpf_next_on_host = 0;
+
+static void ensure_xpf_events() {
+    if (!g_xpf_ev_done) {
+        Q4_CUDA_CHECK(cudaEventCreateWithFlags(&g_xpf_ev_done, cudaEventDisableTiming));
+        Q4_CUDA_CHECK(cudaEventCreateWithFlags(&g_xpf_ev_free, cudaEventDisableTiming));
+    }
+}
+
+void q4_moe_prefill_set_next_prefetch(
+    const qwen4::ExpertBank* next_w13,
+    const qwen4::ExpertBank* next_w2,
+    const int32_t* next_slot_map_host,
+    const float* next_prior,
+    void* next_pf_vram,
+    size_t next_pf_bytes,
+    int next_max_experts,
+    int next_on_host
+) {
+    if (!next_w13 || !next_w2 || !next_pf_vram || next_pf_bytes == 0 || next_max_experts <= 0 || !next_on_host) {
+        g_xpf_next_armed = false;
+        return;
+    }
+    g_xpf_next_w13 = next_w13;
+    g_xpf_next_w2 = next_w2;
+    g_xpf_next_smap = next_slot_map_host;
+    g_xpf_next_prior = next_prior;
+    g_xpf_next_vram = reinterpret_cast<uint8_t*>(next_pf_vram);
+    g_xpf_next_bytes = next_pf_bytes;
+    g_xpf_next_max = (next_max_experts > PF_XPF_CAP) ? PF_XPF_CAP : next_max_experts;
+    g_xpf_next_on_host = next_on_host;
+    g_xpf_next_armed = true;
+}
+
+void q4_moe_prefill_prefetch_reset(void* copy_stream) {
+    if (g_xpf_active && copy_stream) {
+        Q4_CUDA_CHECK(cudaStreamSynchronize((cudaStream_t)copy_stream));
+    }
+    g_xpf_active = false;
+    g_xpf_w13_key = nullptr;
+    g_xpf_vram = nullptr;
+    g_xpf_next_armed = false;
+}
 
 // Deep ring-buffered PCIe expert staging for long-prompt prefill (B > 8):
 //   - Reuses persistent Bank-B VRAM experts DIRECTLY with ZERO PCIe traffic!
@@ -2014,10 +2076,12 @@ void q4_moe_prefill_staged(
         int e = h_ids[i];
         if (e >= 0 && e < qwen4::NUM_EXPERTS) counts[e]++;
     }
+    const bool use_incoming_xpf = g_xpf_active && is_on_host && (g_xpf_w13_key == w13_bank->data) && (g_xpf_vram != nullptr);
     int cursor[qwen4::NUM_EXPERTS];
     int vram_e[qwen4::NUM_EXPERTS], vram_off[qwen4::NUM_EXPERTS], vram_cnt[qwen4::NUM_EXPERTS], vram_slot[qwen4::NUM_EXPERTS];
+    int xpf_e[PF_XPF_CAP], xpf_off[PF_XPF_CAP], xpf_cnt[PF_XPF_CAP], xpf_slot[PF_XPF_CAP];
     int host_e[qwen4::NUM_EXPERTS], host_off[qwen4::NUM_EXPERTS], host_cnt[qwen4::NUM_EXPERTS];
-    int n_vram = 0, n_host = 0;
+    int n_vram = 0, n_xpf = 0, n_host = 0;
     int running = 0;
     const bool have_bank_b = (slot_map_host != nullptr && cache_w13_b != nullptr && cache_w2_b != nullptr);
     for (int e = 0; e < qwen4::NUM_EXPERTS; ++e) {
@@ -2038,6 +2102,12 @@ void q4_moe_prefill_staged(
                 vram_cnt[n_vram] = counts[e];
                 vram_slot[n_vram] = b_slot;
                 n_vram++;
+            } else if (use_incoming_xpf && g_xpf_slot[e] >= 0 && n_xpf < PF_XPF_CAP) {
+                xpf_e[n_xpf] = e;
+                xpf_off[n_xpf] = running;
+                xpf_cnt[n_xpf] = counts[e];
+                xpf_slot[n_xpf] = g_xpf_slot[e];
+                n_xpf++;
             } else {
                 host_e[n_host] = e;
                 host_off[n_host] = running;
@@ -2047,7 +2117,33 @@ void q4_moe_prefill_staged(
         }
         running += counts[e];
     }
-    if (running == 0) return;
+    if (running == 0) {
+        if (g_xpf_active) {
+            Q4_CUDA_CHECK(cudaStreamWaitEvent(cs, g_xpf_ev_done, 0));
+        }
+        g_xpf_active = false;
+        g_xpf_w13_key = nullptr;
+        g_xpf_vram = nullptr;
+        g_xpf_next_armed = false;
+        return;
+    }
+
+    // Sort incoming prefetched experts descending by token count so heavy cuBLAS GEMMs overlap ring fill!
+    for (int i = 1; i < n_xpf; ++i) {
+        int ke = xpf_e[i], ko = xpf_off[i], kc = xpf_cnt[i], ks = xpf_slot[i];
+        int j = i - 1;
+        while (j >= 0 && xpf_cnt[j] < kc) {
+            xpf_e[j + 1] = xpf_e[j];
+            xpf_off[j + 1] = xpf_off[j];
+            xpf_cnt[j + 1] = xpf_cnt[j];
+            xpf_slot[j + 1] = xpf_slot[j];
+            --j;
+        }
+        xpf_e[j + 1] = ke;
+        xpf_off[j + 1] = ko;
+        xpf_cnt[j + 1] = kc;
+        xpf_slot[j + 1] = ks;
+    }
 
     // Sort host experts descending by token count so heavy Tensor Core GEMMs run early while PCIe prefetches!
     for (int i = 1; i < n_host; ++i) {
@@ -2263,6 +2359,33 @@ void q4_moe_prefill_staged(
         run_expert_prefill(w13c, w13s, w2c, w2s, e, off, cnt, true);
     }
 
+    // 2b. Run incoming cross-layer prefetched experts (already finished on ds during L+1 non-MoE!)
+    //     Sorted descending by token count so heavy cuBLAS GEMMs keep GPU saturated while ds fills ring!
+    if (g_xpf_active) {
+        Q4_CUDA_CHECK(cudaStreamWaitEvent(cs, g_xpf_ev_done, 0));
+    }
+    if (use_incoming_xpf) {
+        for (int xi = 0; xi < n_xpf; ++xi) {
+            int e = xpf_e[xi];
+            int off = xpf_off[xi];
+            int cnt = xpf_cnt[xi];
+            int ps = xpf_slot[xi];
+            const uint8_t* src = g_xpf_vram + (size_t)ps * expert_slot_bytes;
+            const uint8_t* w13c = src;
+            const uint8_t* w13s = w13c + qwen4::kW13CodeStride;
+            const uint8_t* w2c  = w13s + qwen4::kW13ScaleStride;
+            const uint8_t* w2s  = w2c  + qwen4::kW2CodeStride;
+            run_expert_prefill(w13c, w13s, w2c, w2s, e, off, cnt, true);
+        }
+    }
+    if (g_xpf_next_armed || g_xpf_active) {
+        ensure_xpf_events();
+        Q4_CUDA_CHECK(cudaEventRecord(g_xpf_ev_free, cs));
+    }
+    g_xpf_active = false;
+    g_xpf_w13_key = nullptr;
+    g_xpf_vram = nullptr;
+
     // 3. Consume host experts from the ring buffer & refill freed slots asynchronously
     for (int hi = 0; hi < n_host; ++hi) {
         int e = host_e[hi];
@@ -2297,6 +2420,70 @@ void q4_moe_prefill_staged(
             }
         }
     }
+
+    // 4. Window-matched cross-layer L+1 PCIe prefetch (16 GDN / 24 QSA):
+    //    Fits strictly inside Layer L+1's HC/GDN/QSA/Router/Shared window so ds finishes BEFORE L+1 D2H!
+    if (g_xpf_next_armed && copy_stream != nullptr && g_xpf_next_on_host != 0 &&
+        g_xpf_next_vram != nullptr && g_xpf_next_bytes >= expert_slot_bytes)
+    {
+        static int xpf_env_cap = -2;
+        if (xpf_env_cap == -2) {
+            const char* env = std::getenv("SQUID_PREFILL_XPF_MAX");
+            xpf_env_cap = (env && env[0]) ? std::atoi(env) : -1;
+        }
+        int max_pf = (int)(g_xpf_next_bytes / expert_slot_bytes);
+        if (max_pf > g_xpf_next_max) max_pf = g_xpf_next_max;
+        if (xpf_env_cap >= 0 && max_pf > xpf_env_cap) max_pf = xpf_env_cap;
+        if (max_pf > PF_XPF_CAP) max_pf = PF_XPF_CAP;
+        if (max_pf > 0) {
+            ensure_xpf_events();
+            int cand[qwen4::NUM_EXPERTS];
+            int n_cand = 0;
+            for (int e = 0; e < qwen4::NUM_EXPERTS; ++e) {
+                bool in_bank_b = false;
+                if (g_xpf_next_smap) {
+                    int32_t code = g_xpf_next_smap[e];
+                    if (code >= 0 && (code & qwen4::MOE_BANK2_TAG)) in_bank_b = true;
+                }
+                if (!in_bank_b) cand[n_cand++] = e;
+            }
+            if (g_xpf_next_prior && n_cand > max_pf) {
+                for (int i = 1; i < n_cand; ++i) {
+                    int ke = cand[i];
+                    float kp = g_xpf_next_prior[ke];
+                    int j = i - 1;
+                    while (j >= 0 && g_xpf_next_prior[cand[j]] < kp) {
+                        cand[j + 1] = cand[j];
+                        --j;
+                    }
+                    cand[j + 1] = ke;
+                }
+            }
+            int n_pf = (n_cand < max_pf) ? n_cand : max_pf;
+            if (n_pf > 0) {
+                for (int e = 0; e < qwen4::NUM_EXPERTS; ++e) g_xpf_slot[e] = -1;
+                Q4_CUDA_CHECK(cudaStreamWaitEvent(ds, g_xpf_ev_free, 0));
+                for (int k = 0; k < n_pf; ++k) {
+                    int e = cand[k];
+                    uint8_t* dst = g_xpf_next_vram + (size_t)k * expert_slot_bytes;
+                    uint8_t* d_w13c = dst;
+                    uint8_t* d_w13s = d_w13c + qwen4::kW13CodeStride;
+                    uint8_t* d_w2c  = d_w13s + qwen4::kW13ScaleStride;
+                    uint8_t* d_w2s  = d_w2c  + qwen4::kW2CodeStride;
+                    Q4_CUDA_CHECK(cudaMemcpyAsync(d_w13c, g_xpf_next_w13->data   + (size_t)e * qwen4::kW13CodeStride,  qwen4::kW13CodeStride,  cudaMemcpyDefault, ds));
+                    Q4_CUDA_CHECK(cudaMemcpyAsync(d_w13s, g_xpf_next_w13->scales + (size_t)e * qwen4::kW13ScaleStride, qwen4::kW13ScaleStride, cudaMemcpyDefault, ds));
+                    Q4_CUDA_CHECK(cudaMemcpyAsync(d_w2c,  g_xpf_next_w2->data    + (size_t)e * qwen4::kW2CodeStride,   qwen4::kW2CodeStride,   cudaMemcpyDefault, ds));
+                    Q4_CUDA_CHECK(cudaMemcpyAsync(d_w2s,  g_xpf_next_w2->scales  + (size_t)e * qwen4::kW2ScaleStride,  qwen4::kW2ScaleStride,  cudaMemcpyDefault, ds));
+                    g_xpf_slot[e] = (int16_t)k;
+                }
+                Q4_CUDA_CHECK(cudaEventRecord(g_xpf_ev_done, ds));
+                g_xpf_active = true;
+                g_xpf_w13_key = g_xpf_next_w13->data;
+                g_xpf_vram = g_xpf_next_vram;
+            }
+        }
+    }
+    g_xpf_next_armed = false;
 }
 
 void q4_route_trace_accum(const int32_t* topk_ids, uint32_t* counts_dev, int B, void* stream) {
