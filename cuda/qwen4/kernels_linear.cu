@@ -568,9 +568,11 @@ struct LtAlgoCacheEntry {
     int M, N, K, ld_y;
     int8_t fast_accum;
     bool valid;
+    cublasLtMatmulDesc_t desc;
+    cublasLtMatrixLayout_t a_lay, b_lay, c_lay;
     cublasLtMatmulAlgo_t algo;
 };
-static LtAlgoCacheEntry g_lt_cache[64] = {};
+static LtAlgoCacheEntry g_lt_cache[128] = {};
 
 static bool cublaslt_gemm_fp8_f32(
     const uint8_t* w_fp8, const uint8_t* x_fp8, float* y_f32,
@@ -578,9 +580,31 @@ static bool cublaslt_gemm_fp8_f32(
     float alpha, int8_t fast_accum, void* ws, size_t ws_bytes, cudaStream_t s
 ) {
     cublasLtHandle_t lt = get_cublas_lt();
+
+    // Cache descriptors, layouts & heuristic algo by (M, N, K, ld_y, fast_accum)
+    // to eliminate ~480 create/set/heuristic/destroy cycles per prefill chunk!
+    int free_slot = -1;
+    for (int i = 0; i < 128; ++i) {
+        if (g_lt_cache[i].valid) {
+            if (g_lt_cache[i].M == M_rows && g_lt_cache[i].N == N_batch &&
+                g_lt_cache[i].K == K_cols && g_lt_cache[i].ld_y == ld_y &&
+                g_lt_cache[i].fast_accum == fast_accum) {
+                const float beta = 0.0f;
+                cublasStatus_t st = cublasLtMatmul(
+                    lt, g_lt_cache[i].desc, &alpha,
+                    w_fp8, g_lt_cache[i].a_lay, x_fp8, g_lt_cache[i].b_lay,
+                    &beta, y_f32, g_lt_cache[i].c_lay, y_f32, g_lt_cache[i].c_lay,
+                    &g_lt_cache[i].algo, ws, ws_bytes, s
+                );
+                return (st == CUBLAS_STATUS_SUCCESS);
+            }
+        } else if (free_slot < 0) {
+            free_slot = i;
+        }
+    }
+
     cublasLtMatmulDesc_t desc = nullptr;
     cublasLtMatrixLayout_t a_lay = nullptr, b_lay = nullptr, c_lay = nullptr;
-
     cublasOperation_t opA = CUBLAS_OP_T, opB = CUBLAS_OP_N;
     if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
     cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
@@ -591,61 +615,82 @@ static bool cublaslt_gemm_fp8_f32(
     cublasLtMatrixLayoutCreate(&b_lay, CUDA_R_8F_E4M3, K_cols, N_batch, K_cols);
     cublasLtMatrixLayoutCreate(&c_lay, CUDA_R_32F, M_rows, N_batch, ld_y);
 
-    // Cache heuristic algo by (M, N, K, ld_y, fast_accum) to eliminate ~480 heuristic lookups/chunk!
-    const cublasLtMatmulAlgo_t* cached_algo = nullptr;
-    int free_slot = -1;
-    for (int i = 0; i < 64; ++i) {
-        if (g_lt_cache[i].valid) {
-            if (g_lt_cache[i].M == M_rows && g_lt_cache[i].N == N_batch &&
-                g_lt_cache[i].K == K_cols && g_lt_cache[i].ld_y == ld_y &&
-                g_lt_cache[i].fast_accum == fast_accum) {
-                cached_algo = &g_lt_cache[i].algo;
-                break;
-            }
-        } else if (free_slot < 0) {
-            free_slot = i;
-        }
-    }
-
-    cublasLtMatmulAlgo_t algo_tmp = {};
-    bool have_algo = (cached_algo != nullptr);
-    if (!have_algo) {
-        cublasLtMatmulPreference_t pref = nullptr;
-        cublasLtMatmulPreferenceCreate(&pref);
-        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
-        cublasLtMatmulHeuristicResult_t heur = {};
-        int returned = 0;
-        cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(lt, desc, a_lay, b_lay, c_lay, c_lay, pref, 1, &heur, &returned);
-        cublasLtMatmulPreferenceDestroy(pref);
-        if (st == CUBLAS_STATUS_SUCCESS && returned > 0) {
-            algo_tmp = heur.algo;
-            have_algo = true;
-            if (free_slot >= 0) {
-                g_lt_cache[free_slot] = { M_rows, N_batch, K_cols, ld_y, fast_accum, true, heur.algo };
-                cached_algo = &g_lt_cache[free_slot].algo;
-            } else {
-                cached_algo = &algo_tmp;
-            }
-        }
-    }
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulPreferenceCreate(&pref);
+    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+    cublasLtMatmulHeuristicResult_t heur = {};
+    int returned = 0;
+    cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(lt, desc, a_lay, b_lay, c_lay, c_lay, pref, 1, &heur, &returned);
+    cublasLtMatmulPreferenceDestroy(pref);
 
     bool ok = false;
-    if (have_algo) {
+    bool cached = false;
+    if (hst == CUBLAS_STATUS_SUCCESS && returned > 0) {
         const float beta = 0.0f;
         cublasStatus_t st = cublasLtMatmul(
             lt, desc, &alpha,
             w_fp8, a_lay, x_fp8, b_lay,
             &beta, y_f32, c_lay, y_f32, c_lay,
-            cached_algo, ws, ws_bytes, s
+            &heur.algo, ws, ws_bytes, s
         );
         ok = (st == CUBLAS_STATUS_SUCCESS);
+        if (ok && free_slot >= 0) {
+            g_lt_cache[free_slot] = {
+                M_rows, N_batch, K_cols, ld_y, fast_accum, true,
+                desc, a_lay, b_lay, c_lay, heur.algo
+            };
+            cached = true;
+        }
     }
 
-    cublasLtMatrixLayoutDestroy(c_lay);
-    cublasLtMatrixLayoutDestroy(b_lay);
-    cublasLtMatrixLayoutDestroy(a_lay);
-    cublasLtMatmulDescDestroy(desc);
+    if (!cached) {
+        cublasLtMatrixLayoutDestroy(c_lay);
+        cublasLtMatrixLayoutDestroy(b_lay);
+        cublasLtMatrixLayoutDestroy(a_lay);
+        cublasLtMatmulDescDestroy(desc);
+    }
     return ok;
+}
+
+static void get_prefill_fp8_flags(int& use_fp8_pf, int8_t& fp8_fast_accum) {
+    static int s_use = -1;
+    static int8_t s_fast = 0;
+    if (s_use < 0) {
+        const char* e = std::getenv("SQUID_PREFILL_FP8");
+        s_use = (e && e[0] == '0') ? 0 : 1;
+        const char* ef = std::getenv("SQUID_PREFILL_FP8_FAST");
+        s_fast = (ef && ef[0] == '1') ? 1 : 0;
+    }
+    use_fp8_pf = s_use;
+    fp8_fast_accum = s_fast;
+}
+
+static bool linear_nvfp4_fp8_with_prequant_x(
+    const LinearWeight* w, const uint8_t* x_fp8, const float* row_scales,
+    float* y_f32, uint8_t* w_fp8, size_t avail_w,
+    void* lt_ws, size_t lt_ws_bytes, int B, int8_t fast_accum, cudaStream_t s
+) {
+    const int N = w->rows;
+    const int K = w->cols;
+    int max_tile = (int)(avail_w / (size_t)K) & ~15;
+    if (max_tile < 128) return false;
+    if (max_tile > N) max_tile = N;
+    const float alpha_w = 6.0f * w->global_scale;
+    for (int r0 = 0; r0 < N; r0 += max_tile) {
+        int nt = min(max_tile, N - r0);
+        size_t nb = (size_t)nt * (K >> 4);
+        dequant_nvfp4_to_fp8_k<<<(int)((nb + 255) / 256), 256, 0, s>>>(
+            reinterpret_cast<const uint8_t*>(w->data), w->scales, w_fp8, nt, K, r0);
+        if (!cublaslt_gemm_fp8_f32(
+                w_fp8, x_fp8, y_f32 + r0, nt, B, K, N,
+                alpha_w, fast_accum, lt_ws, lt_ws_bytes, s))
+        {
+            return false;
+        }
+        dim3 gsc(((nt >> 2) + 255) / 256, B);
+        scale_y_rows_f32_k<<<gsc, 256, 0, s>>>(y_f32 + r0, row_scales, nt, N, B);
+    }
+    return true;
 }
 
 __global__ void dequant_fp8_to_f16_k(
@@ -1961,14 +2006,9 @@ void q4_linear_forward(
     // Ada sm_89 W4A8 FP8 Tensor Core path (2x Tensor Core TFLOPS, 0 extra VRAM, per-token dynamic row scaling!)
     const int N = w->rows;
     const int K = w->cols;
-    static int use_fp8_pf = -1;
-    static int8_t fp8_fast_accum = 0;
-    if (use_fp8_pf < 0) {
-        const char* e = std::getenv("SQUID_PREFILL_FP8");
-        use_fp8_pf = (e && e[0] == '0') ? 0 : 1;
-        const char* ef = std::getenv("SQUID_PREFILL_FP8_FAST");
-        fp8_fast_accum = (ef && ef[0] == '1') ? 1 : 0;
-    }
+    int use_fp8_pf = 0;
+    int8_t fp8_fast_accum = 0;
+    qwen4::get_prefill_fp8_flags(use_fp8_pf, fp8_fast_accum);
     if (use_fp8_pf && add_residual == 0 &&
         w->kind == (uint8_t)qwen4::WeightKind::NVFP4 &&
         B >= 64 && (B & 15) == 0 && (N & 15) == 0 && (K & 15) == 0 &&
@@ -1984,28 +2024,14 @@ void q4_linear_forward(
         uint8_t* w_fp8 = x_fp8 + x_bytes;
         const size_t total_scratch = 32ULL * 1024 * 1024;
         size_t avail_w = total_scratch - (rs_bytes + lt_ws_bytes + x_bytes);
-        int max_tile = (int)(avail_w / (size_t)K) & ~15;
-        if (max_tile >= 128) {
-            if (max_tile > N) max_tile = N;
+        if ((int)(avail_w / (size_t)K) >= 128) {
             qwen4::quant_x_f16_to_fp8_rowwise_k<<<B, 256, 0, s>>>(xh, x_fp8, row_scales, B, K);
-            bool all_ok = true;
-            const float alpha_w = 6.0f * w->global_scale;
-            for (int r0 = 0; r0 < N; r0 += max_tile) {
-                int nt = min(max_tile, N - r0);
-                size_t nb = (size_t)nt * (K >> 4);
-                qwen4::dequant_nvfp4_to_fp8_k<<<(int)((nb + 255) / 256), 256, 0, s>>>(
-                    reinterpret_cast<const uint8_t*>(w->data), w->scales, w_fp8, nt, K, r0);
-                if (!qwen4::cublaslt_gemm_fp8_f32(
-                        w_fp8, x_fp8, y_f32 + r0, nt, B, K, N,
-                        alpha_w, fp8_fast_accum, lt_ws, lt_ws_bytes, s))
-                {
-                    all_ok = false;
-                    break;
-                }
-                dim3 gsc(((nt >> 2) + 255) / 256, B);
-                qwen4::scale_y_rows_f32_k<<<gsc, 256, 0, s>>>(y_f32 + r0, row_scales, nt, N, B);
+            if (qwen4::linear_nvfp4_fp8_with_prequant_x(
+                    w, x_fp8, row_scales, y_f32, w_fp8, avail_w,
+                    lt_ws, lt_ws_bytes, B, fp8_fast_accum, s))
+            {
+                return;
             }
-            if (all_ok) return;
         }
     }
 
@@ -2078,6 +2104,39 @@ void q4_linear_forward_pair(
         qwen4::launch_gemv_multi_b<2>(d, reinterpret_cast<const __half*>(x_f16), B, w0->cols, (cudaStream_t)stream);
         return;
     }
+    // Prefill FP8 path: quantize x_f16 -> x_fp8 + row_scales ONCE and share across w0 & w1!
+    int use_fp8_pf = 0;
+    int8_t fp8_fast_accum = 0;
+    qwen4::get_prefill_fp8_flags(use_fp8_pf, fp8_fast_accum);
+    const int K = w0->cols;
+    if (use_fp8_pf && B >= 64 && (B & 15) == 0 &&
+        w0->kind == (uint8_t)qwen4::WeightKind::NVFP4 &&
+        w1->kind == (uint8_t)qwen4::WeightKind::NVFP4 &&
+        w1->cols == K && (K & 15) == 0 &&
+        (w0->rows & 15) == 0 && (w1->rows & 15) == 0 &&
+        (size_t)B * K <= 16ULL * 1024 * 1024)
+    {
+        cudaStream_t s = (cudaStream_t)stream;
+        uint8_t* sptr = reinterpret_cast<uint8_t*>(scratch_f16);
+        float* row_scales = reinterpret_cast<float*>(sptr);
+        size_t rs_bytes = (((size_t)B * sizeof(float)) + 255) & ~size_t(255);
+        void* lt_ws = sptr + rs_bytes;
+        const size_t lt_ws_bytes = 4ULL * 1024 * 1024;
+        uint8_t* x_fp8 = sptr + rs_bytes + lt_ws_bytes;
+        size_t x_bytes = (((size_t)B * K) + 255) & ~size_t(255);
+        uint8_t* w_fp8 = x_fp8 + x_bytes;
+        const size_t total_scratch = 32ULL * 1024 * 1024;
+        size_t avail_w = total_scratch - (rs_bytes + lt_ws_bytes + x_bytes);
+        if ((int)(avail_w / (size_t)K) >= 128) {
+            qwen4::quant_x_f16_to_fp8_rowwise_k<<<B, 256, 0, s>>>(
+                reinterpret_cast<const __half*>(x_f16), x_fp8, row_scales, B, K);
+            bool ok0 = qwen4::linear_nvfp4_fp8_with_prequant_x(
+                w0, x_fp8, row_scales, y0_f32, w_fp8, avail_w, lt_ws, lt_ws_bytes, B, fp8_fast_accum, s);
+            bool ok1 = ok0 && qwen4::linear_nvfp4_fp8_with_prequant_x(
+                w1, x_fp8, row_scales, y1_f32, w_fp8, avail_w, lt_ws, lt_ws_bytes, B, fp8_fast_accum, s);
+            if (ok1) return;
+        }
+    }
     q4_linear_forward(w0, x_f16, y0_f32, scratch_f16, B, 0, stream);
     q4_linear_forward(w1, x_f16, y1_f32, scratch_f16, B, 0, stream);
 }
@@ -2120,6 +2179,42 @@ void q4_linear_forward_triple(
 
         qwen4::launch_gemv_multi_b<3>(d, reinterpret_cast<const __half*>(x_f16), B, w0->cols, (cudaStream_t)stream);
         return;
+    }
+    // Prefill FP8 path: quantize x_f16 -> x_fp8 + row_scales ONCE and share across w0, w1 & w2!
+    int use_fp8_pf = 0;
+    int8_t fp8_fast_accum = 0;
+    qwen4::get_prefill_fp8_flags(use_fp8_pf, fp8_fast_accum);
+    const int K = w0->cols;
+    if (use_fp8_pf && B >= 64 && (B & 15) == 0 &&
+        w0->kind == (uint8_t)qwen4::WeightKind::NVFP4 &&
+        w1->kind == (uint8_t)qwen4::WeightKind::NVFP4 &&
+        w2->kind == (uint8_t)qwen4::WeightKind::NVFP4 &&
+        w1->cols == K && w2->cols == K && (K & 15) == 0 &&
+        (w0->rows & 15) == 0 && (w1->rows & 15) == 0 && (w2->rows & 15) == 0 &&
+        (size_t)B * K <= 16ULL * 1024 * 1024)
+    {
+        cudaStream_t s = (cudaStream_t)stream;
+        uint8_t* sptr = reinterpret_cast<uint8_t*>(scratch_f16);
+        float* row_scales = reinterpret_cast<float*>(sptr);
+        size_t rs_bytes = (((size_t)B * sizeof(float)) + 255) & ~size_t(255);
+        void* lt_ws = sptr + rs_bytes;
+        const size_t lt_ws_bytes = 4ULL * 1024 * 1024;
+        uint8_t* x_fp8 = sptr + rs_bytes + lt_ws_bytes;
+        size_t x_bytes = (((size_t)B * K) + 255) & ~size_t(255);
+        uint8_t* w_fp8 = x_fp8 + x_bytes;
+        const size_t total_scratch = 32ULL * 1024 * 1024;
+        size_t avail_w = total_scratch - (rs_bytes + lt_ws_bytes + x_bytes);
+        if ((int)(avail_w / (size_t)K) >= 128) {
+            qwen4::quant_x_f16_to_fp8_rowwise_k<<<B, 256, 0, s>>>(
+                reinterpret_cast<const __half*>(x_f16), x_fp8, row_scales, B, K);
+            bool ok0 = qwen4::linear_nvfp4_fp8_with_prequant_x(
+                w0, x_fp8, row_scales, y0_f32, w_fp8, avail_w, lt_ws, lt_ws_bytes, B, fp8_fast_accum, s);
+            bool ok1 = ok0 && qwen4::linear_nvfp4_fp8_with_prequant_x(
+                w1, x_fp8, row_scales, y1_f32, w_fp8, avail_w, lt_ws, lt_ws_bytes, B, fp8_fast_accum, s);
+            bool ok2 = ok1 && qwen4::linear_nvfp4_fp8_with_prequant_x(
+                w2, x_fp8, row_scales, y2_f32, w_fp8, avail_w, lt_ws, lt_ws_bytes, B, fp8_fast_accum, s);
+            if (ok2) return;
+        }
     }
     q4_linear_forward(w0, x_f16, y0_f32, scratch_f16, B, 0, stream);
     q4_linear_forward(w1, x_f16, y1_f32, scratch_f16, B, 0, stream);
