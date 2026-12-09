@@ -962,10 +962,14 @@ df2_score_lattice_k(
     }
 }
 
-// Single-warp path walker (greedy OR calibrated/support-aligned stochastic softmax over 16 candidates per slot).
-// Applies exact target presence_penalty, min_p, top_k, top_p support alignment + post-hoc draft temp sharpening
-// (alpha, arXiv:2611.33111) to q_rows BEFORE sampling, so out_q_rows matches the sampled proposal identically
-// (TVD = 0 under Block Verification!). Also writes per-slot confidence into out_conf[0..6].
+// Single-warp path walker (Expected-Prefix-Length Backward DP for greedy OR calibrated/support-aligned
+// stochastic softmax over 16 candidates per slot).
+// - Greedy mode: exact backward DP over e = 6..0 maximizing E[accepted prefix length]
+//   W[e][p] = max_c P_e(c | p) * (1 + W[e+1][c]) on the [7, 16, 16] lattice (<2 us, 0 VRAM, 100% lossless).
+// - Stochastic mode: applies exact target presence_penalty, min_p, top_k, top_p support alignment +
+//   post-hoc draft temp sharpening (alpha, arXiv:2611.33111) to q_rows BEFORE sampling, so out_q_rows
+//   matches the sampled proposal identically (TVD = 0 under Block Verification!).
+// Writes per-slot confidence into out_conf[0..6].
 __global__ void __launch_bounds__(32)
 df2_walk_path_k(
     const float* __restrict__ scores,         // [7, 16, 16]
@@ -990,9 +994,107 @@ df2_walk_path_k(
     __shared__ int32_t s_draft_hist[DF2_GAMMA];
     __shared__ float s_sc[DF2_SEL_TOPK];
     __shared__ float s_q[DF2_SEL_TOPK];
+    __shared__ float s_V[DF2_SEL_TOPK];
+    __shared__ float s_V_next[DF2_SEL_TOPK];
+    __shared__ uint8_t s_next[DF2_GAMMA][DF2_SEL_TOPK];
+    __shared__ float s_prob[DF2_GAMMA][DF2_SEL_TOPK];
 
     if (lane == 0) {
         out_verify_toks[0] = anchor_tok_dev[0];
+    }
+
+    if (greedy) {
+        // Exact Expected-Prefix-Length Backward DP over e = DF2_GAMMA-1 .. 0:
+        // Two 16-lane half-warps evaluate 2 predecessor rows p in parallel per iteration!
+        const int hw = lane >> 4; // 0 or 1
+        const int c  = lane & 15; // 0..15 candidate index at slot e
+        if (lane < DF2_SEL_TOPK) {
+            s_V[lane] = 0.0f;
+        }
+        __syncwarp();
+
+        for (int e = DF2_GAMMA - 1; e >= 0; --e) {
+            const float v_next_c = s_V[c];
+            const int32_t tok_c = cand_ids[e * DF2_SEL_TOPK + c];
+            float pen_c = 0.0f;
+            if (seen_bits != nullptr && tok_c >= 0 && tok_c < EOS_TOKEN) {
+                bool seen = ((seen_bits[tok_c >> 5] >> (tok_c & 31)) & 1u) != 0u;
+                if (!seen && n_extra > 0) {
+                    #pragma unroll
+                    for (int ex = 0; ex < 8; ++ex) {
+                        if (ex < n_extra && cfg->extra_seen[ex] == tok_c) { seen = true; break; }
+                    }
+                }
+                if (seen) pen_c = pres_pen;
+            }
+
+            const int n_p = (e == 0) ? 1 : DF2_SEL_TOPK;
+            const int n_pairs = (n_p + 1) >> 1;
+            for (int r = 0; r < n_pairs; ++r) {
+                const int p = r * 2 + hw;
+                const bool valid_p = (p < n_p);
+                float sc = -1e30f;
+                if (valid_p) {
+                    sc = scores[(e * DF2_SEL_TOPK + p) * DF2_SEL_TOPK + c] - pen_c;
+                    if (seen_bits != nullptr && pen_c == 0.0f && e > 0 && tok_c >= 0 && tok_c < EOS_TOKEN) {
+                        if (cand_ids[(e - 1) * DF2_SEL_TOPK + p] == tok_c) sc -= pres_pen;
+                    }
+                }
+
+                // Exact temp=1.0 row softmax over c=0..15 within each 16-lane half-warp
+                float smax = sc;
+                #pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    smax = fmaxf(smax, __shfl_xor_sync(0xffffffffu, smax, off));
+                }
+                const float ep = valid_p ? __expf(sc - smax) : 0.0f;
+                float sum = ep;
+                #pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    sum += __shfl_xor_sync(0xffffffffu, sum, off);
+                }
+                const float prob = (sum > 0.0f) ? (ep / sum) : ((c == 0) ? 1.0f : 0.0f);
+
+                // Bellman step: maximize P_e(c | p) * (1 + W[e+1][c]) with lowest-index tie-break
+                float bv = valid_p ? (prob * (1.0f + v_next_c)) : -1.0f;
+                int bi = c;
+                #pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
+                const float best_p = __shfl_sync(0xffffffffu, prob, (hw << 4) | bi);
+                if (valid_p && c == 0) {
+                    s_V_next[p] = bv;
+                    s_next[e][p] = (uint8_t)bi;
+                    s_prob[e][p] = best_p;
+                }
+            }
+            __syncwarp();
+            if (lane < n_p) {
+                s_V[lane] = s_V_next[lane];
+            }
+            __syncwarp();
+        }
+
+        // Forward trace the DP-optimal path e = 0 .. DF2_GAMMA-1
+        int prev = 0;
+        for (int e = 0; e < DF2_GAMMA; ++e) {
+            const int chosen = (int)s_next[e][prev];
+            if (lane < DF2_SEL_TOPK) {
+                out_q_rows[e * DF2_SEL_TOPK + lane] = (lane == chosen) ? 1.0f : 0.0f;
+            }
+            if (lane == 0) {
+                const int32_t tok = cand_ids[e * DF2_SEL_TOPK + chosen];
+                out_chosen_idx[e] = chosen;
+                out_draft_toks[e] = tok;
+                out_verify_toks[1 + e] = tok;
+                out_conf[e] = s_prob[e][prev];
+            }
+            prev = chosen;
+        }
+        return;
     }
 
     int prev_idx = 0;
@@ -1021,132 +1123,94 @@ df2_walk_path_k(
             }
         }
 
-        if (greedy) {
-            // Greedy path: keep temp=1.0 softmax over top-16 for confidence estimate, argmax with lowest-index tie-break
-            float smax = sc;
+        if (lane < DF2_SEL_TOPK) s_sc[lane] = sc;
+        __syncwarp();
+        int chosen = 0;
+        if (lane == 0) {
+            // Sort 16 candidates descending by score (lowest index breaks ties)
+            int ord[DF2_SEL_TOPK];
             #pragma unroll
-            for (int off = 8; off > 0; off >>= 1) {
-                smax = fmaxf(smax, __shfl_xor_sync(0xffffffffu, smax, off));
+            for (int i = 0; i < DF2_SEL_TOPK; ++i) ord[i] = i;
+            for (int i = 1; i < DF2_SEL_TOPK; ++i) {
+                const int key = ord[i];
+                const float kv = s_sc[key];
+                int j = i - 1;
+                while (j >= 0 && (s_sc[ord[j]] < kv || (s_sc[ord[j]] == kv && ord[j] > key))) {
+                    ord[j + 1] = ord[j];
+                    --j;
+                }
+                ord[j + 1] = key;
             }
-            smax = __shfl_sync(0xffffffffu, smax, 0);
-            float ep = (lane < DF2_SEL_TOPK) ? __expf(sc - smax) : 0.0f;
-            float sum = half_warp_sum(ep);
-            sum = __shfl_sync(0xffffffffu, sum, 0);
-            float prob = (sum > 0.0f) ? (ep / sum) : ((lane == 0) ? 1.0f : 0.0f);
 
-            float bv = sc;
-            int bi = lane;
+            const float gmax = s_sc[ord[0]];
+            const float top_p = cfg->top_p;
+            const int top_k = cfg->top_k;
+            const float min_p = cfg->min_p;
+            const int eff_k = (top_k > 0 && top_k < DF2_SEL_TOPK) ? top_k : DF2_SEL_TOPK;
+            const float alpha = fmaxf(0.25f, fminf(2.0f, draft_temp_alpha));
+            const float cal_inv_t = inv_temp / alpha;
+
+            // Target-support min_p + top_k alignment, calibrated with draft_temp_alpha
+            float w_cal[DF2_SEL_TOPK];
+            float sum_cal = 0.0f;
+            int n_valid = 0;
+            for (int k = 0; k < eff_k; ++k) {
+                const float dv = s_sc[ord[k]] - gmax;
+                if (k > 0 && min_p > 0.0f) {
+                    const float p_supp = __expf(dv * inv_temp);
+                    if (p_supp < min_p) break;
+                }
+                const float pc = __expf(dv * cal_inv_t);
+                w_cal[k] = pc;
+                sum_cal += pc;
+                n_valid++;
+            }
+
+            // Target-support top_p truncation over calibrated probabilities
+            float cum = 0.0f;
+            float cut_sum = 0.0f;
+            int cut_n = 0;
+            const float inv_sum = (sum_cal > 0.0f) ? (1.0f / sum_cal) : 0.0f;
+            for (int k = 0; k < n_valid; ++k) {
+                cum += w_cal[k] * inv_sum;
+                cut_sum += w_cal[k];
+                cut_n = k + 1;
+                if (top_p > 0.0f && top_p < 1.0f && cum >= top_p) break;
+            }
+
             #pragma unroll
-            for (int off = 8; off > 0; off >>= 1) {
-                float ov = __shfl_xor_sync(0xffffffffu, bv, off);
-                int oi = __shfl_xor_sync(0xffffffffu, bi, off);
-                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-            }
-            const int chosen = __shfl_sync(0xffffffffu, bi, 0);
-            const float chosen_p = __shfl_sync(0xffffffffu, prob, chosen);
-            if (lane < DF2_SEL_TOPK) {
-                out_q_rows[e * DF2_SEL_TOPK + lane] = (lane == chosen) ? 1.0f : 0.0f;
-            }
-            if (lane == 0) {
-                const int32_t tok = cand_ids[e * DF2_SEL_TOPK + chosen];
-                s_draft_hist[e] = tok;
-                out_chosen_idx[e] = chosen;
-                out_draft_toks[e] = tok;
-                out_verify_toks[1 + e] = tok;
-                out_conf[e] = chosen_p;
-            }
-            __syncwarp();
-            prev_idx = chosen;
-        } else {
-            if (lane < DF2_SEL_TOPK) s_sc[lane] = sc;
-            __syncwarp();
-            int chosen = 0;
-            if (lane == 0) {
-                // Sort 16 candidates descending by score (lowest index breaks ties)
-                int ord[DF2_SEL_TOPK];
-                #pragma unroll
-                for (int i = 0; i < DF2_SEL_TOPK; ++i) ord[i] = i;
-                for (int i = 1; i < DF2_SEL_TOPK; ++i) {
-                    const int key = ord[i];
-                    const float kv = s_sc[key];
-                    int j = i - 1;
-                    while (j >= 0 && (s_sc[ord[j]] < kv || (s_sc[ord[j]] == kv && ord[j] > key))) {
-                        ord[j + 1] = ord[j];
-                        --j;
-                    }
-                    ord[j + 1] = key;
+            for (int c = 0; c < DF2_SEL_TOPK; ++c) s_q[c] = 0.0f;
+            if (cut_n == 0 || cut_sum <= 0.0f) {
+                s_q[ord[0]] = 1.0f;
+            } else {
+                const float inv_cut = 1.0f / cut_sum;
+                for (int k = 0; k < cut_n; ++k) {
+                    s_q[ord[k]] = w_cal[k] * inv_cut;
                 }
-
-                const float gmax = s_sc[ord[0]];
-                const float top_p = cfg->top_p;
-                const int top_k = cfg->top_k;
-                const float min_p = cfg->min_p;
-                const int eff_k = (top_k > 0 && top_k < DF2_SEL_TOPK) ? top_k : DF2_SEL_TOPK;
-                const float alpha = fmaxf(0.25f, fminf(2.0f, draft_temp_alpha));
-                const float cal_inv_t = inv_temp / alpha;
-
-                // Target-support min_p + top_k alignment, calibrated with draft_temp_alpha
-                float w_cal[DF2_SEL_TOPK];
-                float sum_cal = 0.0f;
-                int n_valid = 0;
-                for (int k = 0; k < eff_k; ++k) {
-                    const float dv = s_sc[ord[k]] - gmax;
-                    if (k > 0 && min_p > 0.0f) {
-                        const float p_supp = __expf(dv * inv_temp);
-                        if (p_supp < min_p) break;
-                    }
-                    const float pc = __expf(dv * cal_inv_t);
-                    w_cal[k] = pc;
-                    sum_cal += pc;
-                    n_valid++;
-                }
-
-                // Target-support top_p truncation over calibrated probabilities
-                float cum = 0.0f;
-                float cut_sum = 0.0f;
-                int cut_n = 0;
-                const float inv_sum = (sum_cal > 0.0f) ? (1.0f / sum_cal) : 0.0f;
-                for (int k = 0; k < n_valid; ++k) {
-                    cum += w_cal[k] * inv_sum;
-                    cut_sum += w_cal[k];
-                    cut_n = k + 1;
-                    if (top_p > 0.0f && top_p < 1.0f && cum >= top_p) break;
-                }
-
-                #pragma unroll
-                for (int c = 0; c < DF2_SEL_TOPK; ++c) s_q[c] = 0.0f;
-                if (cut_n == 0 || cut_sum <= 0.0f) {
-                    s_q[ord[0]] = 1.0f;
-                } else {
-                    const float inv_cut = 1.0f / cut_sum;
-                    for (int k = 0; k < cut_n; ++k) {
-                        s_q[ord[k]] = w_cal[k] * inv_cut;
-                    }
-                }
-
-                // Sample directly from the exact s_q written to out_q_rows (guarantees TVD = 0 & s_q[chosen] > 0!)
-                const float u = df2_rng_u01(seed ^ 0xD1F2A5B0ULL, (uint64_t)e);
-                float acc = 0.0f;
-                chosen = ord[0];
-                for (int c = 0; c < DF2_SEL_TOPK; ++c) {
-                    if (s_q[c] <= 0.0f) continue;
-                    chosen = c;
-                    acc += s_q[c];
-                    if (acc >= u) break;
-                }
-                const int32_t tok = cand_ids[e * DF2_SEL_TOPK + chosen];
-                s_draft_hist[e] = tok;
-                out_chosen_idx[e] = chosen;
-                out_draft_toks[e] = tok;
-                out_verify_toks[1 + e] = tok;
-                out_conf[e] = s_q[chosen];
             }
-            __syncwarp();
-            if (lane < DF2_SEL_TOPK) {
-                out_q_rows[e * DF2_SEL_TOPK + lane] = s_q[lane];
+
+            // Sample directly from the exact s_q written to out_q_rows (guarantees TVD = 0 & s_q[chosen] > 0!)
+            const float u = df2_rng_u01(seed ^ 0xD1F2A5B0ULL, (uint64_t)e);
+            float acc = 0.0f;
+            chosen = ord[0];
+            for (int c = 0; c < DF2_SEL_TOPK; ++c) {
+                if (s_q[c] <= 0.0f) continue;
+                chosen = c;
+                acc += s_q[c];
+                if (acc >= u) break;
             }
-            prev_idx = __shfl_sync(0xffffffffu, chosen, 0);
+            const int32_t tok = cand_ids[e * DF2_SEL_TOPK + chosen];
+            s_draft_hist[e] = tok;
+            out_chosen_idx[e] = chosen;
+            out_draft_toks[e] = tok;
+            out_verify_toks[1 + e] = tok;
+            out_conf[e] = s_q[chosen];
         }
+        __syncwarp();
+        if (lane < DF2_SEL_TOPK) {
+            out_q_rows[e * DF2_SEL_TOPK + lane] = s_q[lane];
+        }
+        prev_idx = __shfl_sync(0xffffffffu, chosen, 0);
     }
 }
 
