@@ -44,7 +44,7 @@ pub const DFlash2Config = struct {
     lm_vocab: u32 = 98304,
     max_draft_k: u32 = gamma, // 1..7 upper bound on verify width
     adaptive_k: bool = true,  // confidence-gated dynamic verify width (2 or max_draft_k)
-    draft_temp_alpha: f32 = 0.85, // post-hoc draft calibration temperature multiplier (arXiv:2611.33111)
+    draft_temp_alpha: f32 = 0.90, // post-hoc draft calibration temperature multiplier (arXiv:2611.33111)
 
     pub inline fn is_active(self: DFlash2Config) bool {
         return self.dir.len > 0;
@@ -204,7 +204,7 @@ pub const DFlash2 = struct {
     enabled: bool = false,
     mode: constants.QuantMode = .nvfp4,
     lm_vocab: u32 = constants.vocab_size,
-    draft_temp_alpha: f32 = 0.85,
+    draft_temp_alpha: f32 = 0.90,
     ckpt_hash: u64 = 0,
 
     weights_arena: vram_arena.VRAMArena = .{},
