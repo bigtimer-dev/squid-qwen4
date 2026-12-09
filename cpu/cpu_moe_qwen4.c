@@ -141,6 +141,14 @@ void q4_cpu_moe_set_layer(
     g_layers[layer].es2 = es2;
 }
 
+int q4_cpu_moe_find_layer_by_es13(const float* es13_pair) {
+    if (!es13_pair) return -1;
+    for (int l = 0; l < MAX_LAYERS; ++l) {
+        if (g_layers[l].es13_pair == es13_pair) return l;
+    }
+    return -1;
+}
+
 void q4_cpu_moe_set_expert(
     int layer,
     int expert,
@@ -496,60 +504,89 @@ AVX512_I16_TARGET static inline void rows2_dot_2tok_i16(
     *out1_1 = _mm512_reduce_add_ps(a11);
 }
 
-// Multi-token deduplicated 2-row dot: reads NVFP4 weights (c0,s0,c1,s1) ONCE from DDR5,
-// decodes E2M1 nibbles ONCE into AVX-512 registers, and computes dots for all m=0..M-1 tokens!
+// Compile-time unrolled N-token 2-row dot (N in 3..8): keeps all 2*N <= 16 ZMM accumulators in
+// registers (zero stack spills!) while reading & decoding NVFP4 weights ONCE from DDR5!
+#define DEFINE_ROWS2_DOT_FIXED(N)                                                                                      \
+    AVX512_I16_TARGET static inline void rows2_dot_##N##tok_i16(                                                       \
+        const uint8_t* c0, const uint8_t* s0,                                                                          \
+        const uint8_t* c1, const uint8_t* s1,                                                                          \
+        const int16_t* const* q16s, const float (* const* svs)[16],                                                    \
+        int K, float* out0, float* out1                                                                                \
+    ) {                                                                                                                \
+        const __m256i tbl = _mm256_load_si256((const __m256i*)k_e2m1_x2_s8);                                           \
+        const __m256i mask0f = _mm256_set1_epi8(0x0f);                                                                 \
+        const __m512i sidx_a = _mm512_set_epi32(3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0);                       \
+        const __m512i sidx_b = _mm512_set_epi32(7, 7, 7, 7, 6, 6, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4);                       \
+        const __mmask64 m4 = 0x1111111111111111ull;                                                                    \
+        __m512 acc0[N], acc1[N];                                                                                       \
+        _Pragma("GCC unroll 8")                                                                                        \
+        for (int m = 0; m < (N); ++m) {                                                                                \
+            acc0[m] = _mm512_setzero_ps();                                                                             \
+            acc1[m] = _mm512_setzero_ps();                                                                             \
+        }                                                                                                              \
+        const int ng = K / 64;                                                                                         \
+        for (int q = 0; q < ng; q += 2) {                                                                              \
+            uint64_t s0w, s1w;                                                                                         \
+            memcpy(&s0w, s0 + 4 * q, 8);                                                                               \
+            memcpy(&s1w, s1 + 4 * q, 8);                                                                               \
+            const __m512i sb0 = _mm512_castsi128_si512(_mm_cvtsi64_si128((long long)(s0w & 0x7f7f7f7f7f7f7f7full)));   \
+            const __m512i sb1 = _mm512_castsi128_si512(_mm_cvtsi64_si128((long long)(s1w & 0x7f7f7f7f7f7f7f7full)));   \
+            for (int sub = 0; sub < 2; ++sub) {                                                                        \
+                const int qq = q + sub;                                                                                \
+                const __m512i sidx = (sub == 0) ? sidx_a : sidx_b;                                                     \
+                const __m256i cb0 = _mm256_loadu_si256((const __m256i*)(c0 + 32 * qq));                                \
+                const __m256i cb1 = _mm256_loadu_si256((const __m256i*)(c1 + 32 * qq));                                \
+                const __m512i w0e = _mm512_cvtepi8_epi16(_mm256_shuffle_epi8(tbl, _mm256_and_si256(cb0, mask0f)));     \
+                const __m512i w0o = _mm512_cvtepi8_epi16(_mm256_shuffle_epi8(tbl, _mm256_and_si256(_mm256_srli_epi16(cb0, 4), mask0f))); \
+                const __m512i w1e = _mm512_cvtepi8_epi16(_mm256_shuffle_epi8(tbl, _mm256_and_si256(cb1, mask0f)));     \
+                const __m512i w1o = _mm512_cvtepi8_epi16(_mm256_shuffle_epi8(tbl, _mm256_and_si256(_mm256_srli_epi16(cb1, 4), mask0f))); \
+                const __m512 e4m3_0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_maskz_permutexvar_epi8(m4, sidx, sb0), 20)); \
+                const __m512 e4m3_1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_maskz_permutexvar_epi8(m4, sidx, sb1), 20)); \
+                _Pragma("GCC unroll 8")                                                                                \
+                for (int m = 0; m < (N); ++m) {                                                                        \
+                    const __m512i xe = _mm512_loadu_si512((const void*)(q16s[m] + 64 * qq));                           \
+                    const __m512i xo = _mm512_loadu_si512((const void*)(q16s[m] + 64 * qq + 32));                      \
+                    const __m512 svv = _mm512_loadu_ps(svs[m][qq]);                                                    \
+                    __m512i d0 = _mm512_dpwssd_epi32(_mm512_setzero_si512(), w0e, xe);                                 \
+                    __m512i d1 = _mm512_dpwssd_epi32(_mm512_setzero_si512(), w1e, xe);                                 \
+                    d0 = _mm512_dpwssd_epi32(d0, w0o, xo);                                                             \
+                    d1 = _mm512_dpwssd_epi32(d1, w1o, xo);                                                             \
+                    acc0[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), _mm512_mul_ps(e4m3_0, svv), acc0[m]);            \
+                    acc1[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d1), _mm512_mul_ps(e4m3_1, svv), acc1[m]);            \
+                }                                                                                                      \
+            }                                                                                                          \
+        }                                                                                                              \
+        _Pragma("GCC unroll 8")                                                                                        \
+        for (int m = 0; m < (N); ++m) {                                                                                \
+            out0[m] = _mm512_reduce_add_ps(acc0[m]);                                                                   \
+            out1[m] = _mm512_reduce_add_ps(acc1[m]);                                                                   \
+        }                                                                                                              \
+    }
+
+DEFINE_ROWS2_DOT_FIXED(3)
+DEFINE_ROWS2_DOT_FIXED(4)
+DEFINE_ROWS2_DOT_FIXED(5)
+DEFINE_ROWS2_DOT_FIXED(6)
+DEFINE_ROWS2_DOT_FIXED(7)
+DEFINE_ROWS2_DOT_FIXED(8)
+#undef DEFINE_ROWS2_DOT_FIXED
+
+// Multi-token deduplicated 2-row dot: dispatches to compile-time unrolled register kernels (M=1..8)!
 AVX512_I16_TARGET static inline void rows2_dot_multi_i16(
     const uint8_t* c0, const uint8_t* s0,
     const uint8_t* c1, const uint8_t* s1,
     const int16_t* const* q16s, const float (* const* svs)[16],
     int M, int K, float* out0, float* out1
 ) {
-    const __m256i tbl = _mm256_load_si256((const __m256i*)k_e2m1_x2_s8);
-    const __m256i mask0f = _mm256_set1_epi8(0x0f);
-    const __m512i sidx_a = _mm512_set_epi32(3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0);
-    const __m512i sidx_b = _mm512_set_epi32(7, 7, 7, 7, 6, 6, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4);
-    const __mmask64 m4 = 0x1111111111111111ull;
-    __m512 acc0[Q4_CPU_MOE_MT_MAX], acc1[Q4_CPU_MOE_MT_MAX];
-    for (int m = 0; m < M; ++m) {
-        acc0[m] = _mm512_setzero_ps();
-        acc1[m] = _mm512_setzero_ps();
-    }
-    const int ng = K / 64;
-    for (int q = 0; q < ng; q += 2) {
-        uint64_t s0w, s1w;
-        memcpy(&s0w, s0 + 4 * q, 8);
-        memcpy(&s1w, s1 + 4 * q, 8);
-        const __m512i sb0 = _mm512_castsi128_si512(_mm_cvtsi64_si128((long long)(s0w & 0x7f7f7f7f7f7f7f7full)));
-        const __m512i sb1 = _mm512_castsi128_si512(_mm_cvtsi64_si128((long long)(s1w & 0x7f7f7f7f7f7f7f7full)));
-#define GRP16_M(QQ, SIDX)                                                                                                \
-    {                                                                                                                    \
-        const __m256i cb0 = _mm256_loadu_si256((const __m256i*)(c0 + 32 * (QQ)));                                        \
-        const __m256i cb1 = _mm256_loadu_si256((const __m256i*)(c1 + 32 * (QQ)));                                        \
-        const __m512i w0e = _mm512_cvtepi8_epi16(_mm256_shuffle_epi8(tbl, _mm256_and_si256(cb0, mask0f)));               \
-        const __m512i w0o = _mm512_cvtepi8_epi16(_mm256_shuffle_epi8(tbl, _mm256_and_si256(_mm256_srli_epi16(cb0, 4), mask0f))); \
-        const __m512i w1e = _mm512_cvtepi8_epi16(_mm256_shuffle_epi8(tbl, _mm256_and_si256(cb1, mask0f)));               \
-        const __m512i w1o = _mm512_cvtepi8_epi16(_mm256_shuffle_epi8(tbl, _mm256_and_si256(_mm256_srli_epi16(cb1, 4), mask0f))); \
-        const __m512 e4m3_0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_maskz_permutexvar_epi8(m4, SIDX, sb0), 20));  \
-        const __m512 e4m3_1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_maskz_permutexvar_epi8(m4, SIDX, sb1), 20));  \
-        for (int m = 0; m < M; ++m) {                                                                                    \
-            const __m512i xe = _mm512_loadu_si512((const void*)(q16s[m] + 64 * (QQ)));                                   \
-            const __m512i xo = _mm512_loadu_si512((const void*)(q16s[m] + 64 * (QQ) + 32));                              \
-            const __m512 svv = _mm512_loadu_ps(svs[m][QQ]);                                                              \
-            __m512i d0 = _mm512_dpwssd_epi32(_mm512_setzero_si512(), w0e, xe);                                           \
-            __m512i d1 = _mm512_dpwssd_epi32(_mm512_setzero_si512(), w1e, xe);                                           \
-            d0 = _mm512_dpwssd_epi32(d0, w0o, xo);                                                                       \
-            d1 = _mm512_dpwssd_epi32(d1, w1o, xo);                                                                       \
-            acc0[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), _mm512_mul_ps(e4m3_0, svv), acc0[m]);                      \
-            acc1[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d1), _mm512_mul_ps(e4m3_1, svv), acc1[m]);                      \
-        }                                                                                                                \
-    }
-        GRP16_M(q, sidx_a)
-        GRP16_M(q + 1, sidx_b)
-#undef GRP16_M
-    }
-    for (int m = 0; m < M; ++m) {
-        out0[m] = _mm512_reduce_add_ps(acc0[m]);
-        out1[m] = _mm512_reduce_add_ps(acc1[m]);
+    switch (M) {
+        case 1: rows2_dot_i16(c0, s0, c1, s1, q16s[0], svs[0], K, &out0[0], &out1[0]); return;
+        case 2: rows2_dot_2tok_i16(c0, s0, c1, s1, q16s[0], svs[0], q16s[1], svs[1], K, &out0[0], &out1[0], &out0[1], &out1[1]); return;
+        case 3: rows2_dot_3tok_i16(c0, s0, c1, s1, q16s, svs, K, out0, out1); return;
+        case 4: rows2_dot_4tok_i16(c0, s0, c1, s1, q16s, svs, K, out0, out1); return;
+        case 5: rows2_dot_5tok_i16(c0, s0, c1, s1, q16s, svs, K, out0, out1); return;
+        case 6: rows2_dot_6tok_i16(c0, s0, c1, s1, q16s, svs, K, out0, out1); return;
+        case 7: rows2_dot_7tok_i16(c0, s0, c1, s1, q16s, svs, K, out0, out1); return;
+        default: rows2_dot_8tok_i16(c0, s0, c1, s1, q16s, svs, K, out0, out1); return;
     }
 }
 
@@ -727,6 +764,285 @@ static _Atomic int g_phase1_done = 0;
 static _Atomic int g_phase2_done = 0;
 static _Atomic int g_quant_done = 0;
 static _Atomic int g_xquant_done = 0;
+
+// ---- R2a: Async Prefill Offload State (shares the 8-thread pinned AVX-512 worker pool) ----
+// Chunk at 8 tokens so every chunk hits the zero-spill compile-time unrolled rows2_dot_Ntok_i16!
+// (1.69 MiB expert stays hot in Zen 4 L3/L2 across chunks when cnt > 8!)
+#define PF_CHUNK_M 8
+#define PF_LOCK_BUCKETS 256
+
+typedef struct {
+    float act[PF_CHUNK_M][INTER] __attribute__((aligned(64)));
+    AQ512 aq[PF_CHUNK_M] __attribute__((aligned(64)));
+    float y_loc[PF_CHUNK_M][HIDDEN] __attribute__((aligned(64)));
+} PrefillThreadScratch;
+
+typedef struct {
+    _Atomic uint8_t lock;
+    uint8_t pad[63];
+} PrefillTokLock;
+
+static _Atomic uint32_t g_pf_req_seq = 0;
+static _Atomic uint32_t g_pf_resp_seq = 0;
+static uint32_t g_pf_submitted_seq = 0;
+static int g_cur_is_prefill = 0;
+static _Atomic int g_pf_prep_done = 0;
+static _Atomic int g_pf_next_expert = 0;
+
+static int g_pf_layer = 0;
+static int g_pf_n_toks = 0;
+static int g_pf_n_experts = 0;
+static const uint16_t* g_pf_x_f16 = NULL;
+static const int32_t* g_pf_flat_tok = NULL;
+static const float* g_pf_flat_wt = NULL;
+static const Q4CpuPrefillExpert* g_pf_experts = NULL;
+static float* g_pf_y_out = NULL;
+
+static XQ2048* g_pf_xq = NULL;
+static PrefillThreadScratch* g_pf_scratch = NULL;
+static int g_pf_scratch_threads = 0;
+static PrefillTokLock g_pf_tok_locks[PF_LOCK_BUCKETS] __attribute__((aligned(64)));
+
+static inline void pf_tok_lock(int tok) {
+    _Atomic uint8_t* lk = &g_pf_tok_locks[tok & (PF_LOCK_BUCKETS - 1)].lock;
+    while (atomic_exchange_explicit(lk, 1, memory_order_acquire) != 0) {
+        while (atomic_load_explicit(lk, memory_order_relaxed) != 0) {
+            _mm_pause();
+        }
+    }
+}
+
+static inline void pf_tok_unlock(int tok) {
+    atomic_store_explicit(&g_pf_tok_locks[tok & (PF_LOCK_BUCKETS - 1)].lock, 0, memory_order_release);
+}
+
+AVX512_I16_TARGET static inline void pf_accum_y_avx512(float* dst, const float* src) {
+    for (int k = 0; k < HIDDEN; k += 16) {
+        __m512 a = _mm512_loadu_ps(dst + k);
+        __m512 b = _mm512_load_ps(src + k);
+        _mm512_storeu_ps(dst + k, _mm512_add_ps(a, b));
+    }
+}
+
+static inline void pf_accum_y_scalar(float* dst, const float* src) {
+    for (int k = 0; k < HIDDEN; ++k) dst[k] += src[k];
+}
+
+// Compute a chunk of M in [1, PF_CHUNK_M] tokens for a single prefill expert using AVX-512 VNNI int16
+// (exact same NVFP4 weight decoding & int16 precision as decode!), writing directly to sc->y_loc[m].
+AVX512_I16_TARGET static void pf_run_expert_chunk_i16(
+    const uint8_t* w13_c, const uint8_t* w13_s, float es_g, float es_u,
+    const uint8_t* w2_c, const uint8_t* w2_s, float es2,
+    const int32_t* toks, const float* wts, int M,
+    PrefillThreadScratch* sc
+) {
+    const __m512 v_es_g = _mm512_set1_ps(es_g);
+    const __m512 v_es_u = _mm512_set1_ps(es_u);
+
+    if (M == 1) {
+        compute_expert_up_i16(w13_c, w13_s, es_g, es_u, &g_pf_xq[toks[0]], sc->act[0], 0, INTER);
+        quant_a512_f32(sc->act[0], &sc->aq[0]);
+        const float ws0 = wts[0] * es2;
+        float* y0 = sc->y_loc[0];
+        for (int r = 0; r < HIDDEN; r += 2) {
+            const uint8_t* c0 = w2_c + (size_t)r * (INTER / 2);
+            const uint8_t* s0 = w2_s + (size_t)r * (INTER / 16);
+            const uint8_t* c1 = w2_c + (size_t)(r + 1) * (INTER / 2);
+            const uint8_t* s1 = w2_s + (size_t)(r + 1) * (INTER / 16);
+            if (r + 4 < HIDDEN) {
+                _mm_prefetch((const char*)(w2_c + (size_t)(r + 4) * (INTER / 2)), _MM_HINT_T0);
+                _mm_prefetch((const char*)(w2_c + (size_t)(r + 5) * (INTER / 2)), _MM_HINT_T0);
+            }
+            float v0, v1;
+            rows2_dot_i16(c0, s0, c1, s1, sc->aq[0].q16, sc->aq[0].sv, INTER, &v0, &v1);
+            y0[r]     = ws0 * v0;
+            y0[r + 1] = ws0 * v1;
+        }
+        return;
+    }
+
+    if (M == 2) {
+        const int16_t* q0 = g_pf_xq[toks[0]].q16;
+        const float (*sv0)[16] = g_pf_xq[toks[0]].sv;
+        const int16_t* q1 = g_pf_xq[toks[1]].q16;
+        const float (*sv1)[16] = g_pf_xq[toks[1]].sv;
+        for (int r = 0; r < INTER; r += 16) {
+            float g0_buf[16] __attribute__((aligned(64)));
+            float u0_buf[16] __attribute__((aligned(64)));
+            float g1_buf[16] __attribute__((aligned(64)));
+            float u1_buf[16] __attribute__((aligned(64)));
+            for (int i = 0; i < 16; ++i) {
+                const int ri = r + i;
+                const uint8_t* cg = w13_c + (size_t)ri * (HIDDEN / 2);
+                const uint8_t* sg = w13_s + (size_t)ri * (HIDDEN / 16);
+                const uint8_t* cu = w13_c + (size_t)(ri + INTER) * (HIDDEN / 2);
+                const uint8_t* su = w13_s + (size_t)(ri + INTER) * (HIDDEN / 16);
+                if (ri + 2 < INTER) {
+                    _mm_prefetch((const char*)(w13_c + (size_t)(ri + 2) * (HIDDEN / 2)), _MM_HINT_T0);
+                    _mm_prefetch((const char*)(w13_c + (size_t)(ri + 2 + INTER) * (HIDDEN / 2)), _MM_HINT_T0);
+                }
+                rows2_dot_2tok_i16(cg, sg, cu, su, q0, sv0, q1, sv1, HIDDEN, &g0_buf[i], &u0_buf[i], &g1_buf[i], &u1_buf[i]);
+            }
+            _mm512_storeu_ps(sc->act[0] + r, silu_mul_16_avx512(_mm512_mul_ps(_mm512_load_ps(g0_buf), v_es_g), _mm512_mul_ps(_mm512_load_ps(u0_buf), v_es_u)));
+            _mm512_storeu_ps(sc->act[1] + r, silu_mul_16_avx512(_mm512_mul_ps(_mm512_load_ps(g1_buf), v_es_g), _mm512_mul_ps(_mm512_load_ps(u1_buf), v_es_u)));
+        }
+        quant_a512_f32(sc->act[0], &sc->aq[0]);
+        quant_a512_f32(sc->act[1], &sc->aq[1]);
+        const float ws0 = wts[0] * es2;
+        const float ws1 = wts[1] * es2;
+        float* y0 = sc->y_loc[0];
+        float* y1 = sc->y_loc[1];
+        for (int r = 0; r < HIDDEN; r += 2) {
+            const uint8_t* c0 = w2_c + (size_t)r * (INTER / 2);
+            const uint8_t* s0 = w2_s + (size_t)r * (INTER / 16);
+            const uint8_t* c1 = w2_c + (size_t)(r + 1) * (INTER / 2);
+            const uint8_t* s1 = w2_s + (size_t)(r + 1) * (INTER / 16);
+            if (r + 4 < HIDDEN) {
+                _mm_prefetch((const char*)(w2_c + (size_t)(r + 4) * (INTER / 2)), _MM_HINT_T0);
+                _mm_prefetch((const char*)(w2_c + (size_t)(r + 5) * (INTER / 2)), _MM_HINT_T0);
+            }
+            float v00, v10, v01, v11;
+            rows2_dot_2tok_i16(c0, s0, c1, s1, sc->aq[0].q16, sc->aq[0].sv, sc->aq[1].q16, sc->aq[1].sv, INTER, &v00, &v10, &v01, &v11);
+            y0[r]     = ws0 * v00;
+            y0[r + 1] = ws0 * v10;
+            y1[r]     = ws1 * v01;
+            y1[r + 1] = ws1 * v11;
+        }
+        return;
+    }
+
+    const int16_t* q16s[PF_CHUNK_M];
+    const float (*svs[PF_CHUNK_M])[16];
+    for (int m = 0; m < M; ++m) {
+        q16s[m] = g_pf_xq[toks[m]].q16;
+        svs[m] = g_pf_xq[toks[m]].sv;
+    }
+
+    // 3 <= M <= 8: compile-time unrolled 2-row dot keeps all 2*M <= 16 ZMM accumulators in registers
+    for (int r = 0; r < INTER; r += 16) {
+        float g_buf[PF_CHUNK_M][16] __attribute__((aligned(64)));
+        float u_buf[PF_CHUNK_M][16] __attribute__((aligned(64)));
+        for (int i = 0; i < 16; ++i) {
+            const int ri = r + i;
+            const uint8_t* cg = w13_c + (size_t)ri * (HIDDEN / 2);
+            const uint8_t* sg = w13_s + (size_t)ri * (HIDDEN / 16);
+            const uint8_t* cu = w13_c + (size_t)(ri + INTER) * (HIDDEN / 2);
+            const uint8_t* su = w13_s + (size_t)(ri + INTER) * (HIDDEN / 16);
+            if (ri + 2 < INTER) {
+                _mm_prefetch((const char*)(w13_c + (size_t)(ri + 2) * (HIDDEN / 2)), _MM_HINT_T0);
+                _mm_prefetch((const char*)(w13_c + (size_t)(ri + 2 + INTER) * (HIDDEN / 2)), _MM_HINT_T0);
+            }
+            float gs[PF_CHUNK_M], us[PF_CHUNK_M];
+            rows2_dot_multi_i16(cg, sg, cu, su, q16s, svs, M, HIDDEN, gs, us);
+            for (int m = 0; m < M; ++m) {
+                g_buf[m][i] = gs[m];
+                u_buf[m][i] = us[m];
+            }
+        }
+        for (int m = 0; m < M; ++m) {
+            const __m512 gv = _mm512_mul_ps(_mm512_load_ps(g_buf[m]), v_es_g);
+            const __m512 uv = _mm512_mul_ps(_mm512_load_ps(u_buf[m]), v_es_u);
+            _mm512_storeu_ps(sc->act[m] + r, silu_mul_16_avx512(gv, uv));
+        }
+    }
+    const int16_t* aq16s[PF_CHUNK_M];
+    const float (*asvs[PF_CHUNK_M])[16];
+    float wscales[PF_CHUNK_M];
+    for (int m = 0; m < M; ++m) {
+        quant_a512_f32(sc->act[m], &sc->aq[m]);
+        aq16s[m] = sc->aq[m].q16;
+        asvs[m] = sc->aq[m].sv;
+        wscales[m] = wts[m] * es2;
+    }
+    for (int r = 0; r < HIDDEN; r += 2) {
+        const uint8_t* c0 = w2_c + (size_t)r * (INTER / 2);
+        const uint8_t* s0 = w2_s + (size_t)r * (INTER / 16);
+        const uint8_t* c1 = w2_c + (size_t)(r + 1) * (INTER / 2);
+        const uint8_t* s1 = w2_s + (size_t)(r + 1) * (INTER / 16);
+        if (r + 4 < HIDDEN) {
+            _mm_prefetch((const char*)(w2_c + (size_t)(r + 4) * (INTER / 2)), _MM_HINT_T0);
+            _mm_prefetch((const char*)(w2_c + (size_t)(r + 5) * (INTER / 2)), _MM_HINT_T0);
+        }
+        float v0[PF_CHUNK_M], v1[PF_CHUNK_M];
+        rows2_dot_multi_i16(c0, s0, c1, s1, aq16s, asvs, M, INTER, v0, v1);
+        for (int m = 0; m < M; ++m) {
+            sc->y_loc[m][r]     = wscales[m] * v0[m];
+            sc->y_loc[m][r + 1] = wscales[m] * v1[m];
+        }
+    }
+}
+
+static void worker_exec_prefill(int tid) {
+    const int n_toks = g_pf_n_toks;
+    const int n_experts = g_pf_n_experts;
+    const int layer = g_pf_layer;
+
+    // Phase 0: Parallel zeroing of y_out[0..n_toks) + FP16 -> INT16 activation quantization
+    for (int t = tid; t < n_toks; t += g_n_threads) {
+        memset(g_pf_y_out + (size_t)t * HIDDEN, 0, HIDDEN * sizeof(float));
+        if (g_have_vnni) {
+            const uint16_t* xh = g_pf_x_f16 + (size_t)t * HIDDEN;
+            for (int q = 0; q < HIDDEN / 64; ++q) {
+                quant_x_group64_f16(xh, &g_pf_xq[t], q);
+            }
+        }
+    }
+    if (g_n_threads > 1) {
+        atomic_fetch_add_explicit(&g_pf_prep_done, 1, memory_order_acq_rel);
+        while (atomic_load_explicit(&g_pf_prep_done, memory_order_acquire) < g_n_threads) {
+            _mm_pause();
+        }
+    }
+
+    // Phase 1: Whole-expert atomic work stealing (zero mid-layer barriers; L1d/L2 local act/aq/y_loc!)
+    PrefillThreadScratch* sc = &g_pf_scratch[tid];
+    for (;;) {
+        int idx = atomic_fetch_add_explicit(&g_pf_next_expert, 1, memory_order_relaxed);
+        if (idx >= n_experts) break;
+        const Q4CpuPrefillExpert ex = g_pf_experts[idx];
+        if (ex.expert < 0 || ex.expert >= MAX_EXPERTS || ex.cnt <= 0) continue;
+        const uint8_t *w13_c, *w13_s, *w2_c, *w2_s;
+        float es_g, es_u, es2;
+        get_expert_ptrs(layer, ex.expert, &w13_c, &w13_s, &es_g, &es_u, &w2_c, &w2_s, &es2);
+        if (!w13_c || !w2_c) continue;
+
+        for (int base = 0; base < ex.cnt; base += PF_CHUNK_M) {
+            int M = ex.cnt - base;
+            if (M > PF_CHUNK_M) M = PF_CHUNK_M;
+            const int32_t* toks = g_pf_flat_tok + ex.off + base;
+            const float* wts = g_pf_flat_wt + ex.off + base;
+
+            if (g_have_vnni) {
+                pf_run_expert_chunk_i16(w13_c, w13_s, es_g, es_u, w2_c, w2_s, es2, toks, wts, M, sc);
+                for (int m = 0; m < M; ++m) {
+                    const int tok = toks[m];
+                    pf_tok_lock(tok);
+                    pf_accum_y_avx512(g_pf_y_out + (size_t)tok * HIDDEN, sc->y_loc[m]);
+                    pf_tok_unlock(tok);
+                }
+            } else {
+                for (int m = 0; m < M; ++m) {
+                    const int tok = toks[m];
+                    const uint16_t* xh = g_pf_x_f16 + (size_t)tok * HIDDEN;
+                    float xf[HIDDEN];
+                    for (int k = 0; k < HIDDEN; ++k) xf[k] = f16_to_f32_scalar(xh[k]);
+                    for (int r = 0; r < INTER; ++r) {
+                        float g = row_dot_scalar(w13_c + (size_t)r * (HIDDEN / 2), w13_s + (size_t)r * (HIDDEN / 16), xf, HIDDEN) * es_g;
+                        float u = row_dot_scalar(w13_c + (size_t)(r + INTER) * (HIDDEN / 2), w13_s + (size_t)(r + INTER) * (HIDDEN / 16), xf, HIDDEN) * es_u;
+                        sc->act[0][r] = (g / (1.0f + expf(-g))) * u;
+                    }
+                    const float ws = wts[m] * es2;
+                    for (int r = 0; r < HIDDEN; ++r) {
+                        sc->y_loc[0][r] = ws * row_dot_scalar(w2_c + (size_t)r * (INTER / 2), w2_s + (size_t)r * (INTER / 16), sc->act[0], INTER);
+                    }
+                    pf_tok_lock(tok);
+                    pf_accum_y_scalar(g_pf_y_out + (size_t)tok * HIDDEN, sc->y_loc[0]);
+                    pf_tok_unlock(tok);
+                }
+            }
+        }
+    }
+}
 
 // Shared request working state (filled by thread 0 before bumping g_gen)
 static int g_cur_layer = 0;
@@ -1076,23 +1392,30 @@ static void* worker_loop(void* argp) {
                 }
             }
             seen = g;
-            worker_exec(tid);
+            if (g_cur_is_prefill) {
+                worker_exec_prefill(tid);
+            } else {
+                worker_exec(tid);
+            }
             atomic_fetch_add_explicit(&g_done_cnt, 1, memory_order_release);
         }
         return NULL;
     }
 
-    // Coordinator (tid == 0): polls g_sh->req_seq
+    // Coordinator (tid == 0): polls g_sh->req_seq (GPU decode/verify) AND g_pf_req_seq (host prefill R2a)
     uint32_t last_seq = 0;
+    uint32_t last_pf_seq = 0;
     uint64_t idle_start = mono_ns();
     while (!atomic_load_explicit(&g_stop, memory_order_relaxed)) {
         uint32_t seq = atomic_load_explicit((_Atomic uint32_t*)&g_sh->req_seq, memory_order_acquire);
-        if (seq == last_seq) {
+        uint32_t pf_seq = atomic_load_explicit(&g_pf_req_seq, memory_order_acquire);
+        if (seq == last_seq && pf_seq == last_pf_seq) {
             if (mono_ns() - idle_start > 50000000ull) { // 50 ms idle -> sleep
                 atomic_store_explicit(&g_keepalive_active, 0, memory_order_relaxed);
                 pthread_mutex_lock(&g_wake_mu);
-                atomic_store_explicit(&g_asleep, 1, memory_order_release);
-                if (atomic_load_explicit((_Atomic uint32_t*)&g_sh->req_seq, memory_order_acquire) == last_seq &&
+                atomic_store_explicit(&g_asleep, 1, memory_order_seq_cst);
+                if (atomic_load_explicit((_Atomic uint32_t*)&g_sh->req_seq, memory_order_seq_cst) == last_seq &&
+                    atomic_load_explicit(&g_pf_req_seq, memory_order_seq_cst) == last_pf_seq &&
                     !atomic_load_explicit(&g_stop, memory_order_relaxed)) {
                     struct timespec ts;
                     clock_gettime(CLOCK_REALTIME, &ts);
@@ -1105,6 +1428,41 @@ static void* worker_loop(void* argp) {
             } else {
                 _mm_pause();
             }
+            continue;
+        }
+        if (pf_seq != last_pf_seq) {
+            last_pf_seq = pf_seq;
+            atomic_store_explicit(&g_keepalive_active, 1, memory_order_relaxed);
+            atomic_store_explicit(&g_keepalive_pause, 1, memory_order_relaxed);
+            const uint64_t t0 = mono_ns();
+
+            g_cur_is_prefill = 1;
+            atomic_store_explicit(&g_pf_prep_done, 0, memory_order_relaxed);
+            atomic_store_explicit(&g_pf_next_expert, 0, memory_order_relaxed);
+            atomic_store_explicit(&g_done_cnt, 0, memory_order_relaxed);
+
+            uint32_t next_g = atomic_load_explicit(&g_gen, memory_order_relaxed) + 1;
+            atomic_store_explicit(&g_gen, next_g, memory_order_seq_cst);
+            if (atomic_load_explicit(&g_workers_asleep, memory_order_seq_cst) > 0) {
+                pthread_mutex_lock(&g_wake_mu);
+                pthread_cond_broadcast(&g_wake_cv);
+                pthread_mutex_unlock(&g_wake_mu);
+            }
+
+            worker_exec_prefill(0);
+
+            while (atomic_load_explicit(&g_done_cnt, memory_order_acquire) < g_n_threads - 1) {
+                _mm_pause();
+            }
+            g_cur_is_prefill = 0;
+            atomic_store_explicit(&g_pf_resp_seq, pf_seq, memory_order_release);
+
+            const uint64_t dt = mono_ns() - t0;
+            atomic_fetch_add_explicit(&g_stat_reqs, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_stat_busy_ns, dt, memory_order_relaxed);
+            uint64_t prev_max = atomic_load_explicit(&g_stat_max_ns, memory_order_relaxed);
+            while (dt > prev_max && !atomic_compare_exchange_weak_explicit(&g_stat_max_ns, &prev_max, dt, memory_order_relaxed, memory_order_relaxed)) {}
+            idle_start = mono_ns();
             continue;
         }
         last_seq = seq;
@@ -1295,6 +1653,11 @@ int q4_cpu_moe_start(Q4CpuMoeShared* shared_host, int n_threads, const int* cpus
     g_n_threads = n_threads;
     atomic_store(&g_stop, 0);
     atomic_store(&g_gen, 0);
+    atomic_store(&g_pf_req_seq, 0);
+    atomic_store(&g_pf_resp_seq, 0);
+    g_pf_submitted_seq = 0;
+    g_cur_is_prefill = 0;
+    for (int i = 0; i < PF_LOCK_BUCKETS; ++i) atomic_store(&g_pf_tok_locks[i].lock, 0);
     for (int i = 0; i < n_threads; ++i) {
         g_cpus[i] = cpus ? cpus[i] : i;
     }
@@ -1326,21 +1689,99 @@ int q4_cpu_moe_start(Q4CpuMoeShared* shared_host, int n_threads, const int* cpus
 }
 
 void q4_cpu_moe_kick(void) {
-    if (atomic_load_explicit(&g_asleep, memory_order_acquire)) {
+    if (atomic_load_explicit(&g_asleep, memory_order_seq_cst)) {
         pthread_mutex_lock(&g_wake_mu);
         pthread_cond_broadcast(&g_wake_cv);
         pthread_mutex_unlock(&g_wake_mu);
     }
 }
 
+int q4_cpu_moe_is_running(void) {
+    return (g_n_threads > 0 && !atomic_load_explicit(&g_stop, memory_order_relaxed)) ? 1 : 0;
+}
+
+int q4_cpu_moe_prefill_submit(
+    int layer,
+    const uint16_t* x_f16_host,
+    int n_toks,
+    const int32_t* flat_tok,
+    const float* flat_wt,
+    const Q4CpuPrefillExpert* experts,
+    int n_experts,
+    float* y_out_host
+) {
+    if (g_n_threads <= 0 || atomic_load_explicit(&g_stop, memory_order_relaxed)) return 0;
+    if (layer < 0 || layer >= MAX_LAYERS) return 0;
+    if (!x_f16_host || !flat_tok || !flat_wt || !experts || !y_out_host) return 0;
+    if (n_toks <= 0 || n_toks > Q4_CPU_PREFILL_MAX_B || n_experts <= 0 || n_experts > Q4_CPU_PREFILL_MAX_EXPERTS) return 0;
+
+    // Ensure any previous in-flight prefill batch has completed
+    q4_cpu_moe_prefill_wait();
+
+    if (!g_pf_xq) {
+        size_t sz = (size_t)Q4_CPU_PREFILL_MAX_B * sizeof(XQ2048);
+        sz = (sz + 63u) & ~(size_t)63u;
+        g_pf_xq = (XQ2048*)aligned_alloc(64, sz);
+        if (!g_pf_xq) return 0;
+    }
+    if (!g_pf_scratch || g_pf_scratch_threads < g_n_threads) {
+        free(g_pf_scratch);
+        size_t sz = (size_t)g_n_threads * sizeof(PrefillThreadScratch);
+        sz = (sz + 63u) & ~(size_t)63u;
+        g_pf_scratch = (PrefillThreadScratch*)aligned_alloc(64, sz);
+        if (!g_pf_scratch) {
+            g_pf_scratch_threads = 0;
+            return 0;
+        }
+        g_pf_scratch_threads = g_n_threads;
+    }
+
+    g_pf_layer = layer;
+    g_pf_n_toks = n_toks;
+    g_pf_n_experts = n_experts;
+    g_pf_x_f16 = x_f16_host;
+    g_pf_flat_tok = flat_tok;
+    g_pf_flat_wt = flat_wt;
+    g_pf_experts = experts;
+    g_pf_y_out = y_out_host;
+
+    uint32_t next_seq = g_pf_submitted_seq + 1u;
+    g_pf_submitted_seq = next_seq;
+    atomic_store_explicit(&g_pf_req_seq, next_seq, memory_order_seq_cst);
+    q4_cpu_moe_kick();
+    return 1;
+}
+
+void q4_cpu_moe_prefill_wait(void) {
+    if (g_n_threads <= 0) return;
+    const uint32_t target = g_pf_submitted_seq;
+    if (target == 0) return;
+    int spins = 0;
+    while (atomic_load_explicit(&g_pf_resp_seq, memory_order_acquire) != target) {
+        if (atomic_load_explicit(&g_stop, memory_order_relaxed)) break;
+        if (++spins > 4096) {
+            sched_yield();
+            spins = 0;
+        } else {
+            _mm_pause();
+        }
+    }
+}
+
 void q4_cpu_moe_stop(void) {
     if (g_n_threads <= 0) return;
+    q4_cpu_moe_prefill_wait();
     atomic_store_explicit(&g_stop, 1, memory_order_release);
     pthread_mutex_lock(&g_wake_mu);
     pthread_cond_broadcast(&g_wake_cv);
     pthread_mutex_unlock(&g_wake_mu);
     for (int i = 0; i < g_n_threads; ++i) pthread_join(g_threads[i], NULL);
     g_n_threads = 0;
+    free(g_pf_xq);
+    g_pf_xq = NULL;
+    free(g_pf_scratch);
+    g_pf_scratch = NULL;
+    g_pf_scratch_threads = 0;
     if (g_keepalive_running) {
         pthread_join(g_keepalive_thread, NULL);
         g_keepalive_running = 0;

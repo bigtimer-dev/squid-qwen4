@@ -75,6 +75,41 @@ size_t q4_cpu_moe_shared_bytes(void);
 const char* q4_cpu_moe_kernel_name(void);
 void q4_cpu_moe_reference(int layer, const uint16_t* x16, const int32_t* ids, const float* wts, float* y_out);
 
+// ---- R2a: Async Hybrid Prefill Offload (small-cnt uncached experts on idle AVX-512 cores) ----
+#define Q4_CPU_PREFILL_MAX_B 2048
+#define Q4_CPU_PREFILL_MAX_EXPERTS 256
+
+typedef struct Q4CpuPrefillExpert {
+    int32_t expert;
+    int32_t off; // offset into flat_tok / flat_wt
+    int32_t cnt; // number of tokens routed to this expert (>= 1)
+} Q4CpuPrefillExpert;
+
+// Lookup registered host layer index [0, Q4_CPU_MOE_NUM_LAYERS - 1] by its host es13_pair pointer, or -1.
+int q4_cpu_moe_find_layer_by_es13(const float* es13_pair);
+
+// Returns 1 if the CPU MoE worker pool is running and ready for prefill offload, 0 otherwise.
+int q4_cpu_moe_is_running(void);
+
+// Submit a batch of uncached prefill experts to run asynchronously across all worker threads.
+// x_f16_host: [n_toks, HIDDEN] FP16 (compact token indices 0..n_toks-1).
+// flat_tok[off..off+cnt): compact token indices in [0, n_toks); flat_wt: routing weights.
+// y_out_host: [n_toks, HIDDEN] FP32 (zeroed and accumulated by CPU workers).
+// Returns 1 if submitted asynchronously, 0 if skipped/unavailable.
+int q4_cpu_moe_prefill_submit(
+    int layer,
+    const uint16_t* x_f16_host,
+    int n_toks,
+    const int32_t* flat_tok,
+    const float* flat_wt,
+    const Q4CpuPrefillExpert* experts,
+    int n_experts,
+    float* y_out_host
+);
+
+// Block until the most recent q4_cpu_moe_prefill_submit() completes across all worker threads.
+void q4_cpu_moe_prefill_wait(void);
+
 #ifdef __cplusplus
 }
 #endif

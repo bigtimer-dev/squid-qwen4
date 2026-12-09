@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 
 namespace qwen4 {
 
@@ -1799,6 +1800,24 @@ __global__ void moe_scatter_add_scaled_k(
                         fmaf(src.z, mult, cur.z), fmaf(src.w, mult, cur.w));
 }
 
+// R2a: Accumulate compact CPU prefill MoE outputs [n_toks, 2048] FP32 into y_out [B, 2048] FP32.
+// When tok_ids == nullptr, uses identity mapping (row i -> token i).
+__global__ void moe_add_compact_f32_k(
+    const float* __restrict__ y_cpu,      // [n_toks, 2048]
+    const int32_t* __restrict__ tok_ids,  // [n_toks] or nullptr
+    float* __restrict__ y_out,            // [B, 2048]
+    int n_toks
+) {
+    int i = blockIdx.y;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_toks || c >= (HIDDEN >> 2)) return;
+    int t = tok_ids ? tok_ids[i] : i;
+    float4 src = reinterpret_cast<const float4*>(y_cpu + (size_t)i * HIDDEN)[c];
+    float4* dstp = reinterpret_cast<float4*>(y_out + (size_t)t * HIDDEN) + c;
+    float4 cur = *dstp;
+    *dstp = make_float4(cur.x + src.x, cur.y + src.y, cur.z + src.z, cur.w + src.w);
+}
+
 __global__ void route_trace_accum_k(const int32_t* __restrict__ topk_ids, uint32_t* __restrict__ counts, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -1978,6 +1997,22 @@ static int32_t* g_pf_flat_tok = nullptr;
 static float*   g_pf_flat_wt = nullptr;
 static cudaEvent_t g_pf_ev_copy[PF_MAX_RING] = {};
 static cudaEvent_t g_pf_ev_comp[PF_MAX_RING] = {};
+
+// R2a: Pinned host scratch & event for hybrid CPU+PCIe prefill split (0 permanent VRAM!)
+static uint16_t* g_pf_h_cpu_x = nullptr;        // [2048, HIDDEN] FP16
+static float*    g_pf_h_cpu_y = nullptr;        // [2048, HIDDEN] FP32
+static int32_t*  g_pf_h_cpu_toks = nullptr;     // [2048] compact->original token map
+static int32_t*  g_pf_h_cpu_flat_tok = nullptr; // [2048 * TOP_K] compact token ids for CPU experts
+static float*    g_pf_h_cpu_flat_wt = nullptr;  // [2048 * TOP_K] routing weights for CPU experts
+static Q4CpuPrefillExpert g_pf_cpu_experts[qwen4::NUM_EXPERTS];
+static int g_pf_cpu_orig_off[qwen4::NUM_EXPERTS];
+static cudaEvent_t g_pf_ev_x_d2h = nullptr;
+
+static uint64_t pf_mono_ns() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 
 // Cross-layer L+1 PCIe prefetch state (stages a tight window-matched batch of 16-24 uncached experts
 // into unused upper phase_pool during Layer L+1 HC/GDN/QSA/Router/Shared with 0 extra VRAM!)
@@ -2201,13 +2236,119 @@ void q4_moe_prefill_staged(
         h_es2 = h_es2_buf;
     }
 
+    // ---- R2a: Fiddler/HybriMoE CPU+PCIe Hybrid Prefill Split ----
+    // Offload small-cnt uncached experts to the 8 idle Zen 4 AVX-512 cores CONCURRENTLY while
+    // PCIe streams and GPU computes the heavy uncached + Bank-B + xpf experts (0% accuracy loss!).
+    static int cpu_cnt_max = -1;
+    static int cpu_balance = -1;
+    static int cpu_debug = -1;
+    if (cpu_cnt_max < 0) {
+        const char* e = std::getenv("SQUID_PREFILL_CPU_CNT_MAX");
+        cpu_cnt_max = (e && e[0]) ? std::atoi(e) : 12;
+        if (cpu_cnt_max < 0) cpu_cnt_max = 0;
+        const char* b = std::getenv("SQUID_PREFILL_CPU_BALANCE");
+        cpu_balance = (b && b[0]) ? std::atoi(b) : 1;
+        const char* d = std::getenv("SQUID_PREFILL_CPU_DEBUG");
+        cpu_debug = (d && d[0]) ? std::atoi(d) : 0;
+    }
+
+    int n_cpu = 0;
+    int cpu_layer = -1;
+    int n_cpu_toks = 0;
+    bool use_compact_cpu_x = false;
+    if (is_on_host != 0 && cpu_cnt_max > 0 && n_host > 0 && host_es13 != nullptr && q4_cpu_moe_is_running()) {
+        cpu_layer = q4_cpu_moe_find_layer_by_es13(host_es13);
+        if (cpu_layer >= 0) {
+            // Calibrated from hardware probe (8T AVX-512 + PCIe Gen4x8 concurrent = 69.5 GB/s)
+            // and measured 8T zero-spill AVX-512 kernel timings (cnt=1..4: ~30-39 us,
+            // cnt=8: ~63 us, cnt=12: ~95 us, cnt=16: ~123 us; PCIe expert: ~135 us).
+            double est_gpu_us = (double)(n_vram + n_xpf) * 30.0;
+            for (int hi = 0; hi < n_host; ++hi) {
+                double extra = (host_cnt[hi] > 32) ? (double)(host_cnt[hi] - 32) * 1.5 : 0.0;
+                est_gpu_us += 135.0 + extra;
+            }
+            double est_cpu_us = 180.0; // D2H x_f16 + H2D y_f32 + wake overhead
+            // Walk from tail of host_e (smallest cnt first!) since host_e is sorted descending by cnt.
+            while (n_host > 0) {
+                const int hi = n_host - 1;
+                const int cnt = host_cnt[hi];
+                if (cnt > cpu_cnt_max) break;
+                const double exp_cpu_us = (cnt <= 4) ? 38.0 : (12.0 + 7.2 * (double)cnt);
+                const double exp_gpu_us = 135.0 + ((cnt > 32) ? (double)(cnt - 32) * 1.5 : 0.0);
+                if (cpu_balance != 0 && (est_cpu_us + exp_cpu_us > est_gpu_us - exp_gpu_us)) break;
+                g_pf_cpu_experts[n_cpu].expert = host_e[hi];
+                g_pf_cpu_experts[n_cpu].cnt = cnt;
+                g_pf_cpu_orig_off[n_cpu] = host_off[hi];
+                n_cpu++;
+                n_host--;
+                est_cpu_us += exp_cpu_us;
+                est_gpu_us -= exp_gpu_us;
+            }
+        }
+    }
+
+    if (n_cpu > 0) {
+        if (!g_pf_h_cpu_x) {
+            const size_t max_pairs = 2048 * qwen4::TOP_K;
+            Q4_CUDA_CHECK(cudaMallocHost(&g_pf_h_cpu_x, (size_t)2048 * qwen4::HIDDEN * sizeof(uint16_t)));
+            Q4_CUDA_CHECK(cudaMallocHost(&g_pf_h_cpu_y, (size_t)2048 * qwen4::HIDDEN * sizeof(float)));
+            Q4_CUDA_CHECK(cudaMallocHost(&g_pf_h_cpu_toks, (size_t)2048 * sizeof(int32_t)));
+            Q4_CUDA_CHECK(cudaMallocHost(&g_pf_h_cpu_flat_tok, max_pairs * sizeof(int32_t)));
+            Q4_CUDA_CHECK(cudaMallocHost(&g_pf_h_cpu_flat_wt, max_pairs * sizeof(float)));
+            Q4_CUDA_CHECK(cudaEventCreateWithFlags(&g_pf_ev_x_d2h, cudaEventDisableTiming));
+        }
+        // Reverse g_pf_cpu_experts so largest cnt runs first across the 8 CPU cores (tightest tail balance!)
+        for (int a = 0, b = n_cpu - 1; a < b; ++a, --b) {
+            Q4CpuPrefillExpert tmp = g_pf_cpu_experts[a];
+            g_pf_cpu_experts[a] = g_pf_cpu_experts[b];
+            g_pf_cpu_experts[b] = tmp;
+            int toff = g_pf_cpu_orig_off[a];
+            g_pf_cpu_orig_off[a] = g_pf_cpu_orig_off[b];
+            g_pf_cpu_orig_off[b] = toff;
+        }
+        // Build compact unique token map for CPU-touched tokens
+        int tok_to_compact[2048];
+        for (int t = 0; t < B; ++t) tok_to_compact[t] = -1;
+        n_cpu_toks = 0;
+        for (int ci = 0; ci < n_cpu; ++ci) {
+            const int off = g_pf_cpu_orig_off[ci];
+            const int cnt = g_pf_cpu_experts[ci].cnt;
+            for (int k = 0; k < cnt; ++k) {
+                const int t = flat_tok[off + k];
+                if (tok_to_compact[t] < 0) {
+                    tok_to_compact[t] = n_cpu_toks;
+                    g_pf_h_cpu_toks[n_cpu_toks++] = t;
+                }
+            }
+        }
+        // If >=75% of tokens are touched, skip GPU gather/scatter and transfer [B, HIDDEN] directly
+        use_compact_cpu_x = (n_cpu_toks * 4 < B * 3);
+        if (!use_compact_cpu_x) {
+            n_cpu_toks = B;
+        }
+        int cpu_pair_off = 0;
+        for (int ci = 0; ci < n_cpu; ++ci) {
+            const int orig_off = g_pf_cpu_orig_off[ci];
+            const int cnt = g_pf_cpu_experts[ci].cnt;
+            g_pf_cpu_experts[ci].off = cpu_pair_off;
+            for (int k = 0; k < cnt; ++k) {
+                const int t = flat_tok[orig_off + k];
+                g_pf_h_cpu_flat_tok[cpu_pair_off + k] = use_compact_cpu_x ? tok_to_compact[t] : t;
+                g_pf_h_cpu_flat_wt[cpu_pair_off + k] = flat_wt[orig_off + k];
+            }
+            cpu_pair_off += cnt;
+        }
+    }
+
     // Partition stage_vram (~384 MiB @ B=2048):
-    //   [tok_list | wt_list | act_f32 | TC workspaces (~42 MiB) | up to 64x expert ring slots (~108 MiB)]
+    //   [tok_list | wt_list | cpu_toks | act_f32 | TC workspaces (~42 MiB) | up to 64x expert ring slots (~108 MiB)]
     uint8_t* ptr = reinterpret_cast<uint8_t*>(stage_vram);
     int32_t* d_tok_list = reinterpret_cast<int32_t*>(ptr);
     ptr += (total_pairs * 4 + 255) & ~size_t(255);
     float* d_wt_list = reinterpret_cast<float*>(ptr);
     ptr += (total_pairs * 4 + 255) & ~size_t(255);
+    int32_t* d_cpu_toks = reinterpret_cast<int32_t*>(ptr);
+    ptr += ((size_t)B * 4 + 255) & ~size_t(255);
     float* d_act = reinterpret_cast<float*>(ptr);
     ptr += ((size_t)B * qwen4::INTERMEDIATE * 4 + 255) & ~size_t(255);
 
@@ -2238,6 +2379,20 @@ void q4_moe_prefill_staged(
 
     Q4_CUDA_CHECK(cudaMemcpyAsync(d_tok_list, flat_tok, (size_t)running * 4, cudaMemcpyHostToDevice, cs));
     Q4_CUDA_CHECK(cudaMemcpyAsync(d_wt_list, flat_wt, (size_t)running * 4, cudaMemcpyHostToDevice, cs));
+
+    // R2a: Enqueue x_f16 D2H on compute_stream BEFORE Bank-B kernels (runs full-duplex with ds H2D!)
+    if (n_cpu > 0) {
+        if (use_compact_cpu_x) {
+            Q4_CUDA_CHECK(cudaMemcpyAsync(d_cpu_toks, g_pf_h_cpu_toks, (size_t)n_cpu_toks * sizeof(int32_t), cudaMemcpyHostToDevice, cs));
+            dim3 gg(qwen4::HIDDEN / 8 / 256, n_cpu_toks);
+            qwen4::moe_gather_x_f16_k<<<gg, 256, 0, cs>>>(
+                reinterpret_cast<const __half*>(x_f16), d_cpu_toks, d_x_gather, n_cpu_toks);
+            Q4_CUDA_CHECK(cudaMemcpyAsync(g_pf_h_cpu_x, d_x_gather, (size_t)n_cpu_toks * qwen4::HIDDEN * sizeof(uint16_t), cudaMemcpyDeviceToHost, cs));
+        } else {
+            Q4_CUDA_CHECK(cudaMemcpyAsync(g_pf_h_cpu_x, x_f16, (size_t)B * qwen4::HIDDEN * sizeof(uint16_t), cudaMemcpyDeviceToHost, cs));
+        }
+        Q4_CUDA_CHECK(cudaEventRecord(g_pf_ev_x_d2h, cs));
+    }
 
     static int direct_tc_max = -1;
     if (direct_tc_max < 0) {
@@ -2377,6 +2532,23 @@ void q4_moe_prefill_staged(
         run_expert_prefill(w13c, w13s, w2c, w2s, e, off, cnt, true);
     }
 
+    // R2a: Wait ONLY for x_f16 D2H event (already overlapped with Bank-B kernel launches + ds ring fill!)
+    //      and launch 8-thread AVX-512 CPU MoE asynchronously in parallel with GPU Bank-B/xpf/host ring!
+    bool cpu_submitted = false;
+    if (n_cpu > 0) {
+        Q4_CUDA_CHECK(cudaEventSynchronize(g_pf_ev_x_d2h));
+        cpu_submitted = (q4_cpu_moe_prefill_submit(
+            cpu_layer,
+            g_pf_h_cpu_x,
+            n_cpu_toks,
+            g_pf_h_cpu_flat_tok,
+            g_pf_h_cpu_flat_wt,
+            g_pf_cpu_experts,
+            n_cpu,
+            g_pf_h_cpu_y
+        ) != 0);
+    }
+
     // 2b. Run incoming cross-layer prefetched experts (already finished on ds during L+1 non-MoE!)
     //     Sorted descending by token count so heavy cuBLAS GEMMs keep GPU saturated while ds fills ring!
     if (g_xpf_active) {
@@ -2436,6 +2608,63 @@ void q4_moe_prefill_staged(
                 Q4_CUDA_CHECK(cudaStreamWaitEvent(ds, g_pf_ev_comp[slot], 0));
                 stage_expert_async(slot, host_e[next_hi]);
             }
+        }
+    }
+
+    // R2a: Collect CPU partial outputs BEFORE Step 4 (L+1 xpf) so H2D copy gets immediate copy-engine priority!
+    if (cpu_submitted) {
+        const uint64_t tw0 = cpu_debug ? pf_mono_ns() : 0;
+        q4_cpu_moe_prefill_wait();
+        const uint64_t tw1 = cpu_debug ? pf_mono_ns() : 0;
+        Q4_CUDA_CHECK(cudaMemcpyAsync(d_y_tmp, g_pf_h_cpu_y, (size_t)n_cpu_toks * qwen4::HIDDEN * sizeof(float), cudaMemcpyHostToDevice, cs));
+        dim3 gadd(qwen4::HIDDEN / 4 / 256, n_cpu_toks);
+        qwen4::moe_add_compact_f32_k<<<gadd, 256, 0, cs>>>(
+            d_y_tmp, use_compact_cpu_x ? d_cpu_toks : nullptr, y_out_f32, n_cpu_toks);
+        if (cpu_debug) {
+            static uint64_t dbg_layers = 0, dbg_cpu_e = 0, dbg_gpu_e = 0, dbg_vram_e = 0, dbg_xpf_e = 0;
+            static uint64_t dbg_cpu_pairs = 0, dbg_wait_ns = 0, dbg_toks_sum = 0;
+            static uint64_t dbg_h4 = 0, dbg_h8 = 0, dbg_h12 = 0, dbg_h16 = 0, dbg_hgt = 0;
+            dbg_layers++;
+            dbg_cpu_e += (uint64_t)n_cpu;
+            dbg_gpu_e += (uint64_t)n_host;
+            dbg_vram_e += (uint64_t)n_vram;
+            dbg_xpf_e += (uint64_t)n_xpf;
+            dbg_toks_sum += (uint64_t)n_cpu_toks;
+            dbg_wait_ns += (tw1 - tw0);
+            for (int ci = 0; ci < n_cpu; ++ci) {
+                int c = g_pf_cpu_experts[ci].cnt;
+                dbg_cpu_pairs += (uint64_t)c;
+                if (c <= 4) dbg_h4++; else if (c <= 8) dbg_h8++; else if (c <= 12) dbg_h12++; else if (c <= 16) dbg_h16++; else dbg_hgt++;
+            }
+            for (int hi = 0; hi < n_host; ++hi) {
+                int c = host_cnt[hi];
+                if (c <= 4) dbg_h4++; else if (c <= 8) dbg_h8++; else if (c <= 12) dbg_h12++; else if (c <= 16) dbg_h16++; else dbg_hgt++;
+            }
+            if (dbg_layers % 40 == 0) {
+                fprintf(stderr,
+                    "[r2a] B=%d cnt_max=%d bal=%d | avg/L: vram=%.1f xpf=%.1f gpu=%.1f cpu=%.1f (avg_cnt=%.1f toks=%.0f) | wait=%.2fms | uncached_hist[<=4:%llu 5..8:%llu 9..12:%llu 13..16:%llu >16:%llu]\n",
+                    B, cpu_cnt_max, cpu_balance,
+                    (double)dbg_vram_e / 40.0, (double)dbg_xpf_e / 40.0, (double)dbg_gpu_e / 40.0, (double)dbg_cpu_e / 40.0,
+                    dbg_cpu_e ? (double)dbg_cpu_pairs / (double)dbg_cpu_e : 0.0,
+                    (double)dbg_toks_sum / 40.0,
+                    (double)dbg_wait_ns / 1e6,
+                    (unsigned long long)dbg_h4, (unsigned long long)dbg_h8, (unsigned long long)dbg_h12,
+                    (unsigned long long)dbg_h16, (unsigned long long)dbg_hgt);
+                dbg_cpu_e = dbg_gpu_e = dbg_vram_e = dbg_xpf_e = dbg_cpu_pairs = dbg_wait_ns = dbg_toks_sum = 0;
+                dbg_h4 = dbg_h8 = dbg_h12 = dbg_h16 = dbg_hgt = 0;
+            }
+        }
+    } else if (n_cpu > 0) {
+        // Defensive fallback if CPU submit unexpectedly declined: execute those experts on GPU
+        for (int ci = 0; ci < n_cpu; ++ci) {
+            int e = g_pf_cpu_experts[ci].expert;
+            int off = g_pf_cpu_orig_off[ci];
+            int cnt = g_pf_cpu_experts[ci].cnt;
+            const uint8_t* w13c = w13_bank->data   + (size_t)e * qwen4::kW13CodeStride;
+            const uint8_t* w13s = w13_bank->scales + (size_t)e * qwen4::kW13ScaleStride;
+            const uint8_t* w2c  = w2_bank->data    + (size_t)e * qwen4::kW2CodeStride;
+            const uint8_t* w2s  = w2_bank->scales  + (size_t)e * qwen4::kW2ScaleStride;
+            run_expert_prefill(w13c, w13s, w2c, w2s, e, off, cnt, false);
         }
     }
 
