@@ -576,6 +576,7 @@ void q4_dflash2_select_path(
     const void* succ_cb_bf16,   // [248320, 256] BF16 (mapped pinned host)
     float* scores_scratch,      // [7, 16, 16] FP32
     const qwen4::SampleConfig* cfg_dev, // nullable (null or inv_temp <= 0 => greedy)
+    float draft_temp_alpha,     // post-hoc draft temp sharpening factor (default 0.85; 1.0 = uncalibrated)
     int32_t* out_draft_toks,    // [7] INT32
     int32_t* out_verify_toks,   // [8] INT32 ([anchor_tok, draft[0..6]])
     float* out_q_rows,          // [7, 16] FP32
